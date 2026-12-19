@@ -14,11 +14,12 @@ struct Zip {
     ncnn::Net net;
     GLuint small=0,depth=0;
     std::vector<uint8_t> rgba;
-    std::vector<float> smooth,lastLuma;
+    std::vector<float> smooth,lastLuma,previousDepth,previousLuma;
+    std::vector<uint16_t> motionPixels;
     bool history=false;
     float loState=0.f,hiState=0.f;
     Zip(AAssetManager* assets,int width,int height,ncnn::PipelineCache* cache):w(width),h(height),n(w*h),
-        rgba(n*4),smooth(n,.5f),lastLuma(n) {
+        rgba(n*4),smooth(n,.5f),lastLuma(n),previousDepth(n,.5f),previousLuma(n),motionPixels(120*67*4) {
         auto t=Clock::now();
         net.set_vulkan_device(0);
         net.opt.pipeline_cache=cache;
@@ -38,7 +39,41 @@ struct Zip {
         LOGI("ZipDepth %dx%d Vulkan ready %.0f ms",w,h,millis(t));
     }
     ~Zip(){glDeleteTextures(1,&small);glDeleteTextures(1,&depth);}
+    static float halfValue(uint16_t h){
+        const int s=(h>>15)&1,e=(h>>10)&31,m=h&1023;
+        if(e==0)return (s?-1.f:1.f)*std::ldexp(float(m),-24);
+        if(e==31)return m?0.f:((s?-1.f:1.f)*INFINITY);
+        return (s?-1.f:1.f)*std::ldexp(float(1024+m),e-25);
+    }
+    static float sample(const std::vector<float>& v,int width,int height,float x,float y) {
+        x=std::clamp(x,0.f,float(width-1));y=std::clamp(y,0.f,float(height-1));
+        const int x0=int(x),y0=int(y),x1=std::min(x0+1,width-1),y1=std::min(y0+1,height-1);
+        const float fx=x-x0,fy=y-y0;
+        const float a=v[y0*width+x0]*(1-fx)+v[y0*width+x1]*fx;
+        const float b=v[y1*width+x0]*(1-fx)+v[y1*width+x1]*fx;
+        return a*(1-fy)+b*fy;
+    }
+    void blendMotion(){
+        if(!history)return;
+        constexpr int mw=120,mh=67;
+        for(int y=0;y<h;y++) for(int x=0;x<w;x++){
+            const int bx=std::clamp(int((x+.5f)*mw/w),0,mw-1);
+            const int by=std::clamp(int((y+.5f)*mh/h),0,mh-1);
+            const int k=(by*mw+bx)*4;
+            const float fx=halfValue(motionPixels[k])*(float(w)/960.f);
+            const float fy=halfValue(motionPixels[k+1])*(float(h)/536.f);
+            const float px=x+fx,py=y+fy;
+            const float prev=sample(previousDepth,w,h,px,py);
+            const float prevL=sample(previousLuma,w,h,px,py);
+            const float curL=rgba[(y*w+x)*4+1]/255.f;
+            const float colorConfidence=std::clamp(1.f-6.f*std::abs(curL-prevL),0.f,1.f);
+            const float motionConfidence=std::clamp(1.f-(fx*fx+fy*fy)/(18.f*18.f),0.f,1.f);
+            const float keep=.38f*colorConfidence*motionConfidence;
+            smooth[y*w+x]+=keep*(prev-smooth[y*w+x]);
+        }
+    }
     void infer() {
+        if(history){previousDepth=smooth;previousLuma=lastLuma;}
         auto input=ncnn::Mat::from_pixels(rgba.data(),ncnn::Mat::PIXEL_RGBA2RGB,w,h);
         const float units[]={1.f/255,1.f/255,1.f/255};
         input.substract_mean_normalize(nullptr,units);
@@ -242,7 +277,8 @@ void main(){
         if(frame.tex)glDeleteTextures(1,&frame.tex);
         frame.tex=makeTexture(2*W,H);frame.width=W;
     }
-    const float* prepare(Zip& zip,GLuint source,float aspect,float shift,double& aiMs,float space=1.f){
+    const float* prepare(Zip& zip,GLuint source,float aspect,float shift,double& aiMs,float space=1.f,
+                         GLuint motionTexture=0,bool useTemporal=false){
         attach(fbo,zip.small);
         glUseProgram(reduce2d);
         glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,source);
@@ -250,6 +286,11 @@ void main(){
         glViewport(0,0,zip.w,zip.h);glDrawArrays(GL_TRIANGLES,0,3);
         glReadPixels(0,0,zip.w,zip.h,GL_RGBA,GL_UNSIGNED_BYTE,zip.rgba.data());
         auto t=Clock::now();zip.infer();
+        if(useTemporal&&motionTexture){
+            attach(fbo,motionTexture);
+            glReadPixels(0,0,120,67,GL_RGBA,GL_HALF_FLOAT,zip.motionPixels.data());
+            zip.blendMotion();
+        }
         const float* data=disparity.prepare(zip.smooth.data(),zip.w,zip.h,shift,aspect,space);
         glBindTexture(GL_TEXTURE_2D,zip.depth);
         glTexSubImage2D(GL_TEXTURE_2D,0,0,0,zip.w,zip.h,GL_RED,GL_FLOAT,data);
@@ -463,8 +504,6 @@ void main(){
                 int cur=(previousIndex+1)&1;
                 attach(fbo,rgb[cur]);use(reduce);glViewport(0,0,1920,1080);glDrawArrays(GL_TRIANGLES,0,3);
                 copyLuma(rgb[cur],lum[cur]);
-                prepare(zip,rgb[cur],app.aspect.load(),eyeShift(strength,baseline),aiMs,spaceDepth/100.f);
-                copyDepth(zip.depth,depthCopy[cur],zip.w,zip.h);
                 bool cut=!havePrevious||timestamp<=previousPts;
                 int64_t delta=timestamp-previousPts;
                 if(havePrevious&&delta>0){
@@ -472,25 +511,27 @@ void main(){
                     else sourcePeriod=std::llround(.8*double(sourcePeriod)+.2*double(delta));
                     if(delta>std::max<int64_t>(sourcePeriod*3/2,1))cut=true;
                 }
+                bool temporal=false;
                 if(havePrevious&&!cut){
                     estimate(lum[previousIndex],lum[cur],motionMap[0]);
                     estimate(lum[cur],lum[previousIndex],motionMap[1]);
                     bool motionCutNow=motionCut();
                     if(motionCutNow){
                         cut=true;zip.history=false;
-                        prepare(zip,rgb[cur],app.aspect.load(),eyeShift(strength,baseline),aiMs,spaceDepth/100.f);
-                        copyDepth(zip.depth,depthCopy[cur],zip.w,zip.h);
-                    }
-                    if(!cut){
-                        int slot=reserveFrame();if(slot<0)break;
-                        auto& frame=app.frames[slot];
-                        drawMid(frame,rgb[previousIndex],rgb[cur],depthCopy[previousIndex],depthCopy[cur],
-                            motionMap[0],motionMap[1],W,app.aspect.load(),strength,baseline,inspect);
-                        if(!publish(frame,slot,stream,mode,strength,(previousPts+timestamp)/2,count,started))break;
-                        frames++;work+=millis(started);maxMs=std::max(maxMs,millis(started));inferTotal+=aiMs;
-                    }
-                    if(cut)LOGI("INTERPOLATE cut=1 motion=1 pts=%lld",(long long)timestamp);
+                    }else temporal=true;
                 }
+                prepare(zip,rgb[cur],app.aspect.load(),eyeShift(strength,baseline),aiMs,spaceDepth/100.f,
+                        temporal?motionMap[1]:0,temporal);
+                copyDepth(zip.depth,depthCopy[cur],zip.w,zip.h);
+                if(havePrevious&&!cut){
+                    int slot=reserveFrame();if(slot<0)break;
+                    auto& frame=app.frames[slot];
+                    drawMid(frame,rgb[previousIndex],rgb[cur],depthCopy[previousIndex],depthCopy[cur],
+                        motionMap[0],motionMap[1],W,app.aspect.load(),strength,baseline,inspect);
+                    if(!publish(frame,slot,stream,mode,strength,(previousPts+timestamp)/2,count,started))break;
+                    frames++;work+=millis(started);maxMs=std::max(maxMs,millis(started));inferTotal+=aiMs;
+                }
+                if(cut&&havePrevious)LOGI("INTERPOLATE cut=1 motion=1 pts=%lld",(long long)timestamp);
                 int slot=reserveFrame();if(slot<0)break;
                 auto& frame=app.frames[slot];
                 draw2d(frame,rgb[cur],depthCopy[cur],W,app.aspect.load(),strength,baseline,inspect);

@@ -55,7 +55,10 @@ struct Swap {
 // Allocate a complete replacement before retiring the old set. The film and
 // UI use the system's quad image limit, independent of the projection limit.
 struct RenderSet {
-    Swap eye[2],film[2],ui[2];
+    // Browse and playback controls have different logical heights. Keeping
+    // separate swapchains prevents the 640px transport HUD from being
+    // stretched into the taller browse layer.
+    Swap eye[2],film[2],ui[2],browse[2];
     GLuint high=0,highFbo=0,hud=0;
     int size=0,projection=0,hudWidth=0,hudHeight=0;
     bool hadPointer=false;
@@ -68,7 +71,8 @@ struct RenderSet {
         for(int i=0;i<2;i++){
             eye[i].init(session,projection,projection,format);
             film[i].init(session,width,videoHeight(width),format,true);
-            ui[i].init(session,width,uiHeight(width),format);
+            ui[i].init(session,width,panelPixels(width,BAR),format);
+            browse[i].init(session,width,panelPixels(width,BROWSE),format);
         }
         if(width>projection){
             high=makeTexture(width,width,format);
@@ -94,8 +98,7 @@ struct RenderSet {
     }
     // Browse has its own UI swapchain. The movie quads remain available beside it.
     Swap& panelSwap(int kind,int i){
-        (void)kind;
-        return ui[i];
+        return kind==BROWSE?browse[i]:ui[i];
     }
     void beginEye(int i){
         eye[i].begin();

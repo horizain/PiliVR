@@ -27,7 +27,7 @@ public final class MainActivity extends Activity {
     static final int BAR=1,LIST=2,CALIBRATION=3,LOADING=4,DISPLAY=5,BROWSE=6,TOOLS=7;
     static final int SEEK_BAR=100,OPTICS=101,IPD_SETTINGS=102,LESS=103,MORE=104,AUTO=105,SAVE=106,
         CANCEL=107,PREV=108,NEXT=109,SCREEN=110,NARROW=111,WIDE=112,NEAR=113,FAR=114,
-        DEFAULTS=115,WIDTH_TRACK=116,DIST_TRACK=117,ROW=1000;
+        DEFAULTS=115,WIDTH_TRACK=116,DIST_TRACK=117,SPACE_DEPTH_TRACK=118,ROW=1000;
     static final int[] CAL_ACTIONS={IPD_SETTINGS,LESS,MORE,AUTO,SAVE,CANCEL};
     static final int PICK_FILE=71;
     static {
@@ -340,6 +340,14 @@ public final class MainActivity extends Activity {
                     if(video!=null)video.seek(action==Cinema.FORWARD?10000:-10000);
                     reveal(4500);return;
                 }
+            }
+            if((kind==TOOLS||kind==BAR)&&action==SPACE_DEPTH_TRACK){
+                if(phase!=3){
+                    int value=75+Math.round((Math.max(554,Math.min(1255,x))-554)*60f/701f);
+                    portalAction(Action.SPACE_DEPTH,value);
+                }
+                if(phase>=2)reveal(4500);
+                return;
             }
             if(kind==BROWSE){
                 if(browser.getUi().drag(action,x,phase))return;
@@ -734,9 +742,13 @@ public final class MainActivity extends Activity {
                 repaint();return;
             case CENTER:recenter();message("银幕已居中");return;
             case RESUME:
-                if(video!=null&&video.started&&!video.ended&&failure.isEmpty()){
-                    browser.hide();menu=false;sync();reveal(4500);
-                }
+                // The browse window can be left while VLC is still opening a
+                // file. Always dismiss the browse layer in that state too.
+                browser.hide();
+                quickSettings=false;
+                menu=false;
+                sync();
+                reveal(4500);
                 return;
             case AUDIO:if(video!=null)video.cycleAudio();return;
             case RESTART:if(playingKey!=null)open(playingKey,false);return;
