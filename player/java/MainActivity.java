@@ -237,7 +237,10 @@ public final class MainActivity extends Activity {
             try{
                 video=new Playback(this,surface,library);
                 video.muted=muted;
-                ready=true;Log.i(TAG,"READY focused="+focused);sync();reveal(8500);
+                ready=true;Log.i(TAG,"READY focused="+focused);
+                if(pending==null&&!picking&&(playingKey==null||!video.started)){menu=true;browser.open();}
+                sync();reveal(8500);
+                ui.postDelayed(()->{if(!dead&&resumed&&!picking)repaint();},300);
             }catch(RuntimeException e){Log.e(TAG,"VLC init",e);error("播放器加载失败");}
         });
     }
