@@ -1,0 +1,85 @@
+"""Download only the pinned local Android / OpenXR / VLC build tools."""
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import hashlib
+import subprocess
+import zipfile
+
+ROOT = Path(__file__).resolve().parent
+TOOLS = ROOT / ".tools"
+MAVEN = "https://repo.maven.apache.org/maven2/"
+GOOGLE = "https://dl.google.com/android/repository/"
+
+ARCHIVES = [
+    ("jdk", "jdk.zip", "https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21.1%2B2/OpenJDK17U-jdk_x64_windows_hotspot_17.0.21.1_2.zip",
+     "eafba0944f777abdc74d5aad16049c9b5a1275b6ce99e2939ba9f7f3e6f08c87", "jdk-17.0.21.1+2/bin/javac.exe"),
+    ("bt", "bt.zip", GOOGLE+"build-tools_r35_windows.zip",
+     "5753c679a1b90bcf6fbc9945a2ce39dfb9e74f1df0831a1e1866ae5b594326f0", "android-15/aapt2.exe"),
+    ("sdk", "sdk.zip", GOOGLE+"platform-35_r02.zip",
+     "0988cacad01b38a18a47bac14a0695f246bc76c1b06c0eeb8eb0dc825ab0c8e0", "android-35/android.jar"),
+    ("xr", "loader.aar", MAVEN+"org/khronos/openxr/openxr_loader_for_android/1.1.57/openxr_loader_for_android-1.1.57.aar",
+     "2ff2bc6f9b117a0230a66043a31fd03a37347e851ea2f778a3f60f8608f1db84", "jni/arm64-v8a/libopenxr_loader.so"),
+    ("vlc", "vlc.aar", MAVEN+"org/videolan/android/libvlc-all/3.7.8/libvlc-all-3.7.8.aar",
+     "ee3392ee90b8dc36bee683191aed1c77a250e8329b8688630d05f8f9486ed726", "jni/arm64-v8a/libvlc.so"),
+]
+
+# Compiler, standard library, QR encoder and a desktop-only Android JSON API.
+MODULES = [
+    ("org.jetbrains.kotlin:kotlin-compiler-embeddable:2.0.21", "9fa8cdd1de0dccffe154c997d423ec6b5f53cd6d9177e3a77a9b0de03fb1bc81"),
+    ("org.jetbrains.kotlin:kotlin-stdlib:2.0.21", "f31cc53f105a7e48c093683bbd5437561d1233920513774b470805641bedbc09"),
+    ("org.jetbrains.kotlin:kotlin-script-runtime:2.0.21", "9c111f8d08ade455566272d561921adc2b2cb6b7a4ccee38d9829c5e3a1ca6a3"),
+    ("org.jetbrains.kotlin:kotlin-reflect:1.6.10", "3277ac102ae17aad10a55abec75ff5696c8d109790396434b496e75087854203"),
+    ("org.jetbrains.kotlin:kotlin-daemon-embeddable:2.0.21", "b1a0a73c5022f8dd05a638c6b76b2bd7361818a1f3860ff2644133b1dd2bdb03"),
+    ("org.jetbrains.intellij.deps:trove4j:1.0.20200330", "c5fd725bffab51846bf3c77db1383c60aaaebfe1b7fe2f00d23fe1b7df0a439d"),
+    ("org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.8.0", "9860906a1937490bf5f3b06d2f0e10ef451e65b95b269f22daf68a3d1f5065c5"),
+    ("org.jetbrains:annotations:13.0", "ace2a10dc8e2d5fd34925ecac03e4988b2c0f851650c94b8cef49ba1bd111478"),
+    ("com.google.zxing:core:3.5.3", "8d8064c1636fdaef7189dd9055c7d59950a8940a12f2293956446ec3c109fd82"),
+    ("com.vaadin.external.google:android-json:0.0.20131108.vaadin1", "dfb7bae2f404cfe0b72b4d23944698cb716b7665171812a0a4d0f5926c0fac79"),
+]
+
+def module_path(dep):
+    group, name, version = dep.split(":")
+    return TOOLS / "kotlin" / f"{name}-{version}.jar"
+
+def module(item):
+    dep, checksum = item
+    group, name, version = dep.split(":")
+    target = module_path(dep)
+    target.parent.mkdir(exist_ok=True)
+    pending = target.with_suffix(".download")
+    if not target.is_file():
+        link = MAVEN + group.replace(".", "/") + f"/{name}/{version}/{target.name}"
+        subprocess.run(["curl.exe", "-fsSL", "--retry", "3", "--max-time", "240", link, "-o", pending], check=True)
+    source = target if target.is_file() else pending
+    with source.open("rb") as f:
+        if hashlib.file_digest(f, "sha256").hexdigest() != checksum:
+            raise ValueError("unexpected Maven hash for " + dep)
+    if source != target:
+        pending.replace(target)
+
+def fetch(item):
+    folder, name, url, sha, sentinel = item
+    if (TOOLS / folder / sentinel).is_file():
+        return
+    target = TOOLS / name
+    if not target.is_file():
+        temp = TOOLS / (name + ".tmp")
+        subprocess.run(["curl.exe", "-fsSL", "--retry", "3", "--connect-timeout", "30", url, "-o", temp], check=True)
+        temp.replace(target)
+    with target.open("rb") as f:
+        if hashlib.file_digest(f, "sha256").hexdigest() != sha:
+            raise ValueError("unexpected archive hash for " + name)
+    with zipfile.ZipFile(target) as z:
+        for info in z.infolist():
+            if folder == "vlc" and not info.filename.startswith(("classes.jar", "jni/arm64-v8a/")):
+                continue
+            z.extract(info, TOOLS / folder)
+    if not (TOOLS / folder / sentinel).is_file():
+        raise FileNotFoundError(sentinel)
+
+if __name__ == "__main__":
+    TOOLS.mkdir(exist_ok=True)
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(fetch, ARCHIVES))
+        list(pool.map(module, MODULES))
+    print("Player dependencies ready.")
