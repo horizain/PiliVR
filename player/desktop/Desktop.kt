@@ -36,6 +36,7 @@ open class DeskHost(api: Catalogue, val memory:Memory=Memory()): PortalHost {
         when(action){
             Action.QUALITY -> option=option.copy(depth=value,level=option.level.coerceAtLeast(1))
             Action.LEVEL -> option=option.copy(level=value)
+            Action.SPACE_DEPTH -> option=option.copy(spaceDepth=value)
             else -> {}
         }
         redraw()

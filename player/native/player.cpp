@@ -89,12 +89,13 @@ JNI_FN(proof)(JNIEnv* env,jobject self,jstring directory){
     }
 }
 #endif
-JNI_FN(config)(JNIEnv* env,jobject self,jint mode,jint strength,jint baseline){
+JNI_FN(config)(JNIEnv* env,jobject self,jint mode,jint strength,jint baseline,jint spaceDepth){
     if(auto app=get(env,self)){
         app->mode=(mode==512||mode==384)?mode:320;
         app->strength=std::clamp(int(strength),0,3);
         app->baseline=std::clamp(int(baseline),8000,12500);
-        LOGI("CONFIG mode=%d level=%d baseline=%.4f",int(app->mode),int(app->strength),app->baseline/10000.f);
+        app->spaceDepth=std::clamp(int(spaceDepth),75,135);
+        LOGI("CONFIG mode=%d level=%d baseline=%.4f space=%d",int(app->mode),int(app->strength),app->baseline/10000.f,int(app->spaceDepth));
         app->refresh();
     }
 }

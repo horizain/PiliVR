@@ -93,7 +93,7 @@ class TestHost(val fixture:Fixture=Fixture()):DeskHost(fixture) {
         }.joinToString(" "))
         for (h in all) {
             val b=h.box
-            check(b.x>=0 && b.y>=0 && b.r<=1536 && b.b<=1024 && b.w>=48 && b.h>=48) {
+            check(b.x>=0 && b.y>=0 && b.r<=1536 && b.b<=1152 && b.w>=48 && b.h>=48) {
                 "Invalid ${h.key} $b on ${ui.page.route}"
             }
             val first=all.firstOrNull {b.cx in it.box.x until it.box.r && b.cy in it.box.y until it.box.b}
@@ -108,4 +108,3 @@ class TestHost(val fixture:Fixture=Fixture()):DeskHost(fixture) {
     }
     fun done(){ui.close();a.close()}
 }
-

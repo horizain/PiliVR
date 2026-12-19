@@ -133,7 +133,7 @@ class AndroidPortal(private val app:MainActivity): PortalHost {
         val current=if (player!=null && player.started && !player.ended && app.failure.isEmpty())
             player.item?.label ?: app.playingKey.orEmpty() else ""
         return Options(app.mode,app.strength,d.eye,d.width,d.distance,(app.rateTenths+5)/10,
-            app.virtualTenths,current,player?.network==null && current.isNotEmpty(),app.interpolationEnabled)
+            app.virtualTenths,current,player?.network==null && current.isNotEmpty(),app.interpolationEnabled,app.spaceDepth)
     }
     override fun redraw() {
         if (app.browsing() && !app.dead && app.resumed) app.repaint()

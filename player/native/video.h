@@ -242,7 +242,7 @@ void main(){
         if(frame.tex)glDeleteTextures(1,&frame.tex);
         frame.tex=makeTexture(2*W,H);frame.width=W;
     }
-    const float* prepare(Zip& zip,GLuint source,float aspect,float shift,double& aiMs){
+    const float* prepare(Zip& zip,GLuint source,float aspect,float shift,double& aiMs,float space=1.f){
         attach(fbo,zip.small);
         glUseProgram(reduce2d);
         glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,source);
@@ -250,7 +250,7 @@ void main(){
         glViewport(0,0,zip.w,zip.h);glDrawArrays(GL_TRIANGLES,0,3);
         glReadPixels(0,0,zip.w,zip.h,GL_RGBA,GL_UNSIGNED_BYTE,zip.rgba.data());
         auto t=Clock::now();zip.infer();
-        const float* data=disparity.prepare(zip.smooth.data(),zip.w,zip.h,shift,aspect);
+        const float* data=disparity.prepare(zip.smooth.data(),zip.w,zip.h,shift,aspect,space);
         glBindTexture(GL_TEXTURE_2D,zip.depth);
         glTexSubImage2D(GL_TEXTURE_2D,0,0,0,zip.w,zip.h,GL_RED,GL_FLOAT,data);
         aiMs=millis(t);return data;
@@ -313,7 +313,7 @@ void main(){
         }
         glFinish();glcheck("interpolated midpoint");
     }
-    void draw(Zip& zip,Frame& frame,int W,float aspect,int strength,int baseline,int inspection,double& aiMs) {
+    void draw(Zip& zip,Frame& frame,int W,float aspect,int strength,int baseline,int inspection,double& aiMs,int spaceDepth=100) {
         const int H=videoHeight(W);
         if(frame.width!=W){
             // This slot is neither published nor being sampled by the OpenXR thread.
@@ -332,7 +332,7 @@ void main(){
             glReadPixels(0,0,zip.w,zip.h,GL_RGBA,GL_UNSIGNED_BYTE,zip.rgba.data());
             auto t=Clock::now();
             zip.infer();
-            data=disparity.prepare(zip.smooth.data(),zip.w,zip.h,shift,aspect);
+            data=disparity.prepare(zip.smooth.data(),zip.w,zip.h,shift,aspect,spaceDepth/100.f);
             aiMs=millis(t);
         }
         attach(fbo,frame.tex);
@@ -410,7 +410,7 @@ void main(){
         return bad*100>=total*80;
     }
     void run() {
-        int lastStream=-1,lastEpoch=-1,lastStrength=-1,lastMode=-1,lastBaseline=-1,lastWidth=-1,lastInspect=-1;
+        int lastStream=-1,lastEpoch=-1,lastStrength=-1,lastMode=-1,lastBaseline=-1,lastSpaceDepth=-1,lastWidth=-1,lastInspect=-1;
         uint64_t count=0,got=0,serial=0;
         int64_t timestamp=0,previousPts=0,sourcePeriod=0;
         bool latched=false,havePrevious=false,lastInterpolation=false;
@@ -429,10 +429,10 @@ void main(){
             if(!changed && signal==got)continue;
             serial=rev;
             int stream=app.stream,mode=app.mode,strength=app.strength,epoch=app.epoch;
-            int baseline=app.baseline,W=app.renderWidth;
+            int baseline=app.baseline,spaceDepth=app.spaceDepth,W=app.renderWidth;
             bool interpolation=app.interpolate&&motionReady;
             bool reset=stream!=lastStream||mode!=lastMode||epoch!=lastEpoch||strength!=lastStrength||
-                baseline!=lastBaseline||W!=lastWidth||interpolation!=lastInterpolation;
+                baseline!=lastBaseline||spaceDepth!=lastSpaceDepth||W!=lastWidth||interpolation!=lastInterpolation;
             int inspect=app.inspection;
             bool inspectionChanged=lastInspect!=inspect;
             lastInspect=inspect;
@@ -442,7 +442,7 @@ void main(){
                 havePrevious=false;previousIndex=-1;sourcePeriod=0;app.outputPeriodNs=0;
             }
             lastStream=stream;lastEpoch=epoch;lastMode=mode;lastStrength=strength;
-            lastBaseline=baseline;lastWidth=W;lastInterpolation=interpolation;
+            lastBaseline=baseline;lastSpaceDepth=spaceDepth;lastWidth=W;lastInterpolation=interpolation;
             auto started=Clock::now();
             bool fresh=signal!=got;
             if(fresh){
@@ -463,7 +463,7 @@ void main(){
                 int cur=(previousIndex+1)&1;
                 attach(fbo,rgb[cur]);use(reduce);glViewport(0,0,1920,1080);glDrawArrays(GL_TRIANGLES,0,3);
                 copyLuma(rgb[cur],lum[cur]);
-                prepare(zip,rgb[cur],app.aspect.load(),eyeShift(strength,baseline),aiMs);
+                prepare(zip,rgb[cur],app.aspect.load(),eyeShift(strength,baseline),aiMs,spaceDepth/100.f);
                 copyDepth(zip.depth,depthCopy[cur],zip.w,zip.h);
                 bool cut=!havePrevious||timestamp<=previousPts;
                 int64_t delta=timestamp-previousPts;
@@ -478,7 +478,7 @@ void main(){
                     bool motionCutNow=motionCut();
                     if(motionCutNow){
                         cut=true;zip.history=false;
-                        prepare(zip,rgb[cur],app.aspect.load(),eyeShift(strength,baseline),aiMs);
+                        prepare(zip,rgb[cur],app.aspect.load(),eyeShift(strength,baseline),aiMs,spaceDepth/100.f);
                         copyDepth(zip.depth,depthCopy[cur],zip.w,zip.h);
                     }
                     if(!cut){
@@ -503,7 +503,7 @@ void main(){
             }else{
                 int slot=reserveFrame();if(slot<0)break;
                 auto& frame=app.frames[slot];
-                draw(zip,frame,W,app.aspect.load(),strength,baseline,inspect,aiMs);
+                draw(zip,frame,W,app.aspect.load(),strength,baseline,inspect,aiMs,spaceDepth);
                 if(!publish(frame,slot,stream,mode,strength,timestamp,count,started))break;
                 if(fresh&&havePrevious&&timestamp>previousPts){
                     int64_t delta=timestamp-previousPts;
@@ -534,4 +534,3 @@ void main(){
         }
     }
 };
-

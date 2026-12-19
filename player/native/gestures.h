@@ -117,6 +117,16 @@ struct Gestures {
             }
         }
         if(kind==BROWSE){
+            // The depth slider is a continuous control. Start the same drag
+            // state used by the playback and display tracks before the browse
+            // click/scroll state claims the press.
+            for(int i=0;i<2;i++){
+                auto& ray=rays[i];
+                if(ray.press&&ray.hit.id==SPACE_DEPTH_TRACK){
+                    drag=i;dragTarget=SPACE_DEPTH_TRACK;lastX=std::clamp(int(ray.x),0,PW);
+                    lastDrag=Clock::now();pending=-1;send(dragTarget,lastX,0);return;
+                }
+            }
             float axis=0;
             for(int i=0;i<2;i++){
                 float v=WindowDrag::vertical(ctrl.hand[i].move);
@@ -183,7 +193,7 @@ struct Gestures {
         }else if(r.hit.id){
             LOGI("POINT hand=%d panel=%d target=%d x=%.1f y=%.1f",owner,kind,r.hit.id,r.x,r.y);
             lastX=int(r.x);
-            if(r.hit.id==SEEK_BAR||r.hit.id==WIDTH_TRACK||r.hit.id==DIST_TRACK){
+            if(r.hit.id==SEEK_BAR||r.hit.id==WIDTH_TRACK||r.hit.id==DIST_TRACK||r.hit.id==SPACE_DEPTH_TRACK){
                 drag=owner;dragTarget=r.hit.id;lastDrag=Clock::now();
             }
             send(r.hit.id,lastX,0);

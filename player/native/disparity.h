@@ -13,14 +13,21 @@ inline float eyeShift(int strength,int baseline){
 struct Disparity {
     std::vector<float> surface,upper,clean;
 
-    static float remap(float depth){
-        // More separation in the middle, with fixed endpoints and screen plane.
-        // Strictly increasing throughout [0,1], including the highlights.
-        float z=depth-.5f;
-        return .5f+z*(1.65f/(1.f+2.6f*z*z));
+    static float remap(float depth,float space=1.f){
+        // Start with the monotone inverse-depth curve used by the renderer.
+        // Apply a signed power around the screen plane. The power is monotone,
+        // keeps the screen plane fixed, and lets the foreground/background have
+        // separate conservative gains without changing their order.
+        const float z=std::clamp(depth,0.f,1.f)-.5f;
+        const float base=z*(1.65f/(1.f+2.6f*z*z));
+        const float u=std::clamp(std::abs(base)*2.f,0.f,1.f);
+        const float delta=std::clamp(space,.75f,1.35f)-1.f;
+        const float gamma=z>=0.f?1.f-.30f*delta:1.f+.18f*delta;
+        const float signedGain=std::copysign(.5f*std::pow(u,gamma),base);
+        return std::clamp(.5f+signedGain,0.f,1.f);
     }
 
-    const float* prepare(const float* depth,int width,int height,float shift,float aspect=16.f/9){
+    const float* prepare(const float* depth,int width,int height,float shift,float aspect=16.f/9,float space=1.f){
         if(shift<=0.f)return depth;
         surface.resize(width*height);
         upper.resize(width*height);
@@ -45,7 +52,7 @@ struct Disparity {
         for(int y=0;y<height;y++){
             int row=y*width;
             for(int x=0;x<width;x++){
-                const float d=remap(clean[row+x]);
+                const float d=remap(clean[row+x],space);
                 upper[row+x]=surface[row+x]=d;
             }
             for(int i=row+1;i<row+width;i++){

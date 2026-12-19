@@ -86,6 +86,11 @@ object PortalTest {
         check(h.last?.id?.endsWith("/6")==true && !h.stereo)
         back();route(LOCAL)
         tap("settings");route(SETTINGS)
+        val depthTrack=u.targets.first { it.key=="spaceDepth" }
+        check(depthTrack.id==Portal.SPACE_DEPTH_TRACK_ID)
+        check(u.drag(depthTrack.id,depthTrack.box.r,1) && h.option.spaceDepth==135)
+        check(u.drag(depthTrack.id,depthTrack.box.x,2) && h.option.spaceDepth==75)
+        h.redraw()
         for(n in listOf(320,384,512)) {tap("depth:$n");check(h.option.depth==n)}
         for(n in 0..3) {tap("level:$n");check(h.option.level==n)}
         tap("display");check(h.action==Action.DISPLAY)

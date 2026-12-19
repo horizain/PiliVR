@@ -16,7 +16,7 @@ enum Command { MENU=2, OK=5, LEFT, RIGHT, UP, DOWN, TOOLBAR, CONFIRM=13, APP_MEN
 enum PanelKind { HIDDEN=0, BAR, LIST, CALIBRATION, LOADING, DISPLAY, BROWSE, TOOLS };
 inline int panelRows(int kind){return kind==BROWSE?BROWSE_ROWS:PH;}
 inline int panelPixels(int w,int kind){return w*panelRows(kind)/PW;}
-constexpr int SEEK_BAR=100,WIDTH_TRACK=116,DIST_TRACK=117;
+constexpr int SEEK_BAR=100,WIDTH_TRACK=116,DIST_TRACK=117,SPACE_DEPTH_TRACK=118;
 struct Target { int id,left,top,right,bottom; };
 
 inline XrVector3f add(XrVector3f a,XrVector3f b){return {a.x+b.x,a.y+b.y,a.z+b.z};}

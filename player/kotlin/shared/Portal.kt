@@ -639,7 +639,7 @@ class Portal(val host: PortalHost, val api: Catalogue, val shelf: Shelf) {
         if (targets.map { it.key to it.box } != result.map { it.key to it.box }) {
             serial = if (serial>=10_000_000) 1 else serial+1
         }
-        result.forEachIndexed { i,h -> h.id=10000+serial*128+i }
+        result.forEachIndexed { i,h -> h.id=if(h.key=="spaceDepth") SPACE_DEPTH_TRACK_ID else 10000+serial*128+i }
         targets=result
     }
     fun rects(): IntArray {
@@ -706,6 +706,9 @@ class Portal(val host: PortalHost, val api: Catalogue, val shelf: Shelf) {
         }
     }
     companion object {
+        // Kept outside the rolling target-id range so native gesture code can
+        // recognize this continuous control across redraws.
+        const val SPACE_DEPTH_TRACK_ID=118
         val topics=listOf("","海洋纪录片","航拍中国","城市漫步","星空延时","音乐现场","山地骑行","数码影像")
         val tabs=listOf(HOME,POPULAR,FOLLOW,LATER)
         val feeds=setOf(HOME,POPULAR,RESULTS,RELATED,FOLLOW,CLOUD_HISTORY,CLOUD_LATER,FAVORITES)
