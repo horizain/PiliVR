@@ -5,8 +5,8 @@ import java.util.Locale
 
 data class Options(val depth: Int = 384, val level: Int = 2, val eye: Int = 2400, val width: Int = 52,
                    val distance: Int = 31, val hz: Int = 0, val baseline: Int = 0, val current: String = "",
-                   val audio: Boolean = false, val interpolate: Boolean = false)
-enum class Action { PICK, KEYBOARD, DISPLAY, IPD, QUALITY, LEVEL, CENTER, RESUME, AUDIO, RESTART, EXIT, CLEAR_HISTORY, INTERPOLATE }
+                   val audio: Boolean = false, val interpolate: Boolean = false, val spaceDepth: Int = 100)
+enum class Action { PICK, KEYBOARD, DISPLAY, IPD, QUALITY, LEVEL, CENTER, RESUME, AUDIO, RESTART, EXIT, CLEAR_HISTORY, INTERPOLATE, SPACE_DEPTH }
 
 interface PortalHost {
     fun refreshImages() {}
@@ -31,7 +31,7 @@ class Page(val route: Route, var query: String = "", var seed: Video? = null) {
     var scrollY=-1
     var introLines=0
     val columns get()=when(route){LOCAL,COMMENTS,INTRO->1;PARTS,FOLDERS->2;else->3}
-    val pitch get()=when(route){LOCAL->150;COMMENTS->207;INTRO->48;PARTS->153;FOLDERS->152;HOME->308;else->318}
+    val pitch get()=when(route){LOCAL->150;COMMENTS->207;INTRO->48;PARTS->153;FOLDERS->152;HOME->245;else->318}
     val top get()=when(route){HOME->109;INTRO->240;else->207}
     val bottom get()=if(route==INTRO)954 else 1002
     fun limit(total:Int):Int {
@@ -659,6 +659,15 @@ class Portal(val host: PortalHost, val api: Catalogue, val shelf: Shelf) {
         val t=targets.firstOrNull { it.id==id } ?: return
         page.focus=""
         t.press()
+    }
+    /** Update the continuous 3D depth control while the pointer is dragging. */
+    fun drag(id: Int, x: Int, phase: Int): Boolean {
+        if (!active) return false
+        val t=targets.firstOrNull { it.id==id } ?: return false
+        if (t.key != "spaceDepth") return false
+        val value=((x-t.box.x)*60f/t.box.w+75f).toInt().coerceIn(75,135)
+        host.act(Action.SPACE_DEPTH,value)
+        return true
     }
     fun press(key: String) {
         if (active) targets.firstOrNull { it.key==key }?.press?.invoke()
