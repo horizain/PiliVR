@@ -658,7 +658,7 @@ public final class MainActivity extends Activity {
     }
     void repaint(){
         if(!booted||dead)return;
-        if(playingKey==null&&pending==null&&!picking&&!menu){
+        if(pending==null&&!picking&&!menu&&(playingKey==null||video==null||!video.started)){
             menu=true;
             browser.open();
         }
