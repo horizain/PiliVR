@@ -220,12 +220,12 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
         beginList()
         val v=ui.hero(p)
         if(p.scrollY<430){
-        val hero=Box(108,109,1320,344)
+        val hero=Box(148,109,1240,360)
         c.fill(hero,29,0xff092a3c.toInt())
         if (v!=null) {
-            val image=Box(500,109,928,344)
+            val image=Box(520,109,868,360)
             cover(v,image,29)
-            c.gradient(Box(image.x-2,109,585,344),0,0xff092a3c.toInt(),0x00092a3c,true)
+            c.gradient(Box(image.x-2,109,520,360),0,0xff092a3c.toInt(),0x00092a3c,true)
             c.gradient(hero,29,0x04041016,0x45030c14)
             val size=when {
                 c.measure(v.label,62,true)<720 -> 62
@@ -234,9 +234,9 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
             }
             val ls=lines(v.label,size,765,true,2)
             if (ls.size>1) {
-                line(ls[0],150,185,size,690,INK,true)
-                line(ls[1],150,236,size,690,INK,true)
-            } else line(ls.firstOrNull().orEmpty(),150,222,size,690,INK,true)
+                line(ls[0],185,185,size,650,INK,true)
+                line(ls[1],185,236,size,650,INK,true)
+            } else line(ls.firstOrNull().orEmpty(),185,222,size,650,INK,true)
             val tag=when {
                 v.position>0 -> "已看 "+duration(v.position)
                 v.duration>0 -> duration(v.duration)
@@ -246,11 +246,11 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
             line(v.creator.ifEmpty { if(v.local) "本地片库" else "哔哩哔哩" }+"    ·    "+tag,79,282,27,684,SUB)
             if (p.waiting && p.list.isEmpty() && v.id=="demo") tinyBadge("正在加载推荐",1260,132)
             val label=if(v.position>0) "3D 续播" else "3D 播放"
-            button("hero:play",Box(150,313,234,73),label,Icon.PLAY,primary=true,size=31,filled=true) {ui.play(v)}
-            circle("hero:later",405,313,Icon.SAVED,
+            button("hero:play",Box(185,326,234,73),label,Icon.PLAY,primary=true,size=31,filled=true) {ui.play(v)}
+            circle("hero:later",440,326,Icon.SAVED,
                 ui.shelf.later.any { it.id==v.id },73){ui.mark(v,false)}
-            button("hero:info",Box(500,316,146,66),"详情",Icon.NEXT,size=25) {ui.detail(v)}
-            progress(v,Box(152,413,411,7))
+            button("hero:info",Box(535,329,146,66),"详情",Icon.NEXT,size=25) {ui.detail(v)}
+            progress(v,Box(187,430,411,7))
             hit("hero:cover:"+v.id,Box(616,115,906,331)){ui.detail(v)}
         } else {
             center(if (p.waiting) "正在准备推荐…" else "从本地视频开始",768,276,42,900,INK,true)
