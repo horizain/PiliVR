@@ -44,13 +44,6 @@ internal class Covers(private val app: MainActivity) {
         val file=ref=="demo" || ref.startsWith("content://")
         (if (file) localPool else pool).execute {
             if(closed) return@execute
-            if(ref !in visible) {
-                app.ui.post {
-                    jobs.remove(ref)
-                    if(!closed && ref in visible && app.browsing()) get(ref)
-                }
-                return@execute
-            }
             val image=try {
                 if(file) local(ref) else CoverDecoder.decode(Web.image(ref))
             } catch (e:Exception) {
