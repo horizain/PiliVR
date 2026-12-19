@@ -454,9 +454,10 @@ void main(){
         }
 #endif
         RenderSet& r=*renderSet;
-        // Browse keeps the movie quad visible beside the list panel. This enables
-        // the B layout's dual-window mode while retaining the independent UI layer.
-        const bool film=(slot>=0&&panelKind!=CALIBRATION) ||
+        // Regular browse keeps the movie quad visible beside the list panel.
+        // The home landing layer intentionally starts clean after returning
+        // from playback, while detail and library pages retain dual-window mode.
+        const bool film=(slot>=0&&panelKind!=CALIBRATION&&panelKind!=BROWSE_HOME) ||
                         (panelKind==BROWSE&&r.filmId!=0);
         const bool panel=show&&r.hudVersion!=0;
         const bool pointers=panel&&(pointing.rays[0].visible||pointing.rays[1].visible);
