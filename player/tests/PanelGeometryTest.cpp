@@ -68,7 +68,7 @@ static void manipulate(){
         for(int sx:{-1,1})for(int sy:{-1,1}){
             w=base;
             assert(g.begin(w,view,hand,film,sx,sy));
-            auto h=hand;h.position.x+=sx*.4f;h.position.y+=sy*.225f;
+            auto h=hand;h.position.x+=sx*.4f;h.position.y+=sy*.3f;
             assert(g.update(w,view,h,0,.01f));
             assert(std::abs(w.width-base.width-.4f)<.0001f&&w.distance==base.distance);
             assert(std::abs((w.x-.5f*sx*w.width)-(base.x-.5f*sx*base.width))<.0001f);
