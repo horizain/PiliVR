@@ -220,12 +220,12 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
         beginList()
         val v=ui.hero(p)
         if(p.scrollY<430){
-        val hero=Box(178,109,1180,340)
+        val hero=Box(178,155,1180,340)
         c.fill(hero,29,0xff092a3c.toInt())
         if (v!=null) {
-            val image=Box(520,109,838,340)
+            val image=Box(520,155,838,340)
             cover(v,image,29)
-            c.gradient(Box(image.x-2,109,500,340),0,0xff092a3c.toInt(),0x00092a3c,true)
+            c.gradient(Box(image.x-2,155,500,340),0,0xff092a3c.toInt(),0x00092a3c,true)
             c.gradient(hero,29,0x04041016,0x45030c14)
             val size=when {
                 c.measure(v.label,62,true)<720 -> 62
@@ -234,42 +234,38 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
             }
             val ls=lines(v.label,size,765,true,2)
             if (ls.size>1) {
-                line(ls[0],210,185,size,610,INK,true)
-                line(ls[1],210,236,size,610,INK,true)
-            } else line(ls.firstOrNull().orEmpty(),210,222,size,610,INK,true)
+                line(ls[0],210,231,size,610,INK,true)
+                line(ls[1],210,282,size,610,INK,true)
+            } else line(ls.firstOrNull().orEmpty(),210,268,size,610,INK,true)
             val tag=when {
                 v.position>0 -> "已看 "+duration(v.position)
                 v.duration>0 -> duration(v.duration)
                 v.local -> "本机视频"
                 else -> v.id
             }
-            line(v.creator.ifEmpty { if(v.local) "本地片库" else "哔哩哔哩" }+"    ·    "+tag,79,282,27,684,SUB)
+            line(v.creator.ifEmpty { if(v.local) "本地片库" else "哔哩哔哩" }+"    ·    "+tag,79,328,27,684,SUB)
             if (p.waiting && p.list.isEmpty() && v.id=="demo") tinyBadge("正在加载推荐",1260,132)
             val label=if(v.position>0) "3D 续播" else "3D 播放"
-            button("hero:play",Box(210,306,234,73),label,Icon.PLAY,primary=true,size=31,filled=true) {ui.play(v)}
-            circle("hero:later",465,306,Icon.SAVED,
+            button("hero:play",Box(210,352,234,73),label,Icon.PLAY,primary=true,size=31,filled=true) {ui.play(v)}
+            circle("hero:later",465,352,Icon.SAVED,
                 ui.shelf.later.any { it.id==v.id },73){ui.mark(v,false)}
-            button("hero:info",Box(560,309,146,66),"详情",Icon.NEXT,size=25) {ui.detail(v)}
-            progress(v,Box(212,413,411,7))
-            hit("hero:cover:"+v.id,Box(616,115,906,331)){ui.detail(v)}
+            button("hero:info",Box(560,355,146,66),"详情",Icon.NEXT,size=25) {ui.detail(v)}
+            progress(v,Box(212,459,411,7))
+            hit("hero:cover:"+v.id,Box(616,161,906,331)){ui.detail(v)}
         } else {
-            center(if (p.waiting) "正在准备推荐…" else "从本地视频开始",768,276,42,900,INK,true)
-            button("browse",Box(634,310,268,72),"本地片库",Icon.LOCAL,filled=true){ui.go(LOCAL)}
+            center(if (p.waiting) "正在准备推荐…" else "从本地视频开始",768,322,42,900,INK,true)
+            button("browse",Box(634,356,268,72),"本地片库",Icon.LOCAL,filled=true){ui.go(LOCAL)}
         }
         c.edge(hero,29,0x24efffff,1.4f)
-        val caption=p.query.ifEmpty {p.source.ifBlank {"为你推荐"}}
-        line(caption,48,518,35,248,INK,true)
-        val right=48+c.measure(caption,35,true).roundToInt()
-        c.path(floatArrayOf(right+17f,496f,right+28f,507f,right+39f,496f),SUB,3.5f)
-        hit("topics",Box(40,466,right+11,68)){ui.confirm("topics")}
+        val activeName=p.query.ifEmpty {"推荐"}
         val sections=listOf("推荐","热门","继续观看","本地")
-        sections.forEachIndexed { i,name -> button("section:$name",Box(690+i*110,474,100,54),name,on=(caption==name),primary=(caption==name),size=22){ if(name=="本地") ui.go(LOCAL) else ui.topic(name) } }
+        sections.forEachIndexed { i,name -> button("section:$name",Box(690+i*110,92,100,54),name,on=(activeName==name),primary=(activeName==name),size=22){ if(name=="本地") ui.go(LOCAL) else ui.topic(name) } }
         if (o.current.isNotBlank()) {
             button("return",Box(322,471,221,58),"返回播放",Icon.PLAY,size=24) {ui.host.act(Action.RESUME)}
         }
-        if (!p.waiting && p.query.isEmpty()) button("refresh",Box(1140,474,100,55),"换一批",Icon.RELOAD,size=23){ui.refresh()}
-        if (p.query.isNotEmpty()) button("resetTopic",Box(1140,474,100,55),"回到推荐",Icon.BACK,size=23){ui.topic("")}
-        pager(474)
+        if (!p.waiting && p.query.isEmpty()) button("refresh",Box(1140,92,100,55),"换一批",Icon.RELOAD,size=23){ui.refresh()}
+        if (p.query.isNotEmpty()) button("resetTopic",Box(1140,92,100,55),"回到推荐",Icon.BACK,size=23){ui.topic("")}
+        pager(530)
         }
         val cards=ui.entries(p)
         if (cards.isEmpty()) {

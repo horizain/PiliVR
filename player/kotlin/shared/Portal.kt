@@ -32,7 +32,7 @@ class Page(val route: Route, var query: String = "", var seed: Video? = null) {
     var introLines=0
     val columns get()=when(route){LOCAL,COMMENTS,INTRO->1;PARTS,FOLDERS->2;else->3}
     val pitch get()=when(route){LOCAL->150;COMMENTS->207;INTRO->48;PARTS->153;FOLDERS->152;HOME->308;else->318}
-    val top get()=when(route){HOME->109;INTRO->240;else->207}
+    val top get()=when(route){HOME->155;INTRO->240;else->207}
     val bottom get()=if(route==INTRO)1080 else 1130
     fun limit(total:Int):Int {
         val rows=(total+columns-1)/columns
