@@ -28,6 +28,8 @@ internal class Covers(private val app: MainActivity) {
         override fun sizeOf(key:String,value:Bitmap)=value.allocationByteCount
     }
     private val jobs=mutableSetOf<String>()
+    // Keep the last successful cover visible while a refresh or cache refill is in flight.
+    private val stable=LinkedHashMap<String,Bitmap>(64,0.75f,true)
     private val visible=java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val failures=mutableMapOf<String,Long>()
     private var redraw=false
@@ -38,7 +40,8 @@ internal class Covers(private val app: MainActivity) {
 
     fun get(ref:String):Bitmap? {
         visible.add(ref)
-        cache.get(ref)?.let { return it }
+        cache.get(ref)?.let { stable[ref]=it; return it }
+        stable[ref]?.let { return it }
         if(closed || ref in jobs || (failures[ref] ?: 0)>SystemClock.uptimeMillis()) return null
         jobs.add(ref)
         val file=ref=="demo" || ref.startsWith("content://")
@@ -56,6 +59,8 @@ internal class Covers(private val app: MainActivity) {
                 jobs.remove(ref)
                 if (image!=null) {
                     cache.put(ref,image)
+                    stable[ref]=image
+                    while(stable.size>64) stable.remove(stable.entries.first().key)
                     failures.remove(ref)
                 } else {
                     if(failures.size>=128) failures.clear()
