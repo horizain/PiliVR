@@ -21,23 +21,23 @@ interface Surface2D {
     fun photo(ref: String, b: Box, radius: Int): Boolean
     fun code(link: String, b: Box)
     fun backdrop(frame: Box) {
-        gradient(frame,56,0xfff5f4ef.toInt(),0xffd8d2cb.toInt())
-        glow(frame,56,144,115,729,0x24ffffff)
-        glow(frame,56,1250,823,624,0x18ffffff)
-        glow(frame,56,593,820,592,0x14ffffff)
-        glow(frame,56,1290,-246,776,0x12ffffff)
+        gradient(frame,56,0xb41c1c1c.toInt(),0xcc101010.toInt())
+        glow(frame,56,144,115,729,0x18ffffff)
+        glow(frame,56,1250,823,624,0x0fffffff)
+        glow(frame,56,593,820,592,0x0cffffff)
+        glow(frame,56,1290,-246,776,0x09ffffff)
     }
 }
 
-internal const val MINT = 0xff242326.toInt()
-internal val INK = 0xff202126.toInt()
-internal val SUB = 0xff626368.toInt()
-internal val SOFT = 0xff85878d.toInt()
-internal val NIGHT = 0xfff0eeea.toInt()
-internal const val GLASS = 0x38ffffff
-internal const val LINE = 0x38202126
-internal val PALE = 0xff3c3c42.toInt()
-internal val WARM = 0xff9b642e.toInt()
+internal const val MINT = -1 // Neutral foreground on the glass controls.
+internal val INK = 0xfff5f9ff.toInt()
+internal val SUB = 0xffbed0df.toInt()
+internal val SOFT = 0xff96afc2.toInt()
+internal val NIGHT = 0xff071e26.toInt()
+internal const val GLASS = 0x18ffffff
+internal const val LINE = 0x38e4f8ff
+internal val PALE = 0xffdffaf3.toInt()
+internal val WARM = 0xffffc894.toInt()
 
 internal enum class Icon {
     PLAY, BACK, NEXT, UP, SEARCH, ACCOUNT, HEART, CLOCK, SAVED, HOME, SLIDERS, LOCAL, HISTORY, ADD,

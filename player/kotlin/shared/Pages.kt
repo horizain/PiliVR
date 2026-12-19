@@ -279,7 +279,7 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
             }
         }
         rows(cards,548) { i,it ->
-            card(it,i,Box(46+i%4*358,548+i/4*p.pitch,340,245))
+            card(it,i,Box(46+i%3*489,548+i/3*p.pitch,466,291))
         }
         endList(cards.size)
     }
