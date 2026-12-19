@@ -33,3 +33,6 @@ bench/colab_candidates/
 player/checks/
 src/**/bin/
 src/**/obj/
+
+bench/training/
+bench/experiments/**/*.pth.gz
