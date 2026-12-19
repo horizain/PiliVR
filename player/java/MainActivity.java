@@ -322,6 +322,12 @@ public final class MainActivity extends Activity {
                 if(action==Cinema.OPTIONS){playFocus=0;quickSettings=!quickSettings;reveal(5500);return;}
                 if(action==Cinema.MAP){setInspection((inspection+1)%3);return;}
                 if(action>=Cinema.INSPECT && action<Cinema.INSPECT+3){setInspection(action-Cinema.INSPECT);return;}
+                if(action>=Cinema.SPACE_DEPTH && action<Cinema.SPACE_DEPTH+4){
+                    int[] values={75,100,125,135};
+                    spaceDepth=values[action-Cinema.SPACE_DEPTH];
+                    if(!muted)library.prefs.edit().putInt("spaceDepth",spaceDepth).apply();
+                    applyConfig();repaint();return;
+                }
                 if(action>=Cinema.STRENGTH && action<Cinema.STRENGTH+4){
                     strength=action-Cinema.STRENGTH;
                     if(strength>0){

@@ -10,7 +10,7 @@ data class NowPlaying(val title:String, val elapsed:Long, val duration:Long, val
                       val ended:Boolean, val seeking:Boolean, val message:String, val depth:Int,
                       val strength:Int, val inspection:Int, val screen:Int, val hz:Int,
                       val sourceW:Int,val sourceH:Int, val expanded:Boolean,val focus:Int=0,
-                      val screenWidth:Int=52,val screenDistance:Int=31)
+                      val screenWidth:Int=52,val screenDistance:Int=31,val spaceDepth:Int=100)
 
 object Cinema {
     const val PLAY=5
@@ -24,6 +24,7 @@ object Cinema {
     const val STRENGTH=120
     const val INSPECT=130
     const val MAP=140
+    const val SPACE_DEPTH=150
     const val REWIND=141
     const val FORWARD=142
     const val L=285
@@ -159,19 +160,21 @@ private class PlayPanel(val c:Surface2D,val s:NowPlaying) {
         }
     }
     private fun settings(){
-        val card=Box(221,25,1094,590)
+        val card=Box(221,5,1094,630)
         c.smoke(card,69,true)
         pict(Cinema.OPTIONS,Icon.BACK,306,104,38,white,74)
         c.text("播放设置",361f,118f,41,white,true)
         c.text("单眼 ${s.screen}    ·    ${s.hz} Hz",857f,113f,25,label,false)
         pict(Cinema.HIDE,Icon.CLOSE,1230,104,36,label,74)
-        for(yy in listOf(153,261,368))c.fill(Box(284,yy,968,1),0,0x27ffffff)
+        for(yy in listOf(153,261,368,475))c.fill(Box(284,yy,968,1),0,0x27ffffff)
         row(209,"立体强度",Icon.EYE,Cinema.levels,s.strength,List(4){Cinema.STRENGTH+it})
         row(315,"估深分辨率",Icon.LAYERS,Cinema.depths.map{it.toString()},Cinema.depths.indexOf(s.depth),Cinema.depths)
         row(421,"深度图",Icon.DEPTH,Cinema.inspection,s.inspection,List(3){Cinema.INSPECT+it})
-        c.fill(Box(284,477,968,1),0,0x27ffffff)
+        val depthValues=listOf(75,100,125,135)
+        row(528,"视差自定义",Icon.AIM,depthValues.map{"${it}%"},depthValues.indexOf(s.spaceDepth).coerceAtLeast(0),List(4){Cinema.SPACE_DEPTH+it})
+        c.fill(Box(284,556,968,1),0,0x27ffffff)
         for(i in 0..1){
-            val b=Box(278+i*504,505,475,83)
+            val b=Box(278+i*504,570,475,55)
             c.veil(b.inset(3))
             val icon=if(i==0)Icon.SCREEN else Icon.AIM
             c.icon(icon,b.x+37,b.cy,34,label)

@@ -220,7 +220,7 @@ final class Hud {
         browseTargets=a.browser.transport(c,new NowPlaying(title,t,v.duration(),a.paused,a.ended,
             a.seekPreview>=0,status,a.mode,a.strength,a.inspection,a.actualEye>0?a.actualEye:a.display.eye,
             Math.round(a.rateTenths/10f),v.width,v.height,a.quickSettings,a.playFocus,
-            a.display.width,a.display.distance));
+            a.display.width,a.display.distance,a.spaceDepth));
     }
 }
 
