@@ -4,7 +4,7 @@
 #include <algorithm>
 #include <cmath>
 
-constexpr int PW=1536,PH=640;
+constexpr int PW=1536,PH=864;
 inline int videoHeight(int eye){return eye*9/16;}
 inline int uiHeight(int eye){return eye*PH/PW;}
 inline bool eyeSize(int width){return width==1920||width==2400||width==2880;}
@@ -133,3 +133,4 @@ struct Ray {
             && std::abs(std::abs(y-432.f)-432.f)<48.f;
     }
 };
+
