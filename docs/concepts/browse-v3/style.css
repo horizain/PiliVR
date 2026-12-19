@@ -164,3 +164,11 @@ body.cinema:before{background:linear-gradient(120deg,#11182688,#18233455),url(..
 #theatre .row.on:hover{background:linear-gradient(135deg,#304058,#2a354b)}
 .card:hover .pick{background:linear-gradient(135deg,#2b374b,#263247);border-radius:24px;box-shadow:inset 0 1px 0 #ffffff20,0 7px 20px #07101d55}
 .card:hover .art{outline:0;outline-offset:0;box-shadow:0 0 0 2px #ffffff38,0 7px 20px #07101d55}
+/* ui-b-experiment polish: strengthen content hierarchy without changing the main branch. */
+header{background:linear-gradient(180deg,#ffffffb8,transparent);border-bottom:1px solid #ffffff68}
+nav{background:#dfe2e5b8;box-shadow:inset 0 1px #fff,0 2px 10px #5c616a18}
+section:before{background:linear-gradient(90deg,#eee9e5 0%,#e8e0db 26%,#e8e0db00 50%,transparent 64%,#d4c7c0 87%),url(../../../player/checks/v050/guest/featured.png) 395px -245px/1790px auto no-repeat}
+#scroll{scroll-behavior:smooth}
+#grid{align-items:start}
+.card .pick{transition:background .16s ease,box-shadow .16s ease,transform .16s ease}
+.card:hover .pick{transform:translateY(-2px)}
