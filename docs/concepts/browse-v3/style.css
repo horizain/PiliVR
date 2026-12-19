@@ -172,3 +172,8 @@ section:before{background:linear-gradient(90deg,#eee9e5 0%,#e8e0db 26%,#e8e0db00
 #grid{align-items:start}
 .card .pick{transition:background .16s ease,box-shadow .16s ease,transform .16s ease}
 .card:hover .pick{transform:translateY(-2px)}
+/* Keep the selected-card layer readable against the light shell. */
+.card:hover .title,.card:hover .meta{color:#f1f5f9}
+.card:hover .meta{opacity:.82}
+.card:hover .pick:after{content:"";display:block;position:absolute;left:18px;right:18px;bottom:5px;height:3px;border-radius:3px;background:#9cebe1;opacity:.75}
+.card .pick{position:relative}
