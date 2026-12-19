@@ -75,7 +75,7 @@ PICO 4 Ultra 的 5.15.8 内置《使用引导》在“如何调整全景屏？�
 
 ## 当前实现
 
-- [Kotlin 页面与业务](kotlin/shared) 负责选片、搜索、详情、账号和网络请求。浏览页用 1536 × 864 逻辑坐标，播放控制栏、银幕和标定页保持 1536 × 640。两者共用 [C++ 指向逻辑](native/panel_geometry.h)。浏览时暂停影片，复用闲置的 16∶9 四边形，返回时重新提交双眼画面。[暮湖](assets/README.md)采用独立全景合成层，背景渐变有单独缓存，文本和封面按当前单眼档位绘制。
+- [Kotlin 页面与业务](kotlin/shared) 负责选片、搜索、详情、账号和网络请求。浏览页用 1536 × 1152 逻辑坐标，播放控制栏、银幕和标定页保持 1536 × 640。两者共用 [C++ 指向逻辑](native/panel_geometry.h)。浏览时暂停影片，复用闲置的 16∶9 四边形，返回时重新提交双眼画面。[暮湖](assets/README.md)采用独立全景合成层，背景渐变有单独缓存，文本和封面按当前单眼档位绘制。
 - [Android 接口](kotlin/android) 接入系统输入、授权文件和本机偏好。[Java 播放器](java/Playback.java) 支持本地文件、单段 MP4 和 DASH 音视频双轨。根据实际返回的编码和画质选择常规视频轨道，优先 AVC，音频取可用的高码率轨，网络错误时尝试同轨备用地址。
 
 - [LibVLC Android](https://repo.maven.apache.org/maven2/org/videolan/android/libvlc-all/3.7.8/) 从文件描述符读取片源，优先用 MediaCodec 硬解到 OES 外部纹理。音频输出为双声道，向后补偿 40 ms 作为初值。当前没有字幕合成、弹幕渲染或 DRM 播放。外部音轨与字幕未做自动匹配。

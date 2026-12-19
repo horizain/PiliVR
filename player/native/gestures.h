@@ -75,7 +75,10 @@ struct Gestures {
             if(kind==BROWSE&&r.corner(BROWSE_ROWS))corner[i]=(r.x<768.f)==(r.y<BROWSE_ROWS*.5f)?4:3;
             if(kind==BAR||kind==HIDDEN){
                 auto& s=screenRays[i];
-                s.project(film.pose(origin),h.pose.position,dir,{},BROWSE,film.width);
+                // The movie transport uses the independent 1536x640 HUD
+                // layer. Using BROWSE here couples its ray to the taller
+                // browse texture and shifts every control after a resize.
+                s.project(film.pose(origin),h.pose.position,dir,{},BAR,film.width);
                 if(kind==BAR&&!r.hit.id&&s.corner(PH))corner[i]=(s.x<768.f)==(s.y<PH*.5f)?4:3;
                 if(corner[i]||(grab==i&&move.sx))r.end=s.end;
             }

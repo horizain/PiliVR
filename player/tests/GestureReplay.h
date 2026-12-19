@@ -35,7 +35,7 @@ struct Replay {
     void aim(int i,int kind,float x,float y,bool film=false){
         auto plane=film?g.film.pose(origin):g.planeFor(origin,kind,screen);
         float w=film?g.film.width:g.width(kind);
-        float rows=film?864.f:float(panelRows(kind));
+        float rows=film?float(PH):float(panelRows(kind));
         auto& h=hand[i];h.valid=true;
         XrVector3f start{i?.22f:-.22f,-.17f,-.35f};
         auto p=add(plane.position,{(x-768.f)*w/1536.f,(rows*.5f-y)*w/1536.f,0});
@@ -66,14 +66,16 @@ static void replay(){
         h.move={};h.squeeze=h.squeezeStart=true;r.frame(BROWSE);
         h.move={0,1};r.frame(BROWSE);
         assert(r.g.window.distance>z);h.move={};release(BROWSE);r.only(191);
-        r.aim(i,BROWSE,768,849);
+        // The browse layer grew from 1024 to 1152 rows. Keep this point on
+        // the bottom transport strip instead of relying on the old pixel.
+        r.aim(i,BROWSE,768,panelRows(BROWSE)-175);
         press(BROWSE);h.pose.position.z+=.17f;r.frame(BROWSE);
         assert(r.g.window.distance<z);release(BROWSE);r.only(191);
         for(int k:{BROWSE,BAR}){
             const bool movie=k==BAR;
             auto& w=movie?r.g.film:r.g.window;
             const float width=w.width;
-            r.aim(i,k,1515,852,movie);
+            r.aim(i,k,1515,movie?float(PH-32):float(panelRows(BROWSE)-32),movie);
             press(k);
             assert(r.g.grab==i&&r.g.move.sx==1&&r.g.move.sy==-1);
             h.pose.position.x+=.2f;r.frame(k);

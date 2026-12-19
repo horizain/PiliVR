@@ -13,10 +13,10 @@ using std::vector;
 static long long rays=0;
 static void simulate(int kind,const vector<Target>& targets,WindowPlacement win={}){
     const float w=kind==BROWSE?win.width:panelWidth(kind);
-    const float h=w*(kind==BROWSE?2.f/3.f:5.f/12.f);
-    const int rows=kind==BROWSE?1024:640;
+    const float h=w*(kind==BROWSE?3.f/4.f:5.f/12.f);
+    const int rows=kind==BROWSE?BROWSE_ROWS:640;
     for(int eye:{1920,2400,2880}){
-        assert(panelPixels(eye,kind)==(kind==BROWSE?eye*2/3:eye*5/12));
+        assert(panelPixels(eye,kind)==(kind==BROWSE?eye*3/4:eye*5/12));
         for(float yaw:{-1.1f,0.f,.78f}){
             XrPosef eyePose{{0,std::sin(yaw*.5f),0,std::cos(yaw*.5f)},{.12f,1.45f,-.53f}};
             auto plane=panelPose(eyePose,kind,win);
@@ -70,10 +70,12 @@ static void manipulate(){
             assert(g.begin(w,view,hand,film,sx,sy));
             auto h=hand;h.position.x+=sx*.4f;h.position.y+=sy*.3f;
             assert(g.update(w,view,h,0,.01f));
-            assert(std::abs(w.width-base.width-.4f)<.03f&&w.distance==base.distance);
+            const float aspect=film?9.f/16.f:3.f/4.f;
+            const float expected=(.4f+.3f*aspect)/(1.f+aspect*aspect);
+            assert(std::abs(w.width-base.width-expected)<.03f&&w.distance==base.distance);
             assert(std::abs((w.x-.5f*sx*w.width)-(base.x-.5f*sx*base.width))<.0001f);
-            assert(std::abs((w.y-base.y)-sy*(w.width-base.width)*.5f*.75f)<.001f);
-            assert(g.update(w,view,h,0,.01f)&&std::abs(w.width-base.width-.4f)<.03f);
+            assert(std::abs((w.y-base.y)-sy*(w.width-base.width)*.5f*aspect)<.001f);
+            assert(g.update(w,view,h,0,.01f)&&std::abs(w.width-base.width-expected)<.03f);
         }
     }
     assert(WindowDrag::vertical({0,.12f})==0&&WindowDrag::vertical({1,.5f})==0);

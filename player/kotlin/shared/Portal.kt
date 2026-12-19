@@ -69,7 +69,10 @@ class Page(val route: Route, var query: String = "", var seed: Video? = null) {
     var status: LoginStatus? = null
     var dialog = ""
     val step get() = when (route) {
-        HOME -> 3
+        // The browse layer is 1536x1152. Two 3-column rows fit below the
+        // hero, so keep both rows in the first home page instead of leaving
+        // the lower half of the window unused.
+        HOME -> 6
         PARTS, FOLDERS -> 8
         COMMENTS -> 3
         LOCAL -> 4
