@@ -13,10 +13,10 @@ using std::vector;
 static long long rays=0;
 static void simulate(int kind,const vector<Target>& targets,WindowPlacement win={}){
     const float w=kind==BROWSE?win.width:panelWidth(kind);
-    const float h=w*(kind==BROWSE?9.f/16.f:5.f/12.f);
-    const int rows=kind==BROWSE?864:640;
+    const float h=w*(kind==BROWSE?2.f/3.f:5.f/12.f);
+    const int rows=kind==BROWSE?1024:640;
     for(int eye:{1920,2400,2880}){
-        assert(panelPixels(eye,kind)==(kind==BROWSE?kind==BROWSE?eye*9/16:eye*5/12:eye*5/12));
+        assert(panelPixels(eye,kind)==(kind==BROWSE?eye*2/3:eye*5/12));
         for(float yaw:{-1.1f,0.f,.78f}){
             XrPosef eyePose{{0,std::sin(yaw*.5f),0,std::cos(yaw*.5f)},{.12f,1.45f,-.53f}};
             auto plane=panelPose(eyePose,kind,win);
@@ -180,3 +180,5 @@ int main(int argc,char** argv){
     }
     std::cout<<"PASS native geometry: "<<sets<<" distinct browse layouts, 5 HUD modes, "<<rays<<" projected test rays\n";
 }
+
+

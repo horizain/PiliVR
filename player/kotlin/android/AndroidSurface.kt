@@ -157,7 +157,7 @@ internal class AndroidSurface(private val covers:Covers):Surface2D {
     override fun backdrop(frame:Box) {
         // Cache only the diffuse background. Text, controls and images always render at
         // the selected display resolution, and the native cursor never needs a Canvas repaint.
-        val dark=background ?: Bitmap.createBitmap(768,432,Bitmap.Config.ARGB_8888).also {
+        val dark=background ?: Bitmap.createBitmap(768,512,Bitmap.Config.ARGB_8888).also {
             val current=canvas
             canvas=Canvas(it).apply{scale(.5f,.5f)}
             super.backdrop(frame)
@@ -165,7 +165,7 @@ internal class AndroidSurface(private val covers:Covers):Surface2D {
             background=it
         }
         p.color=-1
-        box.set(0f,0f,1536f,864f)
+        box.set(0f,0f,1536f,1024f)
         canvas.drawBitmap(dark,null,box,p)
     }
     private fun rect(b:Box,r:Int) {
@@ -247,3 +247,5 @@ internal class AndroidSurface(private val covers:Covers):Surface2D {
         }
     }
 }
+
+
