@@ -126,8 +126,8 @@ JNI_FN(panel)(JNIEnv* env,jobject self,jobject bitmap,jint kind,jintArray target
     app->panel=HIDDEN;app->targets.clear();app->lenses.clear();
     if(!bitmap||kind==HIDDEN)return;
     AndroidBitmapInfo info{};
-    if(AndroidBitmap_getInfo(env,bitmap,&info)!=ANDROID_BITMAP_RESULT_SUCCESS||
-       !eyeSize(info.width)||int(info.height)!=panelPixels(info.width,kind)||info.format!=ANDROID_BITMAP_FORMAT_RGBA_8888)return;
+    if(AndroidBitmap_getInfo(env,bitmap,&info)!=ANDROID_BITMAP_RESULT_SUCCESS){LOGI("PANEL reject bitmap info");return;}
+    if(!eyeSize(info.width)||int(info.height)!=panelPixels(info.width,kind)||info.format!=ANDROID_BITMAP_FORMAT_RGBA_8888){LOGI("PANEL reject kind=%d size=%ux%u expected=%d format=%d",kind,info.width,info.height,panelPixels(info.width,kind),info.format);return;}
     void* ptr=nullptr;
     if(AndroidBitmap_lockPixels(env,bitmap,&ptr)!=ANDROID_BITMAP_RESULT_SUCCESS||!ptr)return;
     app->uiWidth=info.width;
