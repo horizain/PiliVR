@@ -15,3 +15,21 @@ __pycache__/
 *.jks
 *.pem
 *.p12
+# Generated benchmarks, model exports and device outputs
+bench/experiments/**/assets/
+bench/experiments/**/player/
+bench/experiments/**/build.log
+bench/experiments/**/PiliVR-*.apk
+bench/experiments/**/*.pth
+bench/experiments/**/*.bin
+bench/experiments/**/*.param
+bench/experiments/**/*.onnx
+bench/experiments/**/*.pt
+bench/experiments/**/*.log
+bench/experiments/**/*.json
+bench/experiments/pre-*/
+bench/results/
+bench/colab_candidates/
+player/checks/
+src/**/bin/
+src/**/obj/
