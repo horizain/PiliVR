@@ -41,7 +41,7 @@ public final class MainActivity extends Activity {
     private native void shutdown();
     private native void recenter();
     private native void newFrame();
-    private native void config(int width,int strength,int baseline,int spaceDepth);
+    private native void config(int width,int strength,int baseline);
     private native void inspectDepth(int presentation);
     private native void interpolation(boolean enabled);
     native void movie(int sequence,float aspect,boolean reset);
@@ -67,7 +67,7 @@ public final class MainActivity extends Activity {
     int screenIndex,rateTenths,actualEye,projection;
     int systemTenths,virtualTenths,draftTenths,calIndex;
     long seekPreview=-1;
-    int mode=320,strength=2,savedStrength=2,spaceDepth=100,selected=0;
+    int mode=320,strength=2,savedStrength=2,selected=0;
     long until=0,noteUntil=0,saveAt=0,statsAt=0;
     int testStream=-1;
     int previousCommand=-1;
@@ -120,7 +120,6 @@ public final class MainActivity extends Activity {
         strength=savedStrength=Math.min(3,Math.max(1,library.prefs.getInt("level",2)));
         virtualTenths=library.prefs.getInt("virtualTenths",0);
         interpolationEnabled=library.prefs.getBoolean("interpolation",false);
-        spaceDepth=Math.max(75,Math.min(135,library.prefs.getInt("spaceDepth",100)));
         if(getIntent().hasExtra("interpolation"))
             interpolationEnabled=getIntent().getBooleanExtra("interpolation",interpolationEnabled);
         if(getIntent().hasExtra("depth")){
@@ -237,10 +236,7 @@ public final class MainActivity extends Activity {
             try{
                 video=new Playback(this,surface,library);
                 video.muted=muted;
-                ready=true;Log.i(TAG,"READY focused="+focused);
-                if(pending==null&&!picking&&(playingKey==null||!video.started)){menu=true;browser.open();}
-                sync();reveal(8500);
-                ui.postDelayed(()->{if(!dead&&resumed&&!picking)repaint();},300);
+                ready=true;Log.i(TAG,"READY focused="+focused);sync();reveal(8500);
             }catch(RuntimeException e){Log.e(TAG,"VLC init",e);error("播放器加载失败");}
         });
     }
@@ -339,7 +335,6 @@ public final class MainActivity extends Activity {
                 }
             }
             if(kind==BROWSE){
-                if(browser.getUi().drag(action,x,phase))return;
                 if(action==190){browser.scroll(x);return;}
                 if(action==191){
                     if(!muted)library.prefs.edit().putInt("windowMm",x).putInt("windowWidthMm",phase).apply();
@@ -392,7 +387,7 @@ public final class MainActivity extends Activity {
         if(tenths==0||systemTenths==0)return 10000;
         return Math.max(8000,Math.min(12500,Math.round(tenths*10000f/systemTenths)));
     }
-    private void applyConfig(){config(mode,strength,baseline(virtualTenths),spaceDepth);}
+    private void applyConfig(){config(mode,strength,baseline(virtualTenths));}
     private void applyInterpolation(){interpolation(interpolationEnabled);}
     private void setQuality(int next){
         mode=next;
@@ -661,10 +656,6 @@ public final class MainActivity extends Activity {
     }
     void repaint(){
         if(!booted||dead)return;
-        if(pending==null&&!picking&&!menu&&(playingKey==null||video==null||!video.started)){
-            menu=true;
-            browser.open();
-        }
         if(searchInput!=null)searchInput.sync();
         if(!menu&&!quickSettings&&ready&&video.started&&video.buffering>=100&&(focused||muted)&&failure.isEmpty()&&!ended&&seekPreview<0&&SystemClock.uptimeMillis()>until){
             if(!hidden)panel(null,0,null,0);
@@ -722,10 +713,6 @@ public final class MainActivity extends Activity {
                     savedStrength=strength;
                     library.prefs.edit().putInt("level",strength).apply();
                 }
-                applyConfig();repaint();return;
-            case SPACE_DEPTH:
-                spaceDepth=Math.max(75,Math.min(135,value));
-                if(!muted)library.prefs.edit().putInt("spaceDepth",spaceDepth).apply();
                 applyConfig();repaint();return;
             case INTERPOLATE:
                 interpolationEnabled=!interpolationEnabled;
