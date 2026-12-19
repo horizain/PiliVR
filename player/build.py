@@ -75,8 +75,10 @@ def javac(tmp):
     return tmp/"classes.dex"
 
 def demo():
-    import imageio_ffmpeg
     demo=BUILD/"demo-clock.mp4"
+    if demo.exists():
+        return demo
+    import imageio_ffmpeg
     if not demo.exists():
         names=["pedestrian_area","sunflower","rush_hour"]
         (BUILD/"concat.txt").write_text("".join(f"file '../../bench/.cache/{c}.mp4'\n" for c in names),encoding="ascii")
@@ -157,3 +159,4 @@ if __name__=="__main__":
         if opts.native: native()
         elif opts.java: javac(Path(d))
         else: build(Path(d))
+
