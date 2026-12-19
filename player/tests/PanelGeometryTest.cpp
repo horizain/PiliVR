@@ -173,7 +173,7 @@ int main(int argc,char** argv){
         vector<Target> boxes;
         Target b{};
         while(ss>>b.id>>b.left>>b.top>>b.right>>b.bottom)boxes.push_back(b);
-        assert(boxes.size()==(kind==BAR?8:14));
+        assert(boxes.size()==(kind==BAR?8:18));
         simulate(kind,boxes);
     }
     for(int kind:{BAR,LIST,CALIBRATION,DISPLAY,TOOLS}){
@@ -182,5 +182,6 @@ int main(int argc,char** argv){
     }
     std::cout<<"PASS native geometry: "<<sets<<" distinct browse layouts, 5 HUD modes, "<<rays<<" projected test rays\n";
 }
+
 
 
