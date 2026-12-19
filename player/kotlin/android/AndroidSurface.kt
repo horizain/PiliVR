@@ -158,7 +158,7 @@ internal class AndroidSurface(private val covers:Covers):Surface2D {
             background=it
         }
         p.color=-1
-        box.set(0f,0f,1536f,1024f)
+        box.set(0f,0f,1536f,1152f)
         canvas.drawBitmap(dark,null,box,p)
     }
     private fun rect(b:Box,r:Int) {

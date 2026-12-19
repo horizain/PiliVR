@@ -11,8 +11,8 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
     private val o=ui.host.options()
     private val m=ui.member
     private val hits=mutableListOf<Hit>()
-    private val frame=Box(3,3,1530,1018)
-    private val full=Box(0,0,1536,1024)
+    private val frame=Box(3,3,1530,1146)
+    private val full=Box(0,0,1536,1152)
     private val root=p.route in Portal.tabs
     private val colorDark=0xff0e2436.toInt()
     private val levels=listOf("2D 原画","轻微","标准","增强")
@@ -281,7 +281,7 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
             }
         }
         rows(cards,548) { i,it ->
-            card(it,i,Box(46+i%3*489,548+i/3*p.pitch,466,220))
+            card(it,i,Box(46+i%3*489,548+i/3*p.pitch,466,291))
         }
         endList(cards.size)
     }

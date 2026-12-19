@@ -5,7 +5,7 @@
 #include <cmath>
 
 constexpr int PW=1536,PH=640;
-constexpr int BROWSE_ROWS=1024;
+constexpr int BROWSE_ROWS=1152;
 inline int videoHeight(int eye){return eye*9/16;}
 inline int uiHeight(int eye){return eye*BROWSE_ROWS/PW;}
 inline bool eyeSize(int width){return width==1920||width==2400||width==2880;}
