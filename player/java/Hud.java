@@ -68,7 +68,7 @@ final class Hud {
     Bitmap draw(MainActivity a){
         int width=a.display.eye;
         boolean browse=a.browsing();
-        int height=browse?width*2/3:width*5/12;
+        int height=browse?width*3/4:width*5/12;
         if(image==null||image.getWidth()!=width||image.getHeight()!=height){
             if(image!=null)image.recycle();
             image=Bitmap.createBitmap(width,height,Bitmap.Config.ARGB_8888);
