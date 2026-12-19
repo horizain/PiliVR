@@ -189,3 +189,9 @@ section:before{background:linear-gradient(90deg,#eee9e5 0%,#e8e0db 26%,#e8e0db00
 #viewer>.screen{padding:0;background:transparent;border:0;box-shadow:none;backdrop-filter:none;border-radius:0;height:820px}
 #viewer #surface{border-radius:24px;box-shadow:0 18px 50px #0006,0 0 26px #9db9c522;overflow:hidden}
 .soft #viewer #surface{box-shadow:0 12px 40px #0004;}
+/* Selected card is a transparent glass shelf, visible only on focus. */
+.card:hover .pick{background:linear-gradient(135deg,#ffffff5c,#ffffff2b 55%,#ffffff42);border:1px solid #ffffff9c;box-shadow:0 16px 36px #57718526,0 0 0 7px #ffffff1e,inset 0 1px 0 #ffffffb8;backdrop-filter:blur(22px) saturate(1.1)}
+.card:hover .title{color:#1d6295;text-shadow:0 1px 0 #ffffffa8}
+.card:hover .meta{color:#5d7485}
+.card:hover .pick:after{background:#9ed9e2;box-shadow:0 0 12px #b9eef2;opacity:.7}
+.card:not(:hover) .pick{background:transparent;box-shadow:none;border-color:transparent}
