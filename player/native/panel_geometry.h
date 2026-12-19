@@ -87,7 +87,7 @@ struct WindowDrag {
         w=original;
         if(sx&&sy){
             // Project the diagonal drag onto the active window aspect and hold the opposite corner.
-            const float a=film?9.f/16.f:2.f/3.f;
+            const float a=film?9.f/16.f:3.f/4.f;
             float delta=(dx*sx+dy*sy*a)/(1.f+a*a);
             w.width=std::clamp(w.width+delta,film?3.2f:1.65f,film?7.2f:4.85f);
             float change=(w.width-original.width)*.5f;
