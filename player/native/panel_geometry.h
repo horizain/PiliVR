@@ -5,16 +5,15 @@
 #include <cmath>
 
 constexpr int PW=1536,PH=640;
-constexpr int BROWSE_ROWS=1152;
 inline int videoHeight(int eye){return eye*9/16;}
-inline int uiHeight(int eye){return eye*BROWSE_ROWS/PW;}
+inline int uiHeight(int eye){return eye*PH/PW;}
 inline bool eyeSize(int width){return width==1920||width==2400||width==2880;}
 struct Screen {
     int eye=2400, width=52, distance=31; // decimetres, except eye (pixels)
 };
 enum Command { MENU=2, OK=5, LEFT, RIGHT, UP, DOWN, TOOLBAR, CONFIRM=13, APP_MENU=14 };
 enum PanelKind { HIDDEN=0, BAR, LIST, CALIBRATION, LOADING, DISPLAY, BROWSE, TOOLS };
-inline int panelRows(int kind){return kind==BROWSE?BROWSE_ROWS:PH;}
+inline int panelRows(int kind){return kind==BROWSE?videoHeight(PW):PH;}
 inline int panelPixels(int w,int kind){return w*panelRows(kind)/PW;}
 constexpr int SEEK_BAR=100,WIDTH_TRACK=116,DIST_TRACK=117;
 struct Target { int id,left,top,right,bottom; };
@@ -86,8 +85,8 @@ struct WindowDrag {
         active=true;
         w=original;
         if(sx&&sy){
-            // Project the diagonal drag onto the active window aspect and hold the opposite corner.
-            const float a=film?9.f/16.f:2.f/3.f;
+            // Project the diagonal drag onto 16:9 and hold the opposite corner.
+            constexpr float a=9.f/16.f;
             float delta=(dx*sx+dy*sy*a)/(1.f+a*a);
             w.width=std::clamp(w.width+delta,film?3.2f:1.65f,film?7.2f:4.85f);
             float change=(w.width-original.width)*.5f;
@@ -129,14 +128,9 @@ struct Ray {
             if(x>=r.left && x<r.right && y>=r.top && y<r.bottom){hit=r;return;}
         }
     }
-    bool corner(int rows=BROWSE_ROWS) const {
+    bool corner() const {
         return visible && !hit.id && std::abs(std::abs(x-768.f)-768.f)<51.f
-            && std::abs(std::abs(y-rows*.5f)-rows*.5f)<48.f;
+            && std::abs(std::abs(y-432.f)-432.f)<48.f;
     }
 };
-
-
-
-
-
 

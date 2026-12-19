@@ -5,14 +5,14 @@ import java.util.Locale
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-/** D's 3:2 selection window. The public catalog and local library share one navigation model. */
+/** D's 16:9 selection window. The public catalog and local library share one navigation model. */
 class Pages(private val ui: Portal, private val c: Surface2D) {
     private val p=ui.page
     private val o=ui.host.options()
     private val m=ui.member
     private val hits=mutableListOf<Hit>()
-    private val frame=Box(3,3,1530,1146)
-    private val full=Box(0,0,1536,1152)
+    private val frame=Box(3,3,1530,858)
+    private val full=Box(0,0,1536,864)
     private val root=p.route in Portal.tabs
     private val colorDark=0xff0e2436.toInt()
     private val levels=listOf("2D 原画","轻微","标准","增强")
@@ -220,12 +220,12 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
         beginList()
         val v=ui.hero(p)
         if(p.scrollY<430){
-        val hero=Box(178,109,1180,340)
+        val hero=Box(108,109,1320,344)
         c.fill(hero,29,0xff092a3c.toInt())
         if (v!=null) {
-            val image=Box(520,109,838,340)
+            val image=Box(500,109,928,344)
             cover(v,image,29)
-            c.gradient(Box(image.x-2,109,500,340),0,0xff092a3c.toInt(),0x00092a3c,true)
+            c.gradient(Box(image.x-2,109,585,344),0,0xff092a3c.toInt(),0x00092a3c,true)
             c.gradient(hero,29,0x04041016,0x45030c14)
             val size=when {
                 c.measure(v.label,62,true)<720 -> 62
@@ -234,9 +234,9 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
             }
             val ls=lines(v.label,size,765,true,2)
             if (ls.size>1) {
-                line(ls[0],210,185,size,610,INK,true)
-                line(ls[1],210,236,size,610,INK,true)
-            } else line(ls.firstOrNull().orEmpty(),210,222,size,610,INK,true)
+                line(ls[0],150,185,size,690,INK,true)
+                line(ls[1],150,236,size,690,INK,true)
+            } else line(ls.firstOrNull().orEmpty(),150,222,size,690,INK,true)
             val tag=when {
                 v.position>0 -> "已看 "+duration(v.position)
                 v.duration>0 -> duration(v.duration)
@@ -246,11 +246,11 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
             line(v.creator.ifEmpty { if(v.local) "本地片库" else "哔哩哔哩" }+"    ·    "+tag,79,282,27,684,SUB)
             if (p.waiting && p.list.isEmpty() && v.id=="demo") tinyBadge("正在加载推荐",1260,132)
             val label=if(v.position>0) "3D 续播" else "3D 播放"
-            button("hero:play",Box(210,306,234,73),label,Icon.PLAY,primary=true,size=31,filled=true) {ui.play(v)}
-            circle("hero:later",465,306,Icon.SAVED,
+            button("hero:play",Box(150,313,234,73),label,Icon.PLAY,primary=true,size=31,filled=true) {ui.play(v)}
+            circle("hero:later",405,313,Icon.SAVED,
                 ui.shelf.later.any { it.id==v.id },73){ui.mark(v,false)}
-            button("hero:info",Box(560,309,146,66),"详情",Icon.NEXT,size=25) {ui.detail(v)}
-            progress(v,Box(212,413,411,7))
+            button("hero:info",Box(500,316,146,66),"详情",Icon.NEXT,size=25) {ui.detail(v)}
+            progress(v,Box(152,413,411,7))
             hit("hero:cover:"+v.id,Box(616,115,906,331)){ui.detail(v)}
         } else {
             center(if (p.waiting) "正在准备推荐…" else "从本地视频开始",768,276,42,900,INK,true)
@@ -620,31 +620,6 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
     }
 
     private fun meters(value:Int)=String.format(Locale.ROOT,"%.1f m",value/10f)
-    private fun depthReference(b:Box,value:Int) {
-        // A small, deterministic reference illustration. It avoids decoding a
-        // bitmap while dragging and makes the selected spatial separation clear.
-        c.gradient(b,18,0xff27576a.toInt(),0xff091923.toInt())
-        c.fill(Box(b.x,b.y+b.h*3/5,b.w,b.h*2/5),12,0xff102f38.toInt())
-        c.path(floatArrayOf(
-            b.x.toFloat(),(b.y+b.h*.63f),
-            (b.x+b.w*.18f),(b.y+b.h*.43f),
-            (b.x+b.w*.34f),(b.y+b.h*.58f),
-            (b.x+b.w*.52f),(b.y+b.h*.36f),
-            (b.x+b.w*.70f),(b.y+b.h*.55f),
-            (b.r.toFloat()),(b.y+b.h*.44f)),0x7cc9f7ff,2.2f)
-        val cx=b.x+b.w/2
-        val cy=b.y+b.h*.53f
-        val lift=(value-100)*.28f
-        c.fill(Box((cx-16-lift).toInt(),(cy-20).toInt(),32,32),16,0xfff2c49b.toInt())
-        c.fill(Box((cx-28-lift).toInt(),(cy+10).toInt(),56,42),18,0xffe79372.toInt())
-        c.fill(Box((cx-68).toInt(),(b.y+b.h*.69f).toInt(),136,20),10,0xff5ad6c1.toInt())
-        c.text("远景",b.x+16f,b.y+27f,18,0xc8e6f7ff.toInt(),false)
-        c.text("人物",b.x+16f,b.y+b.h-16f,18,0xffffdfc4.toInt(),false)
-        c.text("前景",b.r-58f,b.y+b.h-16f,18,0xff9dfff0.toInt(),false)
-        c.text("空间分离 ${value}%",b.cx-74f,b.y+b.h-16f,17,0xd9ffffff.toInt(),true)
-        c.edge(b,18,0x55ffffff,1.2f)
-    }
-
     private fun settings() {
         val area=Box(48,139,753,672)
         glass(area,32)
@@ -672,30 +647,19 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
         shortcut("display",Box(826,139,662,143),Icon.SCREEN,"银幕与分辨率","单眼 ${o.eye}    ·    ${meters(o.width)}    ·    距离 ${meters(o.distance)}"){ui.host.act(Action.DISPLAY)}
         shortcut("ipd",Box(826,299,662,143),Icon.EYE,"瞳距与辅助标定","虚拟眼距   ·   $baseline"){ui.host.act(Action.IPD)}
         shortcut("align",Box(826,459,662,143),Icon.AIM,"重新居中","面向正前方，也可长按 PICO 键重置视野"){ui.host.act(Action.CENTER)}
-        glass(Box(826,621,662,390))
+        glass(Box(826,621,662,190))
         line("插帧",857,664,26,102,INK,true)
         button("interpolate",Box(1040,631,206,61),if(o.interpolate)"开启" else "关闭",
             on=o.interpolate,primary=o.interpolate,filled=o.interpolate,size=24){ui.host.act(Action.INTERPOLATE)}
         line("OpenXR 实际刷新率",857,708,25,372,SUB)
         line(hz,1266,712,31,210,MINT,true)
-        line("3D 明显程度",857,767,25,190,INK,true)
-        val rail=Box(1040,758,386,18)
-        c.fill(rail,9,0x42ffffff)
-        val progress=((rail.w-18)*(o.spaceDepth-75)/60f).toInt().coerceIn(0,rail.w-18)
-        c.fill(Box(rail.x+9,rail.y+4,progress,10),5,0xff9dfff0.toInt())
-        val knobX=rail.x+9+progress
-        c.fill(Box(knobX-13,rail.cy-13,26,26),13,0xffffffff.toInt())
-        center("${o.spaceDepth}%",1238,798,23,120,PALE,true)
-        center(if(o.spaceDepth<90)"收敛" else if(o.spaceDepth<108)"标准" else if(o.spaceDepth<123)"明显" else "强烈",1375,798,21,110,SUB,false)
-        hit("spaceDepth",Box(1028,736,430,66)) { ui.host.act(Action.SPACE_DEPTH,o.spaceDepth) }
-        depthReference(Box(1040,820,386,82),o.spaceDepth)
         if (o.current.isNotEmpty()) {
-            if (o.audio) button("audio",Box(851,932,185,60),"切换音轨",size=22){ui.host.act(Action.AUDIO)}
-            button("restart",Box(1048,932,189,60),"从头播放",size=22){ui.host.act(Action.RESTART)}
-            button("resume",Box(1251,932,207,60),"返回播放",size=22,filled=true){ui.host.act(Action.RESUME)}
+            if (o.audio) button("audio",Box(851,744,185,60),"切换音轨",size=22){ui.host.act(Action.AUDIO)}
+            button("restart",Box(1048,744,189,60),"从头播放",size=22){ui.host.act(Action.RESTART)}
+            button("resume",Box(1251,744,207,60),"返回播放",size=22,filled=true){ui.host.act(Action.RESUME)}
         } else {
-            button("about",Box(855,932,277,60),"操作指南",Icon.LIST,size=23){ui.go(ABOUT)}
-            button("exit",Box(1151,932,306,60),"退出播放器",Icon.EXIT,size=23){ui.confirm("exit")}
+            button("about",Box(855,744,277,60),"操作指南",Icon.LIST,size=23){ui.go(ABOUT)}
+            button("exit",Box(1151,744,306,60),"退出播放器",Icon.EXIT,size=23){ui.confirm("exit")}
         }
     }
     private fun account() {
@@ -843,5 +807,3 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
         return hits
     }
 }
-
-
