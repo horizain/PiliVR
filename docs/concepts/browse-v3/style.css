@@ -6,7 +6,7 @@ body.cinema:before{background:linear-gradient(#201a2429,#12152045),url(../../../
 #stage{position:absolute;width:1640px;height:1050px;transform-origin:0 0;display:grid;place-items:center}
 .cinema #stage{width:1840px;height:1050px}
 .glass{background:linear-gradient(125deg,#fffffff2,#f4f4f1e8 45%,#f4f5f6da);border:2px solid #ffffffcf;box-shadow:0 22px 70px #17171a33,inset 0 2px 3px white,inset 0 -2px 4px #ffffff99;backdrop-filter:blur(36px)}
-main{width:1536px;height:960px;border-radius:50px;position:relative;overflow:hidden}
+main{width:1536px;height:1024px;border-radius:50px;position:relative;overflow:hidden}
 header,nav,button,#filters,.actions,.sideHead,#dock,.segments,#tools,strong{display:flex;align-items:center}
 header{height:97px;padding:0 40px;gap:14px}
 strong{font:700 37px "Segoe UI";letter-spacing:-1px;gap:9px}i{display:flex}
@@ -21,7 +21,7 @@ nav button{min-width:116px;height:52px;color:#55565a}
 #find,#dual,#back,#hideList{background:#ffffff94}
 #dual,#hideList,#toggleList,#return,#full{width:57px;padding:0}
 #scroll,#list{overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#16161c2b transparent}
-#scroll{height:828px;padding:0 32px 30px 40px;margin-right:4px;scrollbar-gutter:stable}
+#scroll{height:892px;padding:0 32px 30px 40px;margin-right:4px;scrollbar-gutter:stable}
 section{height:172px;border-radius:28px;position:relative;overflow:hidden;display:flex;align-items:center;justify-content:space-between;padding:0 36px;background:linear-gradient(100deg,#e6dfd9,#c2b2aa,#e4dad4)}
 section:before{content:"";position:absolute;inset:0;background:linear-gradient(90deg,#e8e2de 0%,#e8e2de 33%,#e8e2de00 48%,transparent 61%,#ded2cb 77%),url(../../../player/checks/v050/guest/featured.png) 401px -245px/1790px auto no-repeat}
 section>*{z-index:1}
@@ -195,3 +195,4 @@ section:before{background:linear-gradient(90deg,#eee9e5 0%,#e8e0db 26%,#e8e0db00
 .card:hover .meta{color:#5d7485}
 .card:hover .pick:after{background:#9ed9e2;box-shadow:0 0 12px #b9eef2;opacity:.7}
 .card:not(:hover) .pick{background:transparent;box-shadow:none;border-color:transparent}
+
