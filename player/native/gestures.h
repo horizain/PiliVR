@@ -72,15 +72,15 @@ struct Gestures {
             const auto dir=rotate(h.pose.orientation,{0,0,-1});
             if(kind!=HIDDEN&&kind!=LOADING)
                 r.project(plane,h.pose.position,dir,targets,kind,width(kind));
-            if(kind==BROWSE&&r.corner(BROWSE_ROWS))corner[i]=(r.x<768.f)==(r.y<BROWSE_ROWS*.5f)?4:3;
+            if(kind==BROWSE&&r.corner())corner[i]=(r.x<768.f)==(r.y<432.f)?4:3;
             if(kind==BAR||kind==HIDDEN){
                 auto& s=screenRays[i];
                 s.project(film.pose(origin),h.pose.position,dir,{},BROWSE,film.width);
-                if(kind==BAR&&!r.hit.id&&s.corner(PH))corner[i]=(s.x<768.f)==(s.y<PH*.5f)?4:3;
+                if(kind==BAR&&!r.hit.id&&s.corner())corner[i]=(s.x<768.f)==(s.y<432.f)?4:3;
                 if(corner[i]||(grab==i&&move.sx))r.end=s.end;
             }
             overBar[i]=r.inside&&std::abs(r.x-768.f)<140.f&&
-                (kind==BROWSE?r.y>BROWSE_ROWS-198.f:kind==BAR&&std::abs(r.y-489.f)<26.f);
+                (kind==BROWSE?r.y>826.f:kind==BAR&&std::abs(r.y-489.f)<26.f);
             if(grab==i&&move.sx)corner[i]=move.sx==move.sy?3:4;
         }
 #if PILI_TEST
@@ -108,7 +108,7 @@ struct Gestures {
                 const bool resize=corner[i]&&(ray.press||hand.squeezeStart);
                 if((grip||resize||(ray.press&&bottom))&&hand.valid){
                     const auto& hit=browse?ray:screenRays[i];
-                    int sx=resize?(hit.x>=768.f?1:-1):0,sy=resize?(hit.y<panelRows(kind)*.5f?1:-1):0;
+                    int sx=resize?(hit.x>=768.f?1:-1):0,sy=resize?(hit.y<432.f?1:-1):0;
                     if(move.begin(w,origin,hand.pose,!browse,sx,sy)){
                         grab=owner=i;handle=ray.press;pending=drag=-1;stick=false;carry=0;
                         return;
@@ -190,4 +190,3 @@ struct Gestures {
         }
     }
 };
-
