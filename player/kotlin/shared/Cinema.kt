@@ -36,7 +36,7 @@ object Cinema {
     /** Directional navigation moves focus only. A/X activates the focused action. */
     @JvmStatic fun navigate(open:Boolean,current:Int,key:Int,strength:Int):Int {
         val rows=if(open)listOf(listOf(OPTIONS,HIDE),List(4){STRENGTH+it},depths,
-            List(3){INSPECT+it},listOf(SCREEN,CALIBRATE))
+            List(3){INSPECT+it},List(4){SPACE_DEPTH+it},listOf(SCREEN,CALIBRATE))
             else listOf(listOf(MENU,REWIND,PLAY,FORWARD,FLAT,MAP,OPTIONS))
         val i=rows.indexOfFirst {current in it}
         if(i<0)return if(open) STRENGTH+strength.coerceIn(0,3) else PLAY
