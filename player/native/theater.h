@@ -176,7 +176,7 @@ void main(){
     vec2 coord=panelKind>0?vec2(uv.x,1.-uv.y):vec2((float(eye)+uv.x)*.5,uv.y);
     vec4 c=texture(tex,coord);
     if(panelKind>0){
-        vec2 p=coord*vec2(1536.,864.);
+        vec2 p=coord*vec2(1536.,panelKind==6?864.:640.);
         for(int k=0;k<lensCount;k++)c=lensAt(p,lenses[k],c);
         if(all(greaterThan(p,hover.xy))&&all(lessThan(p,hover.zw))){
             // Brighten existing glyphs only. Hover is never a second button.

@@ -263,12 +263,12 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
         c.path(floatArrayOf(right+17f,496f,right+28f,507f,right+39f,496f),SUB,3.5f)
         hit("topics",Box(40,466,right+11,68)){ui.confirm("topics")}
         val sections=listOf("推荐","热门","继续观看","本地")
-        sections.forEachIndexed { i,name -> button("section:$name",Box(760+i*178,474,160,54),name,on=(caption==name),primary=(caption==name),size=22){ if(name=="本地") ui.go(LOCAL) else ui.topic(name) } }
+        sections.forEachIndexed { i,name -> button("section:$name",Box(690+i*110,474,100,54),name,on=(caption==name),primary=(caption==name),size=22){ if(name=="本地") ui.go(LOCAL) else ui.topic(name) } }
         if (o.current.isNotBlank()) {
             button("return",Box(322,471,221,58),"返回播放",Icon.PLAY,size=24) {ui.host.act(Action.RESUME)}
         }
-        if (!p.waiting && p.query.isEmpty()) button("refresh",Box(1075,474,165,55),"换一批",Icon.RELOAD,size=23){ui.refresh()}
-        if (p.query.isNotEmpty()) button("resetTopic",Box(1022,474,219,55),"回到推荐",Icon.BACK,size=23){ui.topic("")}
+        if (!p.waiting && p.query.isEmpty()) button("refresh",Box(1140,474,100,55),"换一批",Icon.RELOAD,size=23){ui.refresh()}
+        if (p.query.isNotEmpty()) button("resetTopic",Box(1140,474,100,55),"回到推荐",Icon.BACK,size=23){ui.topic("")}
         pager(474)
         }
         val cards=ui.entries(p)
