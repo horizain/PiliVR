@@ -220,12 +220,12 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
         beginList()
         val v=ui.hero(p)
         if(p.scrollY<430){
-        val hero=Box(108,109,1320,344)
+        val hero=Box(6,109,1524,344)
         c.fill(hero,29,0xff092a3c.toInt())
         if (v!=null) {
-            val image=Box(500,109,928,344)
+            val image=Box(434,109,1096,344)
             cover(v,image,29)
-            c.gradient(Box(image.x-2,109,585,344),0,0xff092a3c.toInt(),0x00092a3c,true)
+            c.gradient(Box(image.x-2,109,685,344),0,0xff092a3c.toInt(),0x00092a3c,true)
             c.gradient(hero,29,0x04041016,0x45030c14)
             val size=when {
                 c.measure(v.label,62,true)<720 -> 62
@@ -234,9 +234,9 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
             }
             val ls=lines(v.label,size,765,true,2)
             if (ls.size>1) {
-                line(ls[0],150,185,size,690,INK,true)
-                line(ls[1],150,236,size,690,INK,true)
-            } else line(ls.firstOrNull().orEmpty(),150,222,size,690,INK,true)
+                line(ls[0],76,185,size,765,INK,true)
+                line(ls[1],76,236,size,765,INK,true)
+            } else line(ls.firstOrNull().orEmpty(),76,222,size,768,INK,true)
             val tag=when {
                 v.position>0 -> "已看 "+duration(v.position)
                 v.duration>0 -> duration(v.duration)
@@ -246,11 +246,11 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
             line(v.creator.ifEmpty { if(v.local) "本地片库" else "哔哩哔哩" }+"    ·    "+tag,79,282,27,684,SUB)
             if (p.waiting && p.list.isEmpty() && v.id=="demo") tinyBadge("正在加载推荐",1260,132)
             val label=if(v.position>0) "3D 续播" else "3D 播放"
-            button("hero:play",Box(150,313,234,73),label,Icon.PLAY,primary=true,size=31,filled=true) {ui.play(v)}
-            circle("hero:later",405,313,Icon.SAVED,
+            button("hero:play",Box(76,313,234,73),label,Icon.PLAY,primary=true,size=31,filled=true) {ui.play(v)}
+            circle("hero:later",331,313,Icon.SAVED,
                 ui.shelf.later.any { it.id==v.id },73){ui.mark(v,false)}
-            button("hero:info",Box(500,316,146,66),"详情",Icon.NEXT,size=25) {ui.detail(v)}
-            progress(v,Box(152,413,411,7))
+            button("hero:info",Box(426,316,146,66),"详情",Icon.NEXT,size=25) {ui.detail(v)}
+            progress(v,Box(78,413,411,7))
             hit("hero:cover:"+v.id,Box(616,115,906,331)){ui.detail(v)}
         } else {
             center(if (p.waiting) "正在准备推荐…" else "从本地视频开始",768,276,42,900,INK,true)
@@ -262,13 +262,11 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
         val right=48+c.measure(caption,35,true).roundToInt()
         c.path(floatArrayOf(right+17f,496f,right+28f,507f,right+39f,496f),SUB,3.5f)
         hit("topics",Box(40,466,right+11,68)){ui.confirm("topics")}
-        val sections=listOf("推荐","热门","继续观看","本地")
-        sections.forEachIndexed { i,name -> button("section:$name",Box(690+i*110,474,100,54),name,on=(caption==name),primary=(caption==name),size=22){ if(name=="本地") ui.go(LOCAL) else ui.topic(name) } }
         if (o.current.isNotBlank()) {
             button("return",Box(322,471,221,58),"返回播放",Icon.PLAY,size=24) {ui.host.act(Action.RESUME)}
         }
-        if (!p.waiting && p.query.isEmpty()) button("refresh",Box(1140,474,100,55),"换一批",Icon.RELOAD,size=23){ui.refresh()}
-        if (p.query.isNotEmpty()) button("resetTopic",Box(1140,474,100,55),"回到推荐",Icon.BACK,size=23){ui.topic("")}
+        if (!p.waiting && p.query.isEmpty()) button("refresh",Box(1075,474,165,55),"换一批",Icon.RELOAD,size=23){ui.refresh()}
+        if (p.query.isNotEmpty()) button("resetTopic",Box(1022,474,219,55),"回到推荐",Icon.BACK,size=23){ui.topic("")}
         pager(474)
         }
         val cards=ui.entries(p)

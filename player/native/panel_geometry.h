@@ -133,4 +133,3 @@ struct Ray {
             && std::abs(std::abs(y-432.f)-432.f)<48.f;
     }
 };
-

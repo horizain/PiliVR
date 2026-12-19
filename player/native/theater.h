@@ -588,4 +588,3 @@ void main(){
         if(instance)xrDestroyInstance(instance);
     }
 };
-
