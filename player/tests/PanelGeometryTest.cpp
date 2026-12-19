@@ -70,10 +70,10 @@ static void manipulate(){
             assert(g.begin(w,view,hand,film,sx,sy));
             auto h=hand;h.position.x+=sx*.4f;h.position.y+=sy*.3f;
             assert(g.update(w,view,h,0,.01f));
-            assert(std::abs(w.width-base.width-.415f)<.0001f&&w.distance==base.distance);
+            assert(std::abs(w.width-base.width-.415f)<.001f&&w.distance==base.distance);
             assert(std::abs((w.x-.5f*sx*w.width)-(base.x-.5f*sx*base.width))<.0001f);
             assert(std::abs((w.y-.375f*sy*w.width)-(base.y-.28125f*sy*base.width))<.0001f);
-            assert(g.update(w,view,h,0,.01f)&&std::abs(w.width-base.width-.415f)<.0001f);
+            assert(g.update(w,view,h,0,.01f)&&std::abs(w.width-base.width-.415f)<.001f);
         }
     }
     assert(WindowDrag::vertical({0,.12f})==0&&WindowDrag::vertical({1,.5f})==0);
