@@ -185,3 +185,7 @@ section:before{background:linear-gradient(90deg,#eee9e5 0%,#e8e0db 26%,#e8e0db00
 .card:hover .photo,.card:hover .save{background:#f8fbffeb;color:#182838;box-shadow:0 0 0 5px #ffffff55,0 5px 16px #526b7a38}
 .card:hover .pick:after{left:22px;right:22px;bottom:6px;height:3px;background:#8ecfe0;box-shadow:0 0 12px #8ecfe0}
 .photo,.save{transition:box-shadow .18s ease,background .18s ease,transform .18s ease}.card:hover .photo{transform:translateY(-1px)}.card:hover .save{transform:translateY(1px)}
+/* Remove the heavy outer player frame. The movie floats directly in the scene. */
+#viewer>.screen{padding:0;background:transparent;border:0;box-shadow:none;backdrop-filter:none;border-radius:0;height:820px}
+#viewer #surface{border-radius:24px;box-shadow:0 18px 50px #0006,0 0 26px #9db9c522;overflow:hidden}
+.soft #viewer #surface{box-shadow:0 12px 40px #0004;}
