@@ -24,7 +24,7 @@ public final class MainActivity extends Activity {
     static final String TAG="PiliPlayer";
     static final int QUALITY=1,MENU=2,FLAT=3,CENTER=4,OK=5,LEFT=6,RIGHT=7,UP=8,DOWN=9,TOOLBAR=10;
     static final int CONFIRM=13,APP_MENU=14;
-    static final int BAR=1,LIST=2,CALIBRATION=3,LOADING=4,DISPLAY=5,BROWSE=6,TOOLS=7;
+    static final int BAR=1,LIST=2,CALIBRATION=3,LOADING=4,DISPLAY=5,BROWSE=6,TOOLS=7,BROWSE_HOME=8;
     static final int SEEK_BAR=100,OPTICS=101,IPD_SETTINGS=102,LESS=103,MORE=104,AUTO=105,SAVE=106,
         CANCEL=107,PREV=108,NEXT=109,SCREEN=110,NARROW=111,WIDE=112,NEAR=113,FAR=114,
         DEFAULTS=115,WIDTH_TRACK=116,DIST_TRACK=117,SPACE_DEPTH_TRACK=118,ROW=1000;
@@ -281,7 +281,7 @@ public final class MainActivity extends Activity {
         });
     }
     boolean browsing(){return menu&&beforeScreen==null&&!calibration&&browser!=null&&browser.active();}
-    private int panelKind(){return beforeScreen!=null?DISPLAY:calibration?CALIBRATION:browsing()?BROWSE:menu?LIST:!ready?LOADING:quickSettings?TOOLS:BAR;}
+    private int panelKind(){return beforeScreen!=null?DISPLAY:calibration?CALIBRATION:browsing()?(browser.getUi().getPage().getRoute()==Route.HOME?BROWSE_HOME:BROWSE):menu?LIST:!ready?LOADING:quickSettings?TOOLS:BAR;}
     private void hidePlayback(){
         quickSettings=false;playFocus=0;
         if(!ready || video==null || !video.started || !failure.isEmpty() || ended || seekPreview>=0)return;
@@ -307,7 +307,7 @@ public final class MainActivity extends Activity {
             }
             if(dead||hidden||!resumed||(!focused&&!muted)||picking||kind!=panelKind())return;
             if(action==Cinema.HIDE && phase==0){
-                if(kind==BROWSE){
+                if(kind==BROWSE||kind==BROWSE_HOME){
                     if(!browser.getUi().getPage().getDialog().isEmpty()){browser.getUi().back();return;}
                     if(browser.getUi().getPage().getRoute()!=Route.SETTINGS || playingKey==null)return;
                     portalAction(Action.RESUME,0);
@@ -349,7 +349,7 @@ public final class MainActivity extends Activity {
                 if(phase>=2)reveal(4500);
                 return;
             }
-            if(kind==BROWSE){
+            if(kind==BROWSE||kind==BROWSE_HOME){
                 if(browser.getUi().drag(action,x,phase))return;
                 if(action==190){browser.scroll(x);return;}
                 if(action==191){

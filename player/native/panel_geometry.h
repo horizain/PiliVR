@@ -13,8 +13,9 @@ struct Screen {
     int eye=2400, width=52, distance=31; // decimetres, except eye (pixels)
 };
 enum Command { MENU=2, OK=5, LEFT, RIGHT, UP, DOWN, TOOLBAR, CONFIRM=13, APP_MENU=14 };
-enum PanelKind { HIDDEN=0, BAR, LIST, CALIBRATION, LOADING, DISPLAY, BROWSE, TOOLS };
-inline int panelRows(int kind){return kind==BROWSE?BROWSE_ROWS:PH;}
+enum PanelKind { HIDDEN=0, BAR, LIST, CALIBRATION, LOADING, DISPLAY, BROWSE, TOOLS, BROWSE_HOME };
+inline bool isBrowseKind(int kind){return kind==BROWSE||kind==BROWSE_HOME;}
+inline int panelRows(int kind){return isBrowseKind(kind)?BROWSE_ROWS:PH;}
 inline int panelPixels(int w,int kind){return w*panelRows(kind)/PW;}
 constexpr int SEEK_BAR=100,WIDTH_TRACK=116,DIST_TRACK=117,SPACE_DEPTH_TRACK=118;
 struct Target { int id,left,top,right,bottom; };

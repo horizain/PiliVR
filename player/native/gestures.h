@@ -16,9 +16,9 @@ struct Gestures {
     float downY=0,previousY=0,downX=0,carry=0;
     Clock::time_point tick=Clock::now(),sent=Clock::now();
     void cancelDrag(){grab=pending=drag=-1;scrolling=false;carry=0;stick=false;}
-    float width(int kind)const{return kind==BROWSE?window.width:panelWidth(kind);}
+    float width(int kind)const{return isBrowseKind(kind)?window.width:panelWidth(kind);}
     XrPosef planeFor(const XrPosef& origin,int kind,const Screen& screen)const{
-        if(kind==BROWSE)return window.pose(origin);
+        if(isBrowseKind(kind))return window.pose(origin);
         auto pose=panelPose(origin,kind,window,screen);
         if(kind==BAR||kind==TOOLS){
             float y=kind==BAR?-std::clamp(.28125f*film.width/film.distance+.128f,.31f,.61f):-.08f;
@@ -44,7 +44,7 @@ struct Gestures {
         auto now=Clock::now();
         float dt=std::clamp(float(millis(tick))*.001f,0.f,.04f);
         tick=now;
-        auto& w=kind==BROWSE?window:film;
+        auto& w=isBrowseKind(kind)?window:film;
         if(grab>=0){
             auto& hand=ctrl.hand[grab];
             if(!hand.valid||!(handle?hand.held:hand.squeeze)||
@@ -72,7 +72,7 @@ struct Gestures {
             const auto dir=rotate(h.pose.orientation,{0,0,-1});
             if(kind!=HIDDEN&&kind!=LOADING)
                 r.project(plane,h.pose.position,dir,targets,kind,width(kind));
-            if(kind==BROWSE&&r.corner(BROWSE_ROWS))corner[i]=(r.x<768.f)==(r.y<BROWSE_ROWS*.5f)?4:3;
+            if(isBrowseKind(kind)&&r.corner(BROWSE_ROWS))corner[i]=(r.x<768.f)==(r.y<BROWSE_ROWS*.5f)?4:3;
             if(kind==BAR||kind==HIDDEN){
                 auto& s=screenRays[i];
                 // The movie transport uses the independent 1536x640 HUD
@@ -83,7 +83,7 @@ struct Gestures {
                 if(corner[i]||(grab==i&&move.sx))r.end=s.end;
             }
             overBar[i]=r.inside&&std::abs(r.x-768.f)<140.f&&
-                (kind==BROWSE?r.y>BROWSE_ROWS-198.f:kind==BAR&&std::abs(r.y-489.f)<26.f);
+                (isBrowseKind(kind)?r.y>BROWSE_ROWS-198.f:kind==BAR&&std::abs(r.y-489.f)<26.f);
             if(grab==i&&move.sx)corner[i]=move.sx==move.sy?3:4;
         }
 #if PILI_TEST
@@ -100,12 +100,12 @@ struct Gestures {
 #else
         (void)testX;(void)testY;(void)testClick;
 #endif
-        if(kind==BROWSE||kind==BAR||kind==HIDDEN){
+        if(isBrowseKind(kind)||kind==BAR||kind==HIDDEN){
             if(grab>=0)return;
             for(int i=0;i<2;i++){
                 auto& ray=rays[i];
                 auto& hand=ctrl.hand[i];
-                const bool browse=kind==BROWSE;
+                const bool browse=isBrowseKind(kind);
                 const bool bottom=overBar[i];
                 const bool grip=hand.squeezeStart&&(browse?ray.inside:screenRays[i].inside||bottom);
                 const bool resize=corner[i]&&(ray.press||hand.squeezeStart);
@@ -119,7 +119,7 @@ struct Gestures {
                 }
             }
         }
-        if(kind==BROWSE){
+        if(isBrowseKind(kind)){
             // The depth slider is a continuous control. Start the same drag
             // state used by the playback and display tracks before the browse
             // click/scroll state claims the press.
@@ -177,19 +177,19 @@ struct Gestures {
                 (!rays[owner].hit.id&&!corner[owner]&&!overBar[owner]&&
                 (rays[1-owner].hit.id||corner[1-owner]||overBar[1-owner])))owner=1-owner;
         auto& r=rays[owner];
-        if(ctrl.direction&&(kind==LIST||kind==CALIBRATION||kind==DISPLAY||kind==BROWSE)){
+        if(ctrl.direction&&(kind==LIST||kind==CALIBRATION||kind==DISPLAY||isBrowseKind(kind))){
             stick=true;stickX=r.x;stickY=r.y;
         }else if(stick&&r.hit.id&&std::hypot(stickX-r.x,stickY-r.y)>48.f)stick=false;
         if(r.press)stick=false;
         if(!stick)hover=r.hit;
         if(!r.press)return;
-        if(kind==BROWSE&&r.inside&&r.y>=109&&(!stick||r.hit.id)){
+        if(isBrowseKind(kind)&&r.inside&&r.y>=109&&(!stick||r.hit.id)){
             pending=owner;pendingId=r.hit.id;downY=previousY=r.y;downX=r.x;
             scrolling=false;stick=false;carry=0;return;
         }
         if(kind==HIDDEN||(!r.hit.id&&(kind==BAR||kind==TOOLS))){
             ctrl.send(TOOLBAR);
-        }else if(!r.hit.id&&!stick&&(kind==DISPLAY||kind==CALIBRATION||kind==BROWSE)){
+        }else if(!r.hit.id&&!stick&&(kind==DISPLAY||kind==CALIBRATION||isBrowseKind(kind))){
             send(119,0,0);
         }else if(!ctrl.hand[owner].valid&&!r.hit.id){
             return;
