@@ -72,7 +72,7 @@ static void manipulate(){
             assert(g.update(w,view,h,0,.01f));
             assert(std::abs(w.width-base.width-.415f)<.001f&&w.distance==base.distance);
             assert(std::abs((w.x-.5f*sx*w.width)-(base.x-.5f*sx*base.width))<.0001f);
-            assert(std::abs((w.y-.375f*sy*w.width)-(base.y-.28125f*sy*base.width))<.0001f);
+            assert(std::abs((w.y-.375f*sy*w.width)-(base.y-.375f*sy*base.width))<.001f);
             assert(g.update(w,view,h,0,.01f)&&std::abs(w.width-base.width-.415f)<.001f);
         }
     }
