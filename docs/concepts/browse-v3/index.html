@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PiliVR · 空间选片</title><link rel="stylesheet" href="style.css">
+<body>
+<div id="stage">
+<main class="glass">
+<header>
+<strong><i data-i="brand"></i>PiliVR</strong>
+<nav><button class="on">推荐</button><button>热门</button><button>关注</button><button>稍后看</button><button id="local">本地</button></nav>
+<button id="find" data-i="search">搜索</button><button data-i="split" id="dual" title="打开双窗" aria-label="打开双窗"></button><button data-i="settings" id="settings" title="设置" aria-label="设置"></button>
+</header>
+<div id="scroll">
+<section id="hero">
+<div class="heroText"><small>继续观看　 ·　 爱维Q</small><h1>完美的时间线</h1><div class="progress"><b></b></div>01:01 / 02:16</div>
+<div class="actions"><button id="resume" data-i="play">3D 续播</button><button id="cover" data-i="photo" title="查看封面" aria-label="查看封面"></button></div>
+</section>
+<div id="filters"><h2>为你推荐</h2><input type="search" placeholder="搜索片名或 UP 主" hidden><button id="refresh" data-i="refresh">换一批</button></div>
+<div id="grid"></div>
+</div><div class="handle"></div>
+</main>
+<div id="theatre" hidden>
+<aside class="glass"><div class="sideHead"><button id="back" data-i="back">首页</button><b>播放列表</b><button id="hideList" data-i="split" title="收起列表"></button></div><div id="list"></div><div class="handle"></div></aside>
+<div id="viewer">
+<div class="screen"><div id="surface"><div id="still"></div><video playsinline controls hidden></video></div></div>
+<div id="dock" class="glass">
+<button id="return" data-i="back" title="返回首页"></button><button id="toggleList" data-i="split" title="切换列表"></button>
+<div class="segments"><button class="on" id="rim">玻璃框</button><button id="fade">渐隐</button></div>
+<button id="open" data-i="folder">本地视频</button><button id="full" data-i="expand" title="专注模式"></button>
+</div>
+</div>
+</div>
+</div>
+<dialog id="light"><div id="zoom"></div><button id="exit" data-i="close" aria-label="关闭"></button><button id="prev" data-i="back" aria-label="上一张"></button><button id="next" data-i="next" aria-label="下一张"></button><div id="tools"><span></span><button data-i="minus" id="minus" aria-label="缩小"></button><button id="reset">100%</button><button data-i="plus" id="plus" aria-label="放大"></button><button id="fullscreen" data-i="expand" aria-label="全屏"></button></div></dialog>
+<dialog id="preferences"><form method="dialog"><h2>显示设置</h2><label>边缘效果<select id="edgeChoice"><option value="rim">玻璃框</option><option value="soft">渐隐</option></select></label><label>渐隐强度<input id="fadeStrength" type="range" min="0.08" max="0.45" step="0.01" value="0.16"><output id="fadeValue">16%</output></label><button value="cancel">完成</button></form></dialog><input id="files" type="file" accept="video/*" multiple hidden>
+<script src="app.js"></script></body></html>
+

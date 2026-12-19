@@ -1,0 +1,151 @@
+#include "theater.h"
+#include "video.h"
+
+// Only one OpenXR session may own the runtime. Let any previous instance finish
+// on its own thread before the next one enters the loader.
+static std::mutex currentMutex,runtimeMutex;
+static std::shared_ptr<App> current;
+static std::shared_ptr<App> get(JNIEnv* env,jobject activity) {
+    std::lock_guard lock(currentMutex);
+    auto a=current;
+    return a && env->IsSameObject(a->activity,activity) ? a:nullptr;
+}
+static void runSession(std::shared_ptr<App> a) {
+    std::lock_guard sessionLock(runtimeMutex);
+    Env j(a->vm);
+    try{
+        if(!a->quit){
+            Theater theater(*a,j.e);
+            theater.init();
+            theater.worker=std::thread([&]{
+                Env worker(a->vm);
+                try{
+                    GLContext gc(&theater.gl);
+                    Movie video(*a,worker.e);
+                    video.run();
+                }catch(const std::exception& e){if(!a->quit)a->fail(worker.e,e.what());}
+            });
+            theater.pump();
+        }
+    }catch(const std::exception& e){a->fail(j.e,e.what());}
+    LOGI("Session shutdown");
+    {
+        std::lock_guard lock(currentMutex);
+        if(current==a)current.reset();
+    }
+    j.e->DeleteGlobalRef(a->activity);
+}
+
+#define JNI_FN(name) extern "C" JNIEXPORT void JNICALL Java_dev_pilivr_zipplayer_MainActivity_##name
+static Screen screenSpec(int eye,int width,int distance){
+    return {eyeSize(eye)?eye:2400,std::clamp(width,32,72),std::clamp(distance,22,50)};
+}
+JNI_FN(boot)(JNIEnv* env,jobject activity,jobject assets,jstring path,jint eye,jint width,jint distance,jint windowMm,jint windowWidthMm){
+    std::lock_guard lock(currentMutex);
+    if(current && env->IsSameObject(current->activity,activity) && !current->quit)return;
+    if(current)current->requestStop();
+    current=std::make_shared<App>(env,activity,assets);
+    current->screen=screenSpec(eye,width,distance);
+    current->renderWidth=current->screen.eye;
+    current->windowMm=std::clamp(int(windowMm),1550,3650);
+    current->windowWidthMm=std::clamp(int(windowWidthMm),1650,4850);
+    const char* dir=env->GetStringUTFChars(path,nullptr);
+    current->cachePath=std::string(dir)+"/zip-20261020-512.cache";
+    env->ReleaseStringUTFChars(path,dir);
+    std::thread(runSession,current).detach();
+}
+JNI_FN(screen)(JNIEnv* env,jobject self,jint eye,jint width,jint distance){
+    if(auto app=get(env,self)){
+        std::lock_guard lock(app->uiMutex);
+        app->screen=screenSpec(eye,width,distance);
+    }
+}
+JNI_FN(shutdown)(JNIEnv* env,jobject self){
+    if(auto app=get(env,self)) app->requestStop();
+}
+JNI_FN(recenter)(JNIEnv* env,jobject self){
+    if(auto app=get(env,self))app->center++;
+}
+JNI_FN(newFrame)(JNIEnv* env,jobject self){
+    if(auto app=get(env,self)) {app->signaled++;app->cv.notify_one();}
+}
+JNI_FN(activeVideo)(JNIEnv* env,jobject self,jboolean active){
+    if(auto app=get(env,self)) app->playing=active;
+}
+#if PILI_TEST
+JNI_FN(testAim)(JNIEnv* env,jobject self,jint x,jint y,jint click){
+    if(auto app=get(env,self)){
+        std::lock_guard lock(app->uiMutex);
+        app->aimX=x;app->aimY=y;app->aimClick=click;
+    }
+}
+JNI_FN(proof)(JNIEnv* env,jobject self,jstring directory){
+    if(auto app=get(env,self)){
+        const char* s=env->GetStringUTFChars(directory,nullptr);
+        std::lock_guard lock(app->uiMutex);
+        app->sampleDirectory=s;
+        app->sampleStream=app->stream.load();
+        env->ReleaseStringUTFChars(directory,s);
+    }
+}
+#endif
+JNI_FN(config)(JNIEnv* env,jobject self,jint mode,jint strength,jint baseline){
+    if(auto app=get(env,self)){
+        app->mode=(mode==512||mode==384)?mode:320;
+        app->strength=std::clamp(int(strength),0,3);
+        app->baseline=std::clamp(int(baseline),8000,12500);
+        LOGI("CONFIG mode=%d level=%d baseline=%.4f",int(app->mode),int(app->strength),app->baseline/10000.f);
+        app->refresh();
+    }
+}
+JNI_FN(interpolation)(JNIEnv* env,jobject self,jboolean enabled){
+    if(auto app=get(env,self)){
+        app->interpolate=enabled;
+        app->refresh();
+        LOGI("INTERPOLATE requested=%d",enabled?1:0);
+    }
+}
+JNI_FN(inspectDepth)(JNIEnv* env,jobject self,jint presentation){
+    if(auto app=get(env,self)){
+        int view=std::clamp(int(presentation),0,2);
+        if(app->inspection.exchange(view)!=view)app->refresh();
+        LOGI("DEPTH view=%d",view);
+    }
+}
+JNI_FN(movie)(JNIEnv* env,jobject self,jint stream,jfloat aspect,jboolean reset){
+    if(auto app=get(env,self)){
+        app->aspect=(aspect>.05f&&aspect<20.f?aspect:16.f/9);
+        app->stream=stream;
+        if(reset){app->epoch++;app->preview=stream!=0;}
+        app->refresh();
+    }
+}
+JNI_FN(panel)(JNIEnv* env,jobject self,jobject bitmap,jint kind,jintArray targets,jfloat previewShift) {
+    auto app=get(env,self);if(!app)return;
+    std::lock_guard lock(app->uiMutex);
+    app->panel=HIDDEN;app->targets.clear();app->lenses.clear();
+    if(!bitmap||kind==HIDDEN)return;
+    AndroidBitmapInfo info{};
+    if(AndroidBitmap_getInfo(env,bitmap,&info)!=ANDROID_BITMAP_RESULT_SUCCESS||
+       !eyeSize(info.width)||int(info.height)!=panelPixels(info.width,kind)||info.format!=ANDROID_BITMAP_FORMAT_RGBA_8888)return;
+    void* ptr=nullptr;
+    if(AndroidBitmap_lockPixels(env,bitmap,&ptr)!=ANDROID_BITMAP_RESULT_SUCCESS||!ptr)return;
+    app->uiWidth=info.width;
+    app->ui.resize(info.width*info.height*4);
+    if(info.stride==info.width*4)std::memcpy(app->ui.data(),ptr,app->ui.size());
+    else for(uint32_t row=0;row<info.height;row++)
+        std::memcpy(app->ui.data()+row*info.width*4,static_cast<unsigned char*>(ptr)+row*info.stride,info.width*4);
+    AndroidBitmap_unlockPixels(env,bitmap);
+    if(targets){
+        jsize n=env->GetArrayLength(targets);
+        std::vector<jint> v(n);
+        if(n)env->GetIntArrayRegion(targets,0,n,v.data());
+        for(int i=0;i+4<n;i+=5){
+            auto& out=v[i]<0?app->lenses:app->targets;
+            out.push_back({v[i],v[i+1],v[i+2],v[i+3],v[i+4]});
+        }
+    }
+    app->previewShift=previewShift;
+    app->panel=kind;
+    app->uiVersion++;
+}

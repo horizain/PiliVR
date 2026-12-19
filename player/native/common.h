@@ -1,0 +1,224 @@
+#pragma once
+#define XR_USE_PLATFORM_ANDROID
+#define XR_USE_GRAPHICS_API_OPENGL_ES
+#include <jni.h>
+#include <android/asset_manager_jni.h>
+#include <android/bitmap.h>
+#include <android/log.h>
+#include <android/surface_texture.h>
+#include <android/surface_texture_jni.h>
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES3/gl3.h>
+#include <GLES2/gl2ext.h>
+#include <openxr/openxr.h>
+#include <openxr/openxr_platform.h>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO,"PiliXR",__VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR,"PiliXR",__VA_ARGS__)
+using Clock = std::chrono::steady_clock;
+using namespace std::chrono_literals;
+
+inline double millis(Clock::time_point t) {
+    return std::chrono::duration<double,std::milli>(Clock::now()-t).count();
+}
+inline void require(bool ok,const std::string& why) {
+    if(!ok) throw std::runtime_error(why);
+}
+inline void xcheck(XrResult r,const char* what) {
+    if (XR_FAILED(r)) throw std::runtime_error(std::string(what)+" failed "+std::to_string(r));
+}
+#define XR(call) xcheck((call),#call)
+inline void glcheck(const char* what) {
+    GLenum e=glGetError();
+    if(e) throw std::runtime_error(std::string(what)+" GL error "+std::to_string(e));
+}
+struct Env {
+    JavaVM* vm;
+    JNIEnv* e=nullptr;
+    bool owned=false;
+    explicit Env(JavaVM* vm):vm(vm) {
+        if(vm->GetEnv(reinterpret_cast<void**>(&e),JNI_VERSION_1_6)!=JNI_OK) {
+            require(vm->AttachCurrentThread(&e,nullptr)==JNI_OK,"AttachCurrentThread");
+            owned=true;
+        }
+    }
+    ~Env(){ if(owned) vm->DetachCurrentThread(); }
+};
+
+struct GLContext {
+    EGLDisplay d=EGL_NO_DISPLAY;
+    EGLConfig cfg{};
+    EGLContext ctx=EGL_NO_CONTEXT;
+    EGLSurface surf=EGL_NO_SURFACE;
+    bool main=false;
+    explicit GLContext(const GLContext* share=nullptr) {
+        main=!share;
+        if (main) {
+            d=eglGetDisplay(EGL_DEFAULT_DISPLAY);
+            require(eglInitialize(d,nullptr,nullptr),"eglInitialize");
+            const EGLint attr[]={EGL_SURFACE_TYPE,EGL_PBUFFER_BIT|EGL_WINDOW_BIT,
+                EGL_RENDERABLE_TYPE,EGL_OPENGL_ES3_BIT,EGL_RED_SIZE,8,EGL_GREEN_SIZE,8,
+                EGL_BLUE_SIZE,8,EGL_ALPHA_SIZE,8,EGL_DEPTH_SIZE,0,EGL_SAMPLES,0,EGL_NONE};
+            EGLint count=0;
+            require(eglChooseConfig(d,attr,&cfg,1,&count)&&count,"eglChooseConfig");
+        } else {
+            d=share->d;
+            cfg=share->cfg;
+        }
+        const EGLint ca[]={EGL_CONTEXT_CLIENT_VERSION,3,EGL_NONE};
+        const EGLint sa[]={EGL_WIDTH,8,EGL_HEIGHT,8,EGL_NONE};
+        ctx=eglCreateContext(d,cfg,share?share->ctx:EGL_NO_CONTEXT,ca);
+        surf=eglCreatePbufferSurface(d,cfg,sa);
+        require(ctx && surf && eglMakeCurrent(d,surf,surf,ctx),"eglMakeCurrent");
+        LOGI("%s GL %s, %s",main?"XR":"video",glGetString(GL_VERSION),glGetString(GL_RENDERER));
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_CULL_FACE);
+        glDisable(GL_BLEND);
+        glDisable(GL_SCISSOR_TEST);
+        glPixelStorei(GL_UNPACK_ALIGNMENT,1);
+    }
+    ~GLContext() {
+        if (d!=EGL_NO_DISPLAY) {
+            eglMakeCurrent(d,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT);
+            if(surf) eglDestroySurface(d,surf);
+            if(ctx) eglDestroyContext(d,ctx);
+            if(main) eglTerminate(d);
+        }
+    }
+};
+
+inline GLuint program(const char* fs,const char* vs=R"glsl(#version 300 es
+out highp vec2 uv;
+void main(){
+    uv=vec2(float((gl_VertexID<<1)&2),float(gl_VertexID&2));
+    gl_Position=vec4(uv*2.-1.,0.,1.);
+}
+)glsl") {
+    auto compile=[](GLenum type,const char* src){
+        GLuint sh=glCreateShader(type);
+        glShaderSource(sh,1,&src,nullptr);
+        glCompileShader(sh);
+        GLint ok;
+        glGetShaderiv(sh,GL_COMPILE_STATUS,&ok);
+        if(!ok){
+            char info[2048]{};
+            glGetShaderInfoLog(sh,sizeof(info),nullptr,info);
+            throw std::runtime_error(info);
+        }
+        return sh;
+    };
+    GLuint p=glCreateProgram(),v=compile(GL_VERTEX_SHADER,vs),f=compile(GL_FRAGMENT_SHADER,fs);
+    glAttachShader(p,v);glAttachShader(p,f);glLinkProgram(p);
+    glDeleteShader(v);glDeleteShader(f);
+    GLint ok; glGetProgramiv(p,GL_LINK_STATUS,&ok);
+    if(!ok){
+        char info[2048]{};
+        glGetProgramInfoLog(p,sizeof(info),nullptr,info);
+        glDeleteProgram(p);
+        throw std::runtime_error(std::string("GL link error: ")+info);
+    }
+    return p;
+}
+inline GLuint makeTexture(int w,int h,GLenum fmt=GL_RGBA8,bool external=false) {
+    GLuint tex;
+    glGenTextures(1,&tex);
+    GLenum target=external?GL_TEXTURE_EXTERNAL_OES:GL_TEXTURE_2D;
+    glBindTexture(target,tex);
+    glTexParameteri(target,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+    glTexParameteri(target,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+    glTexParameteri(target,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+    glTexParameteri(target,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+    if(!external) glTexStorage2D(target,1,fmt,w,h);
+    glcheck("texture");
+    return tex;
+}
+inline void attach(GLuint fbo,GLuint tex,GLenum target=GL_FRAMEBUFFER) {
+    glBindFramebuffer(target,fbo);
+    glFramebufferTexture2D(target,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,tex,0);
+    require(glCheckFramebufferStatus(target)==GL_FRAMEBUFFER_COMPLETE,"incomplete framebuffer");
+}
+
+#include "panel_geometry.h"
+struct Frame {
+    GLuint tex=0;
+    int stream=0,mode=0,strength=0,width=0;
+    int64_t timestamp=0;
+    uint64_t id=0;
+    Clock::time_point latchedAt{};
+};
+struct App {
+    JavaVM* vm=nullptr;
+    jobject activity=nullptr;
+    AAssetManager* assets=nullptr;
+    jmethodID command=nullptr,focus=nullptr,makeSurface=nullptr,ready=nullptr,failed=nullptr,pointer=nullptr,eyes=nullptr,display=nullptr;
+    std::atomic<bool> quit{false},playing{false},preview{false},interpolate{false};
+    std::string cachePath;
+    std::atomic<int> center{1}, mode{320}, strength{2}, stream{0}, epoch{0}, baseline{10000};
+    std::atomic<int> renderWidth{2400};
+    std::atomic<int> inspection{0};
+    int windowMm=2050,windowWidthMm=2895;
+    std::atomic<float> aspect{16.f/9};
+    std::atomic<uint64_t> signaled{0},revision{0},produced{0},consumed{0};
+    std::atomic<int64_t> outputPeriodNs{0};
+    std::mutex workMutex,frameMutex,uiMutex;
+    std::condition_variable cv;
+    std::array<Frame,10> frames{};
+    int latest=-1,reading=-1;
+    std::vector<uint8_t> ui;
+    int uiWidth=0;
+    Screen screen;
+    std::vector<Target> targets,lenses;
+    float previewShift=0;
+#if PILI_TEST
+    std::string sampleDirectory;
+    int sampleStream=0;
+    int aimX=-1,aimY=-1,aimClick=0;
+#endif
+    uint64_t uiVersion=0;
+    int panel=HIDDEN;
+    App(JNIEnv* env,jobject obj,jobject am){
+        env->GetJavaVM(&vm);
+        activity=env->NewGlobalRef(obj);
+        assets=AAssetManager_fromJava(env,am);
+        auto cls=env->GetObjectClass(obj);
+        command=env->GetMethodID(cls,"onCommand","(I)V");
+        pointer=env->GetMethodID(cls,"onPointer","(IIII)V");
+        eyes=env->GetMethodID(cls,"onEyeSpacing","(I)V");
+        display=env->GetMethodID(cls,"onDisplay","(IIII)V");
+        focus=env->GetMethodID(cls,"onFocus","(Z)V");
+        makeSurface=env->GetMethodID(cls,"makeTexture","(I)Landroid/graphics/SurfaceTexture;");
+        ready=env->GetMethodID(cls,"onReady","()V");
+        failed=env->GetMethodID(cls,"onFailure","(Ljava/lang/String;)V");
+        env->DeleteLocalRef(cls);
+    }
+    void checkJNI(JNIEnv* env){
+        if (env->ExceptionCheck()){
+            env->ExceptionDescribe(); env->ExceptionClear();
+            throw std::runtime_error("Java callback");
+        }
+    }
+    void fail(JNIEnv* env,const char* s){
+        LOGE("%s",s);
+        auto msg=env->NewStringUTF(s);
+        env->CallVoidMethod(activity,failed,msg);
+        env->DeleteLocalRef(msg);
+        if(env->ExceptionCheck()){ env->ExceptionDescribe(); env->ExceptionClear(); }
+    }
+    void requestStop(){quit=true;cv.notify_all();}
+    void refresh(){revision++;cv.notify_all();}
+};

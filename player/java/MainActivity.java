@@ -1,0 +1,897 @@
+package dev.pilivr.zipplayer;
+
+import android.app.Activity;
+import android.content.Intent;
+import android.content.res.AssetManager;
+import android.graphics.Bitmap;
+import android.graphics.SurfaceTexture;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.util.Log;
+import android.view.KeyEvent;
+import android.view.Surface;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.Toast;
+import java.util.ArrayList;
+
+public final class MainActivity extends Activity {
+    static final String TAG="PiliPlayer";
+    static final int QUALITY=1,MENU=2,FLAT=3,CENTER=4,OK=5,LEFT=6,RIGHT=7,UP=8,DOWN=9,TOOLBAR=10;
+    static final int CONFIRM=13,APP_MENU=14;
+    static final int BAR=1,LIST=2,CALIBRATION=3,LOADING=4,DISPLAY=5,BROWSE=6,TOOLS=7;
+    static final int SEEK_BAR=100,OPTICS=101,IPD_SETTINGS=102,LESS=103,MORE=104,AUTO=105,SAVE=106,
+        CANCEL=107,PREV=108,NEXT=109,SCREEN=110,NARROW=111,WIDE=112,NEAR=113,FAR=114,
+        DEFAULTS=115,WIDTH_TRACK=116,DIST_TRACK=117,ROW=1000;
+    static final int[] CAL_ACTIONS={IPD_SETTINGS,LESS,MORE,AUTO,SAVE,CANCEL};
+    static final int PICK_FILE=71;
+    static {
+        System.loadLibrary("openxr_loader");
+        System.loadLibrary("ncnn");
+        System.loadLibrary("pilivr");
+    }
+    private native void boot(AssetManager am,String cachePath,int eye,int width,int distance,int windowMm,int windowWidthMm);
+    private native void screen(int eye,int width,int distance);
+    private native void activeVideo(boolean enabled);
+    private native void shutdown();
+    private native void recenter();
+    private native void newFrame();
+    private native void config(int width,int strength,int baseline);
+    private native void inspectDepth(int presentation);
+    private native void interpolation(boolean enabled);
+    native void movie(int sequence,float aspect,boolean reset);
+    private native void panel(Bitmap b,int kind,int[] targets,float previewShift);
+    private native void proof(String directory);
+    private native void testAim(int x,int y,int click);
+    final Handler ui=new Handler(Looper.getMainLooper());
+    final HandlerThread frames=new HandlerThread("PiliVideoEvents");
+    Library library;
+    AndroidPortal browser;
+    SearchInput searchInput;
+    Playback video;
+    Hud hud;
+    Surface surface;
+    volatile SurfaceTexture texture;
+    volatile boolean dead;
+    boolean booted,resumed,focused,ready,paused,menu,hidden,picking,ended,muted;
+    boolean calibration,returnToList;
+    boolean interpolationEnabled;
+    boolean quickSettings;
+    int inspection=0,playFocus=0;
+    ScreenSettings display=new ScreenSettings(),beforeScreen;
+    int screenIndex,rateTenths,actualEye,projection;
+    int systemTenths,virtualTenths,draftTenths,calIndex;
+    long seekPreview=-1;
+    int mode=320,strength=2,savedStrength=2,selected=0;
+    long until=0,noteUntil=0,saveAt=0,statsAt=0;
+    int testStream=-1;
+    int previousCommand=-1;
+    long previousInput=0;
+    String pending,playingKey,note="",failure="";
+    Video pendingItem;
+    Tracks pendingTracks;
+    long pendingTime=-1;
+    int externalRequest=PICK_FILE;
+    boolean resumeFile=true;
+    final ArrayList<String> rows=new ArrayList<>();
+    final Runnable ticker=new Runnable(){
+        public void run(){
+            if(dead)return;
+            long now=SystemClock.uptimeMillis();
+            if(resumed){
+                if(video!=null&&!menu&&now>=saveAt){video.save();saveAt=now+10000;}
+                if(video!=null&&now>=statsAt&&(Flags.TEST||allowed())){
+                    video.stats();statsAt=now+(Flags.TEST?1000:3000);
+                }
+                if(!menu&&!hidden)repaint();
+            }
+            ui.postDelayed(this,400);
+        }
+    };
+
+    @Override protected void onCreate(Bundle state){
+        super.onCreate(state);
+        frames.start();
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        android.view.Display screen=getWindowManager().getDefaultDisplay();
+        android.view.Display.Mode active=screen.getMode();
+        for(android.view.Display.Mode m:screen.getSupportedModes()){
+            if(m.getPhysicalWidth()!=active.getPhysicalWidth()||m.getPhysicalHeight()!=active.getPhysicalHeight()
+                    ||Math.abs(m.getRefreshRate()-90f)>.25f)continue;
+            WindowManager.LayoutParams params=getWindow().getAttributes();
+            params.preferredDisplayModeId=m.getModeId();
+            params.preferredRefreshRate=m.getRefreshRate();
+            getWindow().setAttributes(params);
+            Log.i(TAG,"RATE Android window="+m.getRefreshRate()+" active="+screen.getRefreshRate());
+            break;
+        }
+        library=new Library(this);
+        browser=new AndroidPortal(this);
+        display=new ScreenSettings(library.prefs.getInt("eye",2400),library.prefs.getInt("screenWidth",52),
+            library.prefs.getInt("screenDistance",31));
+        hud=new Hud();
+        mode=library.prefs.getInt("mode",320);
+        if(mode!=384&&mode!=512)mode=320;
+        strength=savedStrength=Math.min(3,Math.max(1,library.prefs.getInt("level",2)));
+        virtualTenths=library.prefs.getInt("virtualTenths",0);
+        interpolationEnabled=library.prefs.getBoolean("interpolation",false);
+        if(getIntent().hasExtra("interpolation"))
+            interpolationEnabled=getIntent().getBooleanExtra("interpolation",interpolationEnabled);
+        if(getIntent().hasExtra("depth")){
+            int requested=getIntent().getIntExtra("depth",mode);
+            if(requested==320||requested==384||requested==512)mode=requested;
+        }
+        if(virtualTenths<580||virtualTenths>720)virtualTenths=0;
+        readIntent(getIntent());
+        if(Flags.TEST&&muted){
+            if(!getIntent().hasExtra("testWidth"))mode=320;
+            strength=savedStrength=2;virtualTenths=0;
+        }
+        SurfaceView view=new SurfaceView(this);
+        view.getHolder().addCallback(new SurfaceHolder.Callback(){
+            @Override public void surfaceCreated(SurfaceHolder h){
+                if(android.os.Build.VERSION.SDK_INT>=30){
+                    try{h.getSurface().setFrameRate(90f,Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);}
+                    catch(RuntimeException e){Log.w(TAG,"Window rate hint unavailable");}
+                }
+                if(!booted&&!dead){
+                    booted=true;
+                    boot(getAssets(),getCacheDir().getPath(),display.eye,display.width,display.distance,
+                        library.prefs.getInt("windowMm",2050),library.prefs.getInt("windowWidthMm",2895));
+                    applyConfig();
+                    applyInterpolation();
+                    reveal(8500);
+                }
+            }
+            @Override public void surfaceChanged(SurfaceHolder h,int f,int w,int height){}
+            @Override public void surfaceDestroyed(SurfaceHolder h){}
+        });
+        searchInput=new SearchInput(this,view);
+        ui.post(ticker);
+    }
+    private void readIntent(Intent intent){
+        muted=Flags.TEST&&intent.getBooleanExtra("testMuted",false);
+        if(beforeScreen!=null)endScreen(false);
+        if(video!=null)video.muted=muted;
+        String key=null;
+        if(Intent.ACTION_VIEW.equals(intent.getAction())&&intent.getData()!=null){
+            key=library.add(intent);
+            if(key==null)error("视频读取失败，请在片单中重新选择");
+        }else if(intent.getBooleanExtra("demo",false))key=Library.DEMO;
+        if(Flags.TEST&&muted){
+            display=new ScreenSettings(intent.getIntExtra("testEye",2400),52,31);
+            if(booted)applyScreen();
+            int slot=intent.getIntExtra("testSlot",-1);
+            if(slot>=0&&slot<library.files.size())key=library.files.get(slot);
+            int width=intent.getIntExtra("testWidth",0);
+            if(width==320||width==384||width==512){
+                mode=width;strength=savedStrength=2;virtualTenths=0;
+                if(booted)applyConfig();
+            }
+        }
+        if(key!=null){
+            browser.hide();
+            pendingItem=null;pendingTracks=null;pendingTime=-1;
+            pending=key;paused=false;menu=calibration=false;ended=false;seekPreview=-1;
+            resumeFile=!intent.getBooleanExtra("fromStart",false);
+            if(!muted)library.prefs.edit().putString("last",key).apply();
+            failure="";
+        }else if(playingKey==null&&pending==null){
+            if(muted)pending=library.last();
+            else {menu=true;browser.open();}
+        }
+        sync();
+    }
+    @Override protected void onNewIntent(Intent intent){
+        super.onNewIntent(intent);setIntent(intent);readIntent(intent);reveal(7000);
+    }
+    @Override protected void onResume(){
+        super.onResume();resumed=true;
+        getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_HIDE_NAVIGATION|
+            View.SYSTEM_UI_FLAG_FULLSCREEN|View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY|View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+        Log.i(TAG,"RESUME");sync();reveal(6500);
+    }
+    @Override protected void onPause(){
+        resumed=false;seekPreview=-1;if(video!=null)video.save();
+        sync();Log.i(TAG,"PAUSE");super.onPause();
+    }
+    @Override protected void onDestroy(){
+        if(searchInput!=null)searchInput.hide();
+        dead=true;ui.removeCallbacksAndMessages(null);
+        if(video!=null)video.release();
+        browser.close();
+        if(texture!=null)texture.setOnFrameAvailableListener(null);
+        frames.quitSafely();
+        shutdown();
+        if(surface!=null)surface.release();
+        if(texture!=null)texture.release();
+        super.onDestroy();
+    }
+    // Called synchronously with the video EGL context current, never from the UI thread.
+    @SuppressWarnings("unused") private SurfaceTexture makeTexture(int id) {
+        SurfaceTexture st=new SurfaceTexture(id);
+        st.setDefaultBufferSize(1920,1080);
+        // Keep draining output across a decoder handover, including VLC's final clear frame.
+        // Replacing the listener can strand a buffer and suppress future frame notifications.
+        st.setOnFrameAvailableListener(t->{if(!dead)newFrame();},new Handler(frames.getLooper()));
+        texture=st;return st;
+    }
+    @SuppressWarnings("unused") private Bitmap lakeTexture(){
+        try(java.io.InputStream stream=getAssets().open("dusk-lake.png")){
+            android.graphics.BitmapFactory.Options opts=new android.graphics.BitmapFactory.Options();
+            opts.inScaled=false;
+            opts.inPreferredConfig=Bitmap.Config.ARGB_8888;
+            return android.graphics.BitmapFactory.decodeStream(stream,null,opts);
+        }catch(java.io.IOException ignored){return null;}
+    }
+    @SuppressWarnings("unused") private void onReady() {
+        ui.post(()->{
+            if(dead)return;
+            surface=new Surface(texture);
+            try{
+                video=new Playback(this,surface,library);
+                video.muted=muted;
+                ready=true;Log.i(TAG,"READY focused="+focused);sync();reveal(8500);
+            }catch(RuntimeException e){Log.e(TAG,"VLC init",e);error("播放器加载失败");}
+        });
+    }
+    @SuppressWarnings("unused") private void onFocus(boolean active) {
+        ui.post(()->{
+            if(dead)return;
+            focused=active;
+            if(!active)seekPreview=-1;
+            Log.i(TAG,"FOCUS "+active);sync();
+            if(active)reveal(6500);
+        });
+    }
+    @SuppressWarnings("unused") private void onFailure(String detail) {
+        ui.post(()->{
+            if(dead)return;
+            error("初始化失败，请退出后重试");
+            Toast.makeText(this,"PiliVR 3D · "+detail,Toast.LENGTH_LONG).show();
+        });
+    }
+    @SuppressWarnings("unused") private void onCommand(int key) {
+        ui.post(()->{if(!dead)command(key);});
+    }
+    @SuppressWarnings("unused") private void onEyeSpacing(int tenths) {
+        ui.post(()->{
+            if(dead||tenths==systemTenths)return;
+            systemTenths=tenths;
+            if(virtualTenths!=0)applyConfig();
+            if(calibration)repaint();
+        });
+    }
+    @SuppressWarnings("unused") private void onDisplay(int eye,int submitted,int hz10,int rejected){
+        ui.post(()->{
+            if(dead)return;
+            actualEye=eye;projection=submitted;rateTenths=hz10;
+            if(rejected!=0&&display.eye==rejected){
+                display.eye=eye;
+                if(beforeScreen!=null&&beforeScreen.eye==rejected)beforeScreen.eye=eye;
+                if(beforeScreen==null&&!muted)library.prefs.edit().putInt("eye",eye).apply();
+                message("当前设备未能分配 "+rejected+" 档，已保留 "+eye);
+            }else if(!hidden)repaint();
+        });
+    }
+    boolean browsing(){return menu&&beforeScreen==null&&!calibration&&browser!=null&&browser.active();}
+    private int panelKind(){return beforeScreen!=null?DISPLAY:calibration?CALIBRATION:browsing()?BROWSE:menu?LIST:!ready?LOADING:quickSettings?TOOLS:BAR;}
+    private void hidePlayback(){
+        quickSettings=false;playFocus=0;
+        if(!ready || video==null || !video.started || !failure.isEmpty() || ended || seekPreview>=0)return;
+        hidden=true;until=0;panel(null,0,null,0);
+        Log.i(TAG,"HUD hidden paused="+paused);
+    }
+    private void setInspection(int next){
+        inspection=Math.max(0,Math.min(2,next));
+        inspectDepth(inspection);
+        if(!quickSettings)message(inspection==0?"深度图已关闭":(inspection==1?"并排":"画中画")+"    ·    近亮远暗");
+        else repaint();
+    }
+    // Receives hits against the exact bounds uploaded with the displayed bitmap.
+    @SuppressWarnings("unused") private void onPointer(int kind,int action,int x,int phase) {
+        ui.post(()->{
+            if(action==192&&!dead&&!menu&&beforeScreen==null&&playingKey!=null){
+                display.width=ScreenSettings.clamp(x,ScreenSettings.WIDTH_MIN,ScreenSettings.WIDTH_MAX);
+                display.distance=ScreenSettings.clamp(phase,ScreenSettings.DIST_MIN,ScreenSettings.DIST_MAX);
+                screen(display.eye,display.width,display.distance);
+                if(!muted)library.prefs.edit().putInt("screenWidth",display.width).putInt("screenDistance",display.distance).apply();
+                if(!hidden)message(String.format(java.util.Locale.ROOT,"银幕宽 %.1f m    ·    距离 %.1f m",x*.1f,phase*.1f));
+                return;
+            }
+            if(dead||hidden||!resumed||(!focused&&!muted)||picking||kind!=panelKind())return;
+            if(action==Cinema.HIDE && phase==0){
+                if(kind==BROWSE){
+                    if(!browser.getUi().getPage().getDialog().isEmpty()){browser.getUi().back();return;}
+                    if(browser.getUi().getPage().getRoute()!=Route.SETTINGS || playingKey==null)return;
+                    portalAction(Action.RESUME,0);
+                }
+                if(kind==DISPLAY)endScreen(false);
+                if(kind==CALIBRATION)endCalibration(false);
+                if(!menu)hidePlayback();
+                return;
+            }
+            if((kind==TOOLS||kind==BAR)&&phase==0){
+                playFocus=0;
+                if(action==Cinema.OPTIONS){playFocus=0;quickSettings=!quickSettings;reveal(5500);return;}
+                if(action==Cinema.MAP){setInspection((inspection+1)%3);return;}
+                if(action>=Cinema.INSPECT && action<Cinema.INSPECT+3){setInspection(action-Cinema.INSPECT);return;}
+                if(action>=Cinema.STRENGTH && action<Cinema.STRENGTH+4){
+                    strength=action-Cinema.STRENGTH;
+                    if(strength>0){
+                        savedStrength=strength;
+                        if(!muted)library.prefs.edit().putInt("level",strength).apply();
+                    }
+                    applyConfig();repaint();return;
+                }
+                if(action==Cinema.FORWARD || action==Cinema.REWIND){
+                    if(video!=null)video.seek(action==Cinema.FORWARD?10000:-10000);
+                    reveal(4500);return;
+                }
+            }
+            if(kind==BROWSE){
+                if(action==190){browser.scroll(x);return;}
+                if(action==191){
+                    if(!muted)library.prefs.edit().putInt("windowMm",x).putInt("windowWidthMm",phase).apply();
+                    browser.getUi().hint(String.format(java.util.Locale.ROOT,"窗口宽 %.2f m    ·    距离 %.2f m",phase*.001f,x*.001f));return;
+                }
+                if(phase==0){searchInput.hide();browser.getUi().click(action);}
+                return;
+            }
+            if(kind==DISPLAY){
+                if(action==WIDTH_TRACK||action==DIST_TRACK){
+                    if(phase==3)return;
+                    screenIndex=action==WIDTH_TRACK?1:2;
+                    int old=screenIndex==1?display.width:display.distance;
+                    display.slide(screenIndex,x);
+                    if(phase==0||old!=(screenIndex==1?display.width:display.distance))applyScreen();
+                }else if(phase==0)screenAction(action);
+                return;
+            }
+            if(action==SEEK_BAR&&kind==BAR){
+                if(phase==3){seekPreview=-1;reveal(3000);return;}
+                if(video==null||video.duration()<=0)return;
+                seekPreview=Math.round(video.duration()*Hud.seekRatio(x));
+                if(phase==2){
+                    video.seekTo(seekPreview);seekPreview=-1;
+                }
+                reveal(4500);return;
+            }
+            if(phase!=0)return;
+            if(action>=ROW&&menu&&!calibration){
+                selected=action-ROW;
+                if(selected>=0&&selected<rows.size())pickRow();
+            }else if(action==PREV||action==NEXT){
+                int size=library.files.size()+2;
+                selected=Math.min(size-1,Math.max(0,firstRow()+(action==NEXT?5:-5)));
+                repaint();
+            }else if(action==SCREEN)startScreen();
+            else if(action==OPTICS)startCalibration();
+            else if(calibration)calAction(action);
+            else if(action==320||action==384||action==512)setQuality(action);
+            else command(action);
+        });
+    }
+    int firstRow(){
+        int nf=library.files.size()+2;
+        return selected<nf?selected/5*5:Math.max(0,library.files.indexOf(playingKey))/5*5;
+    }
+    private int baseline(int tenths){
+        // The runtime controls the projection cameras and physical lenses. This ratio
+        // affects only binocular video disparity. 0 means follow the runtime.
+        if(tenths==0||systemTenths==0)return 10000;
+        return Math.max(8000,Math.min(12500,Math.round(tenths*10000f/systemTenths)));
+    }
+    private void applyConfig(){config(mode,strength,baseline(virtualTenths));}
+    private void applyInterpolation(){interpolation(interpolationEnabled);}
+    private void setQuality(int next){
+        mode=next;
+        if(strength==0)strength=savedStrength;
+        if(!muted)library.prefs.edit().putInt("mode",mode).apply();
+        applyConfig();message("实时 3D  ·  "+Hud.resolution(mode));
+    }
+    private void applyScreen(){
+        screen(display.eye,display.width,display.distance);
+        repaint();
+    }
+    private void startScreen(){
+        returnToList=menu;
+        menu=true;beforeScreen=display.copy();screenIndex=0;
+        seekPreview=-1;note="";noteUntil=0;
+        sync();reveal(5000);
+        Log.i(TAG,"DISPLAY open eye="+display.eye);
+    }
+    private void endScreen(boolean save){
+        if(beforeScreen==null)return;
+        if(!save)display=beforeScreen;
+        else if(!muted)library.prefs.edit().putInt("eye",display.eye).putInt("screenWidth",display.width)
+            .putInt("screenDistance",display.distance).apply();
+        beforeScreen=null;menu=returnToList&&(!save||browser.active());
+        screen(display.eye,display.width,display.distance);
+        Log.i(TAG,"DISPLAY "+(save?"saved":"cancelled")+" eye="+display.eye+" width="+display.width+" distance="+display.distance);
+        sync();message(save?"已保存银幕设置":"已撤销银幕调整");
+    }
+    private void screenAction(int action){
+        switch(action){
+            case SAVE:case CANCEL:endScreen(action==SAVE);return;
+            case DEFAULTS:display.reset();screenIndex=0;break;
+            case 1920:case 2400:case 2880:display.eye=action;screenIndex=0;break;
+            case NARROW:case WIDE:screenIndex=1;display.adjust(1,action==WIDE?1:-1);break;
+            case NEAR:case FAR:screenIndex=2;display.adjust(2,action==FAR?1:-1);break;
+            default:return;
+        }
+        applyScreen();
+    }
+    private void screenKey(int key){
+        if(key==UP||key==DOWN){
+            screenIndex=Math.floorMod(screenIndex+(key==UP?-1:1),5);repaint();
+        }else if(key==LEFT||key==RIGHT){
+            if(screenIndex>=3){screenIndex=screenIndex==3?4:3;repaint();}
+            else{display.adjust(screenIndex,key==LEFT?-1:1);applyScreen();}
+        }else if(key==OK)screenAction(screenIndex==3?DEFAULTS:SAVE);
+        else if(key==QUALITY)setQuality(mode==320?384:mode==384?512:320);
+    }
+    private void startCalibration(){
+        returnToList=menu;
+        menu=calibration=true;seekPreview=-1;draftTenths=virtualTenths;calIndex=0;
+        note="";noteUntil=0;
+        sync();reveal(5000);
+        Log.i(TAG,"CALIBRATION open");
+    }
+    private void endCalibration(boolean save){
+        if(save){
+            virtualTenths=draftTenths;
+            if(!muted)library.prefs.edit().putInt("virtualTenths",virtualTenths).apply();
+            applyConfig();
+        }
+        calibration=false;menu=returnToList&&(!save||browser.active());
+        Log.i(TAG,"CALIBRATION "+(save?"saved":"cancelled")+" scale="+baseline(virtualTenths));
+        sync();message(save?"已保存影片眼距":"已取消标定");
+    }
+    private void calAction(int action){
+        for(int i=0;i<CAL_ACTIONS.length;i++)if(CAL_ACTIONS[i]==action)calIndex=i;
+        if(action==IPD_SETTINGS){
+            Intent settings=new Intent("pui.settings.action.IPD_SETTINGS").setPackage("com.picovr.settings");
+            try{
+                if(settings.resolveActivity(getPackageManager())!=null){
+                    if(video!=null)video.save();
+                    startActivity(settings);
+                    Log.i(TAG,"IPD_SETTINGS launched");
+                    return;
+                }
+            }catch(RuntimeException e){Log.w(TAG,"IPD settings unavailable "+e.getClass().getSimpleName());}
+            message("请在 PICO 快捷设置中打开瞳距调节");
+            return;
+        }
+        if(action==SAVE||action==CANCEL){endCalibration(action==SAVE);return;}
+        if(action==AUTO)draftTenths=0;
+        if(action==LESS||action==MORE){
+            if(draftTenths==0)draftTenths=systemTenths==0?640:systemTenths;
+            draftTenths=Math.max(580,Math.min(720,draftTenths+(action==MORE?5:-5)));
+        }
+        noteUntil=0;repaint();
+    }
+
+    boolean allowed(){return ready&&resumed&&(focused||muted)&&playingKey!=null&&!paused&&!menu&&!picking&&!ended&&failure.isEmpty();}
+    void sync(){
+        if(video==null||dead)return;
+        if(ready&&resumed&&pending!=null&&!picking&&!menu){
+            String key=pending;
+            pending=null;playingKey=key;ended=false;
+            boolean resume=resumeFile;resumeFile=true;
+            Video info=pendingItem!=null?pendingItem:browser.local(key);
+            Tracks tracks=pendingTracks;
+            long start=pendingTime;
+            pendingItem=null;pendingTracks=null;pendingTime=-1;
+            activeVideo(allowed());
+            video.open(key,resume,info,tracks,start);
+        }
+        activeVideo(allowed());
+        video.active(allowed());
+    }
+    void open(String key,boolean resume){
+        if(video!=null&&video.network!=null&&key.equals(video.key)&&video.item!=null){
+            menu=true;sync();browser.restart(video.item,strength!=0);reveal(4500);return;
+        }
+        browser.hide();
+        pendingItem=null;pendingTracks=null;pendingTime=-1;
+        failure="";calibration=menu=paused=ended=false;seekPreview=-1;pending=key;resumeFile=resume;
+        sync();reveal(5000);
+    }
+    void startFromPage(Video item,Tracks tracks,boolean stereo,long ms){
+        if(dead||!browsing())return;
+        if(!item.getLocal()&&tracks==null)return;
+        if(item.getLocal()&&!Library.DEMO.equals(item.getId())&&!library.files.contains(item.getId())){
+            browser.getUi().hint("请从本地片库重新选择该文件");return;
+        }
+        browser.hide();
+        pendingItem=item;pendingTracks=tracks;pendingTime=ms;
+        pending=item.getKey();resumeFile=ms>0;
+        strength=stereo?savedStrength:0;
+        failure="";note="";noteUntil=0;seekPreview=-1;
+        calibration=menu=paused=ended=false;
+        applyConfig();sync();reveal(5200);
+    }
+    void ended(){
+        if(Library.DEMO.equals(playingKey)){
+            ui.post(()->{if(!dead&&Library.DEMO.equals(playingKey)&&pending==null)open(Library.DEMO,false);});
+        }else{ended=true;reveal(5000);}
+    }
+    void playing(){
+        if(dead)return;
+        reveal(5200);
+        if(Flags.TEST&&muted&&video!=null&&testStream!=video.stream){
+            testStream=video.stream;
+            String plan=getIntent().getStringExtra("testPlan");
+            final int stream=video.stream;
+            if("demo".equals(plan)&&Library.DEMO.equals(playingKey)&&stream==1){
+                testPoint(stream,600,898,521,0);
+                testStep(stream,1030,0);
+                testStep(stream,1340,MENU);
+                testPoint(stream,1600,1200,160,0);
+                testStep(stream,1860,0);
+                testPoint(stream,2120,1200,160,1);
+                testPoint(stream,2370,1340,352,0);
+                testPoint(stream,2580,1340,352,1);
+                testPoint(stream,2780,1410,371,0);
+                testStep(stream,3000,0);
+                testPoint(stream,3280,1290,567,1);
+                testPoint(stream,3500,-1,-1,0);
+                testStep(stream,3890,OK);
+                testStep(stream,4300,QUALITY);
+                testStep(stream,4690,QUALITY);
+                testStep(stream,5080,QUALITY);
+                testStep(stream,5470,FLAT);
+                testStep(stream,5860,FLAT);
+                testStep(stream,6240,OK);
+                testPoint(stream,6600,460,384,1);
+                testPoint(stream,6800,768,385,2);
+                testPoint(stream,7000,768,384,0);
+                testPoint(stream,7330,856,506,1);
+                testPoint(stream,7540,-1,-1,0);
+            }else if("display".equals(plan)&&Library.DEMO.equals(playingKey)&&stream==1){
+                testPoint(stream,500,1374,508,1);
+                testPoint(stream,840,1275,175,1);
+                testPoint(stream,1250,1220,324,1);
+                testPoint(stream,1530,1220,426,1);
+                testPoint(stream,1800,603,325,1);
+                testPoint(stream,2050,930,325,2);
+                testPoint(stream,2240,930,325,0);
+                testPoint(stream,2470,732,424,1);
+                testPoint(stream,2680,822,424,0);
+                testStep(stream,2900,0);
+                testPoint(stream,3390,1312,560,1);
+                testPoint(stream,3620,-1,-1,0);
+                testStep(stream,3850,MENU);
+                testPoint(stream,4160,1211,216,1);
+                testPoint(stream,4480,460,175,1);
+                testPoint(stream,4860,1060,559,1);
+                testPoint(stream,5240,-1,-1,0);
+                testStep(stream,5490,MENU);
+                testStep(stream,5820,MENU);
+                testPoint(stream,6190,1374,508,1);
+                testPoint(stream,6440,-1,-1,0);
+                testStep(stream,6620,LEFT);
+                testStep(stream,6990,LEFT);
+                testStep(stream,7320,DOWN);
+                testStep(stream,7600,LEFT);
+                testStep(stream,7900,OK);
+            }else if("preview".equals(plan)&&Library.DEMO.equals(playingKey)){
+                testPoint(stream,720,1370,506,1);
+                testPoint(stream,1050,1233,319,0);
+                testPoint(stream,1300,1233,319,1);
+                testPoint(stream,1560,900,170,0);
+            }else if("guide".equals(plan)&&Library.DEMO.equals(playingKey)){
+                testPoint(stream,710,1202,510,1);
+                testPoint(stream,1060,1322,375,-7);
+            }else if("ipd".equals(plan)&&Library.DEMO.equals(playingKey)){
+                testPoint(stream,800,1202,510,1);
+                testPoint(stream,1140,252,441,0);
+                testPoint(stream,1560,252,441,1);
+                testPoint(stream,1800,-1,-1,0);
+            }else if("movie".equals(plan)){
+                testStep(stream,3570,QUALITY);
+                testStep(stream,7090,QUALITY);
+                testStep(stream,10700,RIGHT);
+                testStep(stream,11500,-1);
+                testStep(stream,12000,OK);
+                testStep(stream,12500,QUALITY);
+                testStep(stream,13100,OK);
+            }else if("picker".equals(plan)){
+                testStep(stream,1400,-2);
+                testStep(stream,3700,-3);
+            }else if("files".equals(plan)&&library.files.size()>=2){
+                if(stream==1){
+                    testStep(stream,1800,MENU);
+                    testStep(stream,2150,DOWN);
+                    testStep(stream,2600,OK);
+                }else if(stream==2){
+                    testStep(stream,1700,QUALITY);
+                    testStep(stream,2400,MENU);
+                    testStep(stream,2700,UP);
+                    testStep(stream,3100,OK);
+                }
+            }
+        }
+    }
+    private void testPoint(int stream,int delay,int x,int y,int phase){
+        if(!Flags.TEST)return;
+        ui.postDelayed(()->{
+            if(!dead&&muted&&video!=null&&video.stream==stream)testAim(x,y,phase);
+        },delay);
+    }
+    private void testStep(int stream,int delay,int code){
+        if(!Flags.TEST)return;
+        ui.postDelayed(()->{
+            if(dead||!muted||video==null||video.stream!=stream||!resumed)return;
+            if(code==0){
+                if(Flags.TEST&&Library.DEMO.equals(playingKey)&&getIntent().getBooleanExtra("testProof",false)
+                        &&getExternalCacheDir()!=null)proof(getExternalCacheDir().getPath());
+            }else if(code==-1)video.cycleAudio();
+            else if(code==-2){toggleMenu();selected=library.files.size()+1;pickRow();}
+            else if(code==-3&&picking)finishActivity(PICK_FILE);
+            else command(code);
+        },delay);
+    }
+    void error(String message){
+        failure=message;paused=true;
+        Log.e(TAG,message);
+        activeVideo(false);
+        if(video!=null)video.active(false);
+        reveal(10000);
+    }
+    void message(String s){
+        if(browsing()){browser.getUi().hint(s);return;}
+        note=s; noteUntil=SystemClock.uptimeMillis()+3000;reveal(4000);
+    }
+    void reveal(int ms){
+        until=SystemClock.uptimeMillis()+ms;
+        hidden=false;
+        if(booted&&!dead)repaint();
+    }
+    void repaint(){
+        if(!booted||dead)return;
+        if(searchInput!=null)searchInput.sync();
+        if(!menu&&!quickSettings&&ready&&video.started&&video.buffering>=100&&(focused||muted)&&failure.isEmpty()&&!ended&&seekPreview<0&&SystemClock.uptimeMillis()>until){
+            if(!hidden)panel(null,0,null,0);
+            hidden=true;return;
+        }
+        // Same near/far displacement as a film at the current strength, projected onto the guide.
+        int level=strength==0?savedStrength:strength;
+        float shift=(display.width/(float)display.distance)*(2.95f/3.72f)*1536*.5f*
+            (level==3?.014f:.005f*level)*baseline(draftTenths)/10000f;
+        panel(hud.draw(this),panelKind(),hud.targets(),shift);
+        hidden=false;
+    }
+    private void choose(){
+        Intent intent=new Intent(Intent.ACTION_OPEN_DOCUMENT)
+            .addCategory(Intent.CATEGORY_OPENABLE).setType("video/*")
+            .putExtra(Intent.EXTRA_LOCAL_ONLY,true)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        externalRequest=PICK_FILE;picking=true;sync();
+        try{startActivityForResult(intent,PICK_FILE);}
+        catch(RuntimeException ex){
+            picking=false;
+            if(browsing())message("系统文件选择器不可用，可从文件管理打开");
+            else {menu=false;error("系统文件选择器不可用，可从文件管理打开");}
+        }
+    }
+    @Override protected void onActivityResult(int request,int result,Intent data){
+        super.onActivityResult(request,result,data);
+        if(request!=PICK_FILE)return;
+        picking=false;
+        Log.i(TAG,"PICKER returned result="+result);
+        if(result==RESULT_OK&&data!=null){
+            String key=library.add(data);
+            if(key!=null){open(key,true);return;}
+            if(browsing()){message("无法读取该文件，请重新选择");return;}
+            menu=false;error("文件读取失败，按 B 重新选择");return;
+        }
+        sync();reveal(5000);
+    }
+    void portalAction(Action action,int value){
+        if(dead||!browsing()||picking)return;
+        switch(action){
+            case PICK:choose();return;
+            case CLEAR_HISTORY:
+                android.content.SharedPreferences.Editor clear=library.prefs.edit();
+                for(String key:library.files)clear.remove("time."+key);
+                clear.apply();return;
+            case KEYBOARD:
+                searchInput.show();return;
+            case DISPLAY:startScreen();return;
+            case IPD:startCalibration();return;
+            case QUALITY:if(value==320||value==384||value==512)setQuality(value);return;
+            case LEVEL:
+                strength=Math.min(3,Math.max(0,value));
+                if(strength>0){
+                    savedStrength=strength;
+                    library.prefs.edit().putInt("level",strength).apply();
+                }
+                applyConfig();repaint();return;
+            case INTERPOLATE:
+                interpolationEnabled=!interpolationEnabled;
+                if(!muted)library.prefs.edit().putBoolean("interpolation",interpolationEnabled).apply();
+                applyInterpolation();
+                message(interpolationEnabled?"插帧已开启":"插帧已关闭");
+                repaint();return;
+            case CENTER:recenter();message("银幕已居中");return;
+            case RESUME:
+                if(video!=null&&video.started&&!video.ended&&failure.isEmpty()){
+                    browser.hide();menu=false;sync();reveal(4500);
+                }
+                return;
+            case AUDIO:if(video!=null)video.cycleAudio();return;
+            case RESTART:if(playingKey!=null)open(playingKey,false);return;
+            case EXIT:finish();return;
+        }
+    }
+    private void toggleMenu(){
+        if(beforeScreen!=null){endScreen(false);return;}
+        if(calibration){endCalibration(false);return;}
+        if(quickSettings){playFocus=0;quickSettings=false;reveal(4500);return;}
+        seekPreview=-1;
+        if(browsing()){browser.getUi().back();return;}
+        playFocus=0;
+        if(!muted&&!menu){
+            if(video!=null)video.save();
+            menu=true;sync();browser.open();reveal(4800);return;
+        }
+        menu=!menu;
+        if(menu){
+            rows.clear();
+            for(String key:library.files)rows.add(library.title(key));
+            rows.add("1080P 测试片");rows.add("打开其他视频");rows.add("瞳距与标定");rows.add("银幕设置");rows.add("切换音轨");
+            rows.add(strength==0?"恢复 3D":"对比 2D 原画");rows.add("从头播放");rows.add("退出播放器");
+            selected=Library.DEMO.equals(playingKey)?library.files.size():Math.max(0,library.files.indexOf(playingKey));
+        }
+        sync();reveal(4800);
+    }
+    private void pickRow(){
+        int n=library.files.size();
+        if(selected<0||selected>=rows.size())return;
+        if(selected<n){open(library.files.get(selected),true);return;}
+        switch(selected-n){
+            case 0:open(Library.DEMO,false);return;
+            case 1:choose();return;
+            case 2:startCalibration();return;
+            case 3:startScreen();return;
+            case 4:toggleMenu();if(video!=null)video.cycleAudio();return;
+            case 5:toggleMenu();command(FLAT);return;
+            case 6:open(playingKey==null?library.last():playingKey,false);return;
+            case 7:finish();return;
+            default:break;
+        }
+    }
+    void command(int key){
+        if(key==MENU && searchInput!=null && searchInput.hide())return;
+        if(key==CONFIRM && searchInput!=null && searchInput.shown()){searchInput.submit();return;}
+        if(picking){
+            if(key==MENU){picking=false;finishActivity(externalRequest);reveal(4000);}
+            return;
+        }
+        long now=SystemClock.uptimeMillis();
+        if(previousCommand==key&&now-previousInput<130)return;
+        previousInput=now;previousCommand=key;
+        Log.i(TAG,"KEY "+key+" menu="+menu+" selected="+selected);
+        if(key==APP_MENU){
+            if(beforeScreen!=null||calibration){toggleMenu();return;}
+            if(browsing()){
+                if(browser.getUi().getPage().getRoute()==Route.SETTINGS)browser.getUi().back();
+                else browser.settings();
+            }else if(!menu&&ready){
+                playFocus=0;quickSettings=!quickSettings;reveal(6000);
+            }
+            return;
+        }
+        if(key==CONFIRM){
+            if(!menu&&ready){
+                if(hidden){playFocus=0;reveal(6000);return;}
+                int action=Cinema.navigate(quickSettings,playFocus,0,strength);
+                onPointer(panelKind(),action,0,0);
+                return;
+            }
+            key=OK;
+        }
+        if(key==MENU){toggleMenu();return;}
+        if(key==CENTER){recenter();message("银幕已居中");return;}
+        if(browsing()){
+            if(browser.getUi().getPage().getRoute()==Route.SETTINGS){
+                if(key==QUALITY){setQuality(mode==320?384:mode==384?512:320);return;}
+                if(key==FLAT){portalAction(Action.LEVEL,strength==0?savedStrength:0);return;}
+            }
+            browser.getUi().key(key);return;
+        }
+        if(key==TOOLBAR){
+            if(menu)return;
+            if(hidden)reveal(6500);
+            else hidePlayback();
+            return;
+        }
+        if(beforeScreen!=null){screenKey(key);return;}
+        if(calibration){
+            if(key==OK)calAction(CAL_ACTIONS[calIndex]);
+            else if(key==LEFT||key==RIGHT)calAction(key==LEFT?LESS:MORE);
+            else if(key==UP||key==DOWN){
+                calIndex=Math.floorMod(calIndex+(key==UP?-1:1),CAL_ACTIONS.length);repaint();
+            }
+            return;
+        }
+        if(menu&&key==OK){pickRow();return;}
+        if(menu&&key>=LEFT&&key<=DOWN){
+            int nf=library.files.size()+2;
+            if(key==LEFT)selected=selected>=nf?Math.min(nf-1,firstRow()+selected-nf):Math.max(0,selected-5);
+            else if(key==RIGHT)selected=nf;
+            else selected=Math.floorMod(selected+(key==UP?-1:1),rows.size());
+            repaint();return;
+        }
+        if(key==QUALITY){
+            setQuality(mode==320?384:mode==384?512:320);
+        }else if(key==FLAT){
+            strength=strength==0?savedStrength:0;applyConfig();
+            message(strength==0?"2D 原画":"实时 3D 已开启");
+        }else if(key>=LEFT&&key<=DOWN){
+            playFocus=Cinema.navigate(quickSettings,hidden?0:playFocus,key,strength);
+            reveal(6500);
+        }else if(key==OK){
+            if(!failure.isEmpty()){toggleMenu();return;}
+            if(ended){open(playingKey,false);return;}
+            paused=!paused;sync();reveal(3500);
+        }
+        if(menu&&(key==FLAT||key==QUALITY)){
+            rows.set(library.files.size()+5,strength==0?"恢复 3D":"对比 2D 原画");
+            repaint();
+        }
+    }
+    // Keyboard and media remotes use exactly the same commands as OpenXR controllers.
+    @Override public boolean dispatchKeyEvent(KeyEvent event){
+        if(searchInput!=null && searchInput.shown()){
+            int code=event.getKeyCode();
+            if(code==KeyEvent.KEYCODE_BACK||code==KeyEvent.KEYCODE_ESCAPE||code==KeyEvent.KEYCODE_BUTTON_B||code==KeyEvent.KEYCODE_BUTTON_Y){
+                if(event.getAction()==KeyEvent.ACTION_UP)searchInput.hide();
+                return true;
+            }
+            if(code==KeyEvent.KEYCODE_ENTER||code==KeyEvent.KEYCODE_BUTTON_A||code==KeyEvent.KEYCODE_BUTTON_X){
+                if(event.getAction()==KeyEvent.ACTION_UP)searchInput.submit();
+                return true;
+            }
+            return super.dispatchKeyEvent(event);
+        }
+        if(browsing()&&!picking&&event.getDevice()!=null&&event.getDevice().getKeyboardType()==android.view.InputDevice.KEYBOARD_TYPE_ALPHABETIC){
+            int code=event.getKeyCode(),ch=event.getUnicodeChar();
+            String text=code==KeyEvent.KEYCODE_DEL?"\b":code==KeyEvent.KEYCODE_ENTER?"\n":
+                ch>=32&&Character.isValidCodePoint(ch)?new String(Character.toChars(ch)):null;
+            if(text!=null&&browser.getUi().getPage().getRoute()==Route.SEARCH){
+                if(event.getAction()==KeyEvent.ACTION_DOWN)browser.input(text);
+                return true;
+            }
+        }
+        int key;
+        switch(event.getKeyCode()){
+            case KeyEvent.KEYCODE_A:case KeyEvent.KEYCODE_BUTTON_A:
+            case KeyEvent.KEYCODE_X:case KeyEvent.KEYCODE_BUTTON_X:key=CONFIRM;break;
+            case KeyEvent.KEYCODE_B:case KeyEvent.KEYCODE_BUTTON_B:
+            case KeyEvent.KEYCODE_Y:case KeyEvent.KEYCODE_BUTTON_Y:key=MENU;break;
+            case KeyEvent.KEYCODE_MENU:key=APP_MENU;break;
+            case KeyEvent.KEYCODE_DPAD_LEFT:key=LEFT;break;
+            case KeyEvent.KEYCODE_DPAD_RIGHT:key=RIGHT;break;
+            case KeyEvent.KEYCODE_DPAD_UP:key=UP;break;
+            case KeyEvent.KEYCODE_DPAD_DOWN:key=DOWN;break;
+            case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:case KeyEvent.KEYCODE_SPACE:
+            case KeyEvent.KEYCODE_ENTER:case KeyEvent.KEYCODE_DPAD_CENTER:key=OK;break;
+            default:return super.dispatchKeyEvent(event);
+        }
+        if(event.getAction()==KeyEvent.ACTION_DOWN&&event.getRepeatCount()==0)command(key);
+        return true;
+    }
+    @Override public void onBackPressed(){
+        if(searchInput!=null && searchInput.hide())return;
+        if(picking){picking=false;finishActivity(externalRequest);reveal(4000);}
+        else toggleMenu();
+    }
+}

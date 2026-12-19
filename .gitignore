@@ -1,0 +1,17 @@
+# Generated and local tool output
+player/build/
+player/.tools/
+player/.gradle/
+player/PiliVR-3D.apk
+player/*.apk
+player/checks/*/headset.log
+bench/.cache/
+bench/.tools/
+bench/.venv/
+*.pyc
+__pycache__/
+# Local credentials and device artifacts
+*.keystore
+*.jks
+*.pem
+*.p12

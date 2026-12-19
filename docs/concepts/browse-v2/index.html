@@ -1,0 +1,68 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>PiliVR · 选片布局对比</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0c131e;color:#f6f8ff;font-family:"Microsoft YaHei UI",sans-serif;overflow:hidden}
+main{width:1536px;height:1024px;transform-origin:top left;position:absolute;inset:0;padding:0 42px;background:radial-gradient(ellipse at 8% -15%,#394963,transparent 58%),linear-gradient(145deg,#1b2435,#121927 70%,#202937);border-radius:46px;box-shadow:inset 0 0 0 2px #ffffff38}
+header,nav,section,aside,span,footer{display:flex;align-items:center}
+header{height:100px;gap:34px;font-size:26px;color:#d4dbea}
+strong{font:700 38px 'Segoe UI';color:white;display:flex;align-items:center;gap:13px;letter-spacing:-1px}
+strong:before{content:"";width:29px;height:32px;background:#91ede5;clip-path:polygon(0 0,100% 50%,0 100%)}
+nav{margin:auto;gap:9px}nav span{padding:0 26px;height:60px}nav span:first-child{background:#ffffff20;border-radius:36px;color:white;font-weight:bold;box-shadow:inset 0 0 0 1px #ffffff35}
+svg{width:31px;height:31px;fill:none;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round;stroke-width:1.8}
+span{gap:10px}.account{border-radius:50%;background:#ffffff14;width:57px;height:57px;justify-content:center}
+section{height:174px;position:relative;background:linear-gradient(100deg,#12384a,#102635);border-radius:26px;overflow:hidden;padding:0 30px;gap:24px}
+section:before{content:"";position:absolute;inset:0;background:linear-gradient(90deg,#12384a 10%,#12384a00 25%,#12384a00 32%,#143044 57%,#15273c),url(../../../player/checks/v050/guest/home.png) -240px -80px/1160px auto no-repeat}
+section>*{z-index:1}section div{margin-right:auto}section b{font-size:37px}small{font-size:23px;color:#cad6e3;display:block;margin-top:9px}
+.play{height:66px;background:#9cebe1;color:#112e38;border-radius:40px;padding:0 28px;font-size:26px;font-weight:bold}
+aside{height:84px;gap:38px;font-size:24px;color:#c7d3e5}
+aside span:first-child{font-size:30px;font-weight:bold;color:white;margin-right:auto}
+article{display:grid;grid-template-columns:repeat(3,1fr);gap:24px}
+figure{margin:0;min-width:0}picture{display:block;position:relative;overflow:hidden;height:208px;border-radius:20px;background:#101826;box-shadow:inset 0 0 0 1px #ffffff15}
+picture img{position:absolute;max-width:none}
+em{position:absolute;bottom:10px;right:10px;background:#09121eee;color:white;font:600 21px 'Segoe UI';padding:4px 12px;border-radius:12px;min-width:86px;text-align:center}
+h2{font-size:27px;margin:10px 2px 0;line-height:39px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+p{margin:2px;font-size:23px;line-height:34px;color:#bac8da}footer{position:absolute;bottom:13px;left:calc(50% - 85px);width:170px;height:6px;border-radius:6px;background:#ffffff8c}
+.dense{height:960px}.dense article{grid-template-columns:repeat(4,1fr);gap:23px 20px}.dense section{height:138px;padding-left:286px;gap:20px;background:#ffffff0c}
+.dense section:before{inset:9px auto 9px 10px;width:250px;border-radius:17px;background:url(../../../player/checks/v050/guest/home.png) -379px -52px/660px auto}
+.dense section b{font-size:30px}.dense section:after{content:"";position:absolute;left:20px;bottom:16px;width:225px;height:5px;border-radius:5px;background:linear-gradient(90deg,#96f2e7 45%,#ffffff60 45%)}
+.dense picture{height:176px}.dense h2{font-size:25px;line-height:33px;height:66px;white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+.dense p{font-size:22px}.dense aside{height:82px}
+
+.dense picture{height:155px}.dense article{row-gap:36px}.dense p{margin-top:6px}
+.compact{height:1024px}.compact section{display:none}.compact article{row-gap:34px}.compact h2{height:34px;-webkit-line-clamp:1}.compact p{margin-top:1px}
+.compact aside{height:78px;border-top:1px solid #ffffff18}
+
+figure:hover picture{outline:4px solid #9cebe1;outline-offset:3px}
+figure:hover h2{color:#9cebe1}
+</style>
+<main><header><strong>PiliVR</strong><nav><span>推荐</span><span>热门</span><span>关注</span><span>稍后看</span><span>本地</span></nav><span id="search"></span><span id="settings"></span><span class="account"></span></header>
+<section></section><aside></aside><article></article><footer></footer></main>
+<script>
+const $=s=>document.querySelector(s),compact=location.search.includes('C'),dense=compact||location.search.includes('B')
+const icon=d=>'<svg viewBox="0 0 24 24"><path d="'+d+'"/></svg>'
+$('#search').innerHTML=icon('M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0 M15 15l6 6')+'搜索'
+$('#settings').innerHTML=icon('M3 7h4m6 0h8M3 17h9m6 0h3M13 7a3 3 0 1 1-6 0 3 3 0 1 1 6 0M18 17a3 3 0 1 1-6 0 3 3 0 1 1 6 0')
+$('.account').innerHTML=icon('M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21q1-6 8-6t8 6')
+if(dense)$('main').className=compact?'dense compact':'dense'
+$('section').innerHTML='<div><b>'+(dense?'继续观看　·　':'')+'完美的时间线</b><small>爱维Q　 ·　'+(dense?'已看 01:01 / 02:16':'02:16')+'</small></div><span class="play">'+icon('M6 4L20 12 6 20Z')+(dense?'3D 续播':'3D 播放')+'</span><span class="account">'+icon('M5 21V5Q5 3 7 3H17Q19 3 19 5V21L12 16Z')+'</span>'
+$('aside').innerHTML='<span>为你推荐'+icon('M5 9l7 7 7-7')+'</span><span>'+icon('M20 10A8 8 0 1 0 19 16 M20 4v6h-6')+'换一批</span><span>第 1 页'+icon('M9 5l7 7-7 7')+'</span>'
+let entries=[
+['剑网3 × 道诡异仙 × 火旺','剑网3','91.0','03:51'],
+['拯救尤里乌斯打戏！','唔诶','21.8','02:06'],
+['【音尝投稿】何にもできない！！','花生p_official','34.3','02:27'],
+['真的，白银之城，我和解了','果蝇轰','78.0','08:29'],
+['要我来当侦探吗？','中国BOY超级大猩猩','81.5','11:35'],
+['【独家】凡人修仙传之慕兰之战','哔哩哔哩国创','404.3','20:19'],
+['《叙世沙》首曝概念PV｜沙中世界','叙世沙','238.4','13:59'],
+['终于从中国走到欧洲了！拉在路上','拉宏桑','59.8','16:36'],
+['“雨爱，但是冻雨”','十五的月亮廿九圆','451.0','01:33']]
+entries[9]=['大太平洋 · 四集纪录片','Fitou','190.3','3:19:59'];entries[10]=['海洋：我们的蓝色星球','马一赛二','0.1','41:53'];entries[13]=['深海大世界','粉红炸弹','96.6','4:33:01']
+for(let i of (compact?[0,4,6,8,5,1,7,2,3,10,13,9]:dense?[0,4,6,8,5,1,7,2]:[0,4,6,5,1,7])){
+let [title,up,count,time]=entries[i],x=46+489*(i%3),y=i<3?548:i<6||i===9||i===10?214:532,w=dense?348:468,k=w/458,h=dense?155:208
+$('article').insertAdjacentHTML('beforeend','<figure><picture><img style="width:'+1536*k+'px;left:'+(-(x+233)*k+w/2)+'px;top:'+(-(y+(i<3?104:108))*k+h/2)+'px" src="../../../player/checks/v050/guest/'+(i<3?'home':i>8?'results':'popular')+'.png"><em>'+time+'</em></picture><h2>'+title+'</h2><p>'+up+' · '+(i===10?'1067 播放':count+' 万播放')+'</p></figure>')
+}
+onresize=()=>{let m=$('main'),k=Math.min(innerWidth/1536,innerHeight/m.offsetHeight);m.style.transform='translate('+(innerWidth-1536*k)/2+'px,'+(innerHeight-m.offsetHeight*k)/2+'px) scale('+k+')'};onresize()
+onclick=()=>location.search=compact?"A":dense?"C":"B"
+onkeydown=e=>{if(['ArrowRight','ArrowLeft',' '].includes(e.key))location.search=compact?'A':dense?'C':'B'}
+</script></html>
+
+

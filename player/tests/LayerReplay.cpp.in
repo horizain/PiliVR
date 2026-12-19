@@ -1,0 +1,147 @@
+#include "common.h"
+#include "disparity.h"
+#include "glass.h"
+#include <EGL/eglext.h>
+#include <GLES2/gl2ext.h>
+
+// Compiled in a temporary directory by android_layers.py. No headset images
+// or permissions are used. All GL reads come from this process' own FBOs.
+struct Pixel { uint8_t r,g,b,a; };
+static Pixel pixel(int x,int y){
+    Pixel p{};
+    glReadPixels(x,y,1,1,GL_RGBA,GL_UNSIGNED_BYTE,&p);
+    glcheck("readback");return p;
+}
+static void panel(){
+    GLuint scene;
+    /*SCENE*/
+    GLuint fbo;
+    glGenFramebuffers(1,&fbo);
+    auto dest=makeTexture(1536,640);
+    attach(fbo,dest);
+    glViewport(0,0,1536,640);
+    auto canvas=makeTexture(1,1);
+    const Pixel matte{18,18,18,144};
+    glTexSubImage2D(GL_TEXTURE_2D,0,0,0,1,1,GL_RGBA,GL_UNSIGNED_BYTE,&matte);
+    glUseProgram(scene);
+    auto loc=[&](const char* name){return glGetUniformLocation(scene,name);};
+    glUniform1i(loc("tex"),0);
+    glUniform1i(loc("panelKind"),TOOLS);
+    glUniform1i(loc("srgb"),1);
+    glUniform4f(loc("hover"),732,173,904,245);
+    Glass motion;
+    motion.assign({{-210,910,173,1070,245},{-316,795,279,1012,351},{-422,566,385,783,457}},TOOLS,0);
+    auto draw=[&](int64_t t,float x,float y){
+        Ray hand{};hand.x=x;hand.y=y;hand.inside=true;
+        motion.update(t,hand,true);
+        glUniform1i(loc("lensCount"),motion.active);
+        glUniform4fv(loc("lenses[0]"),motion.active,motion.rects.data());
+        glUniform2f(loc("lightPoint"),motion.x,motion.y);
+        glDrawArrays(GL_TRIANGLES,0,3);
+        glcheck("lens pass");
+    };
+    auto at=[](int x,int y){return pixel(x,639-y);};
+    draw(100000000,320,26);
+    auto inactive=at(818,174),reference=at(100,174),edge=at(990,173);
+    require(inactive.a==reference.a&&inactive.r==reference.r&&inactive.g==reference.g,"unselected lens");
+    require(edge.a>inactive.a+14&&edge.r>inactive.r&&edge.r==edge.g&&edge.g==edge.b,"tinted or missing lens");
+    std::vector<Pixel> before(160*72),after(before.size());
+    glReadPixels(910,640-245,160,72,GL_RGBA,GL_UNSIGNED_BYTE,before.data());
+    draw(200000000,1390,431);
+    glReadPixels(910,640-245,160,72,GL_RGBA,GL_UNSIGNED_BYTE,after.data());
+    int changed=0;
+    for(size_t i=0;i<before.size();i++)if(before[i].r!=after[i].r||before[i].a!=after[i].a)changed++;
+    require(changed>200,"static highlight");
+    motion.assign({{-210,1082,173,1242,245}},TOOLS,200000000);
+    draw(287500000,1390,431);
+    require(at(1076,174).a>reference.a+14,"no lens in transit");
+    draw(400000000,1390,431);
+    require(at(990,173).a==reference.a&&at(1162,173).a>reference.a+14,"stale lens");
+    printf("PASS Adreno thin glass, hover clear, neutral rim, %d changing pixels, one moving lens\n",changed);
+    glDeleteTextures(1,&dest);glDeleteTextures(1,&canvas);
+    glDeleteProgram(scene);glDeleteFramebuffers(1,&fbo);
+}
+struct Zip {
+    int w,h,n;
+    GLuint small,depth;
+    std::vector<uint8_t> rgba;
+    std::vector<float> smooth;
+    Zip(int width,int height):w(width),h(height),n(w*h),small(makeTexture(w,h)),depth(makeTexture(w,h,GL_R16F)),
+        rgba(4*n),smooth(n){}
+    void infer(){
+        // Red over green, green source gradient matches the vertical ramp.
+        for(int i=0;i<n;i++)smooth[i]=float(rgba[i*4+1])/255.f;
+    }
+    ~Zip(){glDeleteTextures(1,&small);glDeleteTextures(1,&depth);}
+};
+struct Movie {
+    GLuint input=0,fbo=0,reduce=0,stereo=0,gray=0,source=0;
+    EGLImageKHR image{};
+    Disparity disparity;
+    float transform[16]{};
+    Movie(){
+        transform[0]=transform[5]=transform[10]=transform[15]=1;
+        glGenFramebuffers(1,&fbo);
+        /*MOVIE*/
+        constexpr int w=1920,h=1080;
+        glActiveTexture(GL_TEXTURE0);
+        source=makeTexture(w,h);
+        std::vector<Pixel> raster(w*h);
+        for(int y=0;y<h;y++)for(int x=0;x<w;x++)
+            raster[y*w+x]={uint8_t((x*3)%251),uint8_t(y*255/(h-1)),uint8_t(29),255};
+        glTexSubImage2D(GL_TEXTURE_2D,0,0,0,w,h,GL_RGBA,GL_UNSIGNED_BYTE,raster.data());
+        auto create=(PFNEGLCREATEIMAGEKHRPROC)eglGetProcAddress("eglCreateImageKHR");
+        auto bind=(PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)eglGetProcAddress("glEGLImageTargetTexture2DOES");
+        require(create&&bind,"external image entry points");
+        EGLint a[]={EGL_IMAGE_PRESERVED_KHR,EGL_TRUE,EGL_NONE};
+        image=create(eglGetCurrentDisplay(),eglGetCurrentContext(),EGL_GL_TEXTURE_2D_KHR,(EGLClientBuffer)(uintptr_t)source,a);
+        require(image!=EGL_NO_IMAGE_KHR,"synthetic OES image");
+        input=makeTexture(0,0,0,true);
+        bind(GL_TEXTURE_EXTERNAL_OES,image);
+        glcheck("synthetic video texture");
+    }
+    /*DRAW*/
+    ~Movie(){
+        glDeleteTextures(1,&source);glDeleteTextures(1,&input);
+        auto destroy=(PFNEGLDESTROYIMAGEKHRPROC)eglGetProcAddress("eglDestroyImageKHR");
+        if(destroy)destroy(eglGetCurrentDisplay(),image);
+        glDeleteProgram(reduce);glDeleteProgram(stereo);glDeleteProgram(gray);glDeleteFramebuffers(1,&fbo);
+    }
+    void check(int w,int zw,int zh){
+        Zip zip(zw,zh);Frame f;double ms=0;
+        int h=videoHeight(w);
+        for(int mode:{0,1,2}){
+            draw(zip,f,w,16.f/9,3,10000,mode,ms);
+            const int x=mode==1?w/4:w/2;
+            const int y=mode==1?13*h/20:3*h/4;
+            auto l=pixel(x,y),r=pixel(x+w,y);
+            if(l.g<=175||r.g<=175||l.b!=29||r.b!=29||l.r==r.r)
+                fprintf(stderr,"mode=%d sample %d,%d at w=%d left=%d,%d,%d right=%d,%d,%d\n",mode,x,y,w,l.r,l.g,l.b,r.r,r.g,r.b);
+            require(l.g>175&&r.g>175&&l.b==29&&r.b==29&&l.r!=r.r,"stereo source, polarity or scaling");
+            if(mode){
+                const int dx=mode==1?3*w/4:int(.834*w);
+                const int hi=mode==1?int(h*.70):int(h*.897);
+                const int lo=mode==1?int(h*.30):int(h*.739);
+                Pixel a=pixel(dx,hi),b=pixel(dx,lo),c=pixel(dx+w,hi);
+                require(a.r==a.g&&a.b==a.g&&b.r==b.g&&b.g==b.b,"map not grayscale");
+                require(a.g>175&&b.g<80&&a.r==c.r&&c.r==c.g&&c.g==c.b,"flipped or inconsistent map");
+            }else require(pixel(3*w/4,h/2).b==29,"debug not off");
+        }
+        draw(zip,f,w,16.f/9,0,10000,2,ms);
+        auto flat=pixel(w/2,h*3/4),flat2=pixel(w+w/2,h*3/4),pip=pixel(int(w*.834),int(h*.897));
+        require(flat.r==flat2.r&&flat.g==flat2.g&&pip.g==pip.b&&pip.g>175,"2D map");
+        draw(zip,f,w,9.f/16,2,10000,1,ms);
+        require(pixel(w/4,h/2).b==29&&pixel(w/16,h/2).g==0&&pixel(w*3/4,h/2).g>105,"portrait aspect");
+        draw(zip,f,w,1920.f/816,2,10000,1,ms);
+        require(pixel(w/4,h/2).b==29&&pixel(w/4,h/5).g==0&&pixel(w*3/4,h/2).g>105,"scope aspect");
+        glDeleteTextures(1,&f.tex);
+        printf("PASS per eye %d, synthetic %dx%d map, stereo, 2D, off/side/PiP, vertical alignment, portrait, scope\n",w,zw,zh);
+    }
+};
+int main(){
+    try{
+        GLContext ctx;panel();Movie m;
+        m.check(1920,320,192);m.check(2400,384,224);m.check(2880,512,288);
+        return 0;
+    }catch(const std::exception& e){fprintf(stderr,"Layer replay failed: %s\n",e.what());return 1;}
+}
