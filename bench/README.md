@@ -65,3 +65,14 @@ $py = '.\.venv\Scripts\python.exe'
 - `results/` 保留原始 CSV、统计 JSON、独立截图与 MP4。各 JSON 中的三元耗时数组依次是 P50、P95、P99，单位毫秒。
 
 每次测试结束可运行 `& $py cleanup_device.py`，仅清理测试目录中已知的临时文件。它不接触 `Movies/`。本轮头显测试临时目录已经清理。
+
+## 目标空间图片回归
+
+`target_stereo_regression.py` 使用 `3d_picture/` 中的七张 SBS 成品作为视差参考，使用 `player/build/frompico/` 中的单目原图回放当前 ZipDepth、视差曲线和边界保护。它不会把右眼 RGB 当作逐像素真值。
+
+```powershell
+Set-Location D:\Pico_Dev\PiliVR\bench
+& .\.venv\Scripts\python.exe target_stereo_regression.py --write-outputs
+```
+
+当前目标档验收全图 P95 为 52–68 像素，P99 为 60–70 像素，前景区域 P90 为 54–70 像素。脚边遮挡和孔洞仍需独立的 z-buffer 回归。

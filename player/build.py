@@ -120,6 +120,7 @@ def build(tmp):
         "stock":"1a1c48efa6a4f19523fa7ac395ef2c2b6c40483fe1f069ea812af77bdc6d3237",
         "edge01":"2987bc2943f08e6c786eebbcf4c2ae675ffcbb25bba9474bf894e8f18abfa393",
         "dance160":"fcfca803d6b3eaad1501e81a7d2555523fdefed2acd55c94c80163b1d8cf3f86",
+        "final_temporal":"42a572651b6a3c3f3466c36760471728fcf7223999796b0a5222b6e4a87942d9",
     }[MODEL_VARIANT]
     if any(hashlib.sha256(f.read_bytes()).hexdigest()!=expected for f in weights):
         raise ValueError(f"Unexpected {MODEL_VARIANT} ZipDepth weights")
@@ -135,6 +136,8 @@ def build(tmp):
             z.write(CACHE/f"zip_{w}.ncnn.param",f"assets/zip_{w}.param",zipfile.ZIP_STORED)
         z.write(demo(),"assets/demo.mp4",zipfile.ZIP_STORED)
         z.write(ROOT/"assets/dusk-lake.png","assets/dusk-lake.png",zipfile.ZIP_STORED)
+        for f in sorted((ROOT/"assets/samples").glob("*.jpg")):
+            z.write(f,"assets/samples/"+f.name,zipfile.ZIP_STORED)
         for f in (ROOT/"notices").glob("*.txt"):
             z.write(f,"assets/notices/"+f.name)
     sign(unsigned,tmp)
@@ -145,7 +148,7 @@ if __name__=="__main__":
     args.add_argument("--native",action="store_true")
     args.add_argument("--java",action="store_true")
     args.add_argument("--test",action="store_true",help="separate build for on-headset playback checks")
-    args.add_argument("--model",choices=["stock","edge01","dance160"],default="stock")
+    args.add_argument("--model",choices=["stock","edge01","dance160","final_temporal"],default="stock")
     opts=args.parse_args()
     if opts.test:
         TEST=True
@@ -155,6 +158,8 @@ if __name__=="__main__":
         CACHE=BENCH/"experiments/edge01/assets"
     elif MODEL_VARIANT=="dance160":
         CACHE=BENCH/".cache"
+    elif MODEL_VARIANT=="final_temporal":
+        CACHE=BENCH/"experiments/pilivr_final_temporal_v1/assets"
     with tempfile.TemporaryDirectory(dir=BUILD) as d:
         if opts.native: native()
         elif opts.java: javac(Path(d))

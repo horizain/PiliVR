@@ -5,6 +5,9 @@
 #include <cmath>
 
 constexpr int PW=1536,PH=640;
+// Browse uses the tall 4:3 canvas used by the page composition.
+// Keeping this in one native constant makes the texture, ray projection and
+// corner resize math agree on the visible window height.
 constexpr int BROWSE_ROWS=1152;
 inline int videoHeight(int eye){return eye*9/16;}
 inline int uiHeight(int eye){return eye*BROWSE_ROWS/PW;}
@@ -17,7 +20,7 @@ enum PanelKind { HIDDEN=0, BAR, LIST, CALIBRATION, LOADING, DISPLAY, BROWSE, TOO
 inline bool isBrowseKind(int kind){return kind==BROWSE||kind==BROWSE_HOME;}
 inline int panelRows(int kind){return isBrowseKind(kind)?BROWSE_ROWS:PH;}
 inline int panelPixels(int w,int kind){return w*panelRows(kind)/PW;}
-constexpr int SEEK_BAR=100,WIDTH_TRACK=116,DIST_TRACK=117,SPACE_DEPTH_TRACK=118;
+constexpr int SEEK_BAR=100,WIDTH_TRACK=116,DIST_TRACK=117,SPACE_DEPTH_TRACK=199;
 struct Target { int id,left,top,right,bottom; };
 
 inline XrVector3f add(XrVector3f a,XrVector3f b){return {a.x+b.x,a.y+b.y,a.z+b.z};}
@@ -37,7 +40,7 @@ inline XrPosef offsetPose(const XrPosef& base,float y,float z){
 // The menu texture, hit boxes and both eyes use this same physical plane.
 constexpr float PANEL_DISTANCE=2.05f;
 constexpr float PANEL_WIDTH=3.72f*PANEL_DISTANCE/2.95f;
-inline float panelWidth(int kind){return PANEL_WIDTH*(kind==BROWSE?1.12f:1.f);}
+inline float panelWidth(int kind){return PANEL_WIDTH*(isBrowseKind(kind)?1.12f:1.f);}
 struct WindowPlacement{
     float x=0,y=0,distance=PANEL_DISTANCE,width=panelWidth(BROWSE);
     void move(float dx,float dy,float dz,bool film=false){
@@ -102,7 +105,7 @@ struct WindowDrag {
     }
 };
 inline XrPosef panelPose(const XrPosef& origin,int kind,WindowPlacement win={},Screen screen={}){
-    if(kind==BROWSE)return {origin.orientation,add(origin.position,rotate(origin.orientation,{win.x,win.y,-win.distance}))};
+    if(isBrowseKind(kind))return {origin.orientation,add(origin.position,rotate(origin.orientation,{win.x,win.y,-win.distance}))};
     float slope=kind==BAR?-std::clamp(.28125f*screen.width/screen.distance+.128f,.31f,.61f):
         kind==DISPLAY?-.21f:kind==TOOLS?-.08f:0.f;
     return offsetPose(origin,slope*PANEL_DISTANCE,-PANEL_DISTANCE);

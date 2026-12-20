@@ -1,6 +1,11 @@
 package dev.pilivr.zipplayer;
 
 import android.content.res.AssetFileDescriptor;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.RectF;
 import android.net.Uri;
 import android.util.Log;
 import android.view.Surface;
@@ -19,6 +24,7 @@ final class Playback {
     final LibVLC engine;
     final Surface surface;
     final Library library;
+    Bitmap photoBitmap;
     MediaPlayer player;
     AssetFileDescriptor fd;
     String key=null;
@@ -28,6 +34,7 @@ final class Playback {
     boolean started=false,ended=false,muted=false,wantPlay=false,silent=true;
     int width=1920,height=1080;
     float aspect=16f/9;
+    boolean fullSbs=false;
     int stream=0;
     long startAt=0;
     int audio=0;
@@ -53,12 +60,17 @@ final class Playback {
             startAt=300000;
         ended=started=false;
         width=1920;height=1080;aspect=16f/9;
+        fullSbs=app.getIntent().getBooleanExtra("fullSbs",false)||
+                app.getIntent().getBooleanExtra("sbs",false)||looksLikeFullSbs(newKey,tracks)||
+                looksLikeFullSbsName(library.title(newKey));
         if(network!=null&&network.getWidth()>0&&network.getHeight()>0){
             width=network.getWidth();height=network.getHeight();aspect=(float)width/height;
+            fullSbs=fullSbs||looksLikeFullSbs(width,height);
         }
+        if(fullSbs)aspect*=.5f;
         int seq=stream;
+        Media film=null;
         try {
-            Media film;
             if(network==null){
                 fd=library.open(key);
                 if(fd==null)throw new IOException("file is unavailable");
@@ -76,6 +88,7 @@ final class Playback {
                     " tracks="+(network.getAudio().isEmpty()?1:2));
             }
             app.movie(seq,aspect,true);
+            app.stereoVideo(fullSbs);
             if(startAt>1000)film.addOption(":start-time="+(startAt/1000.0));
             film.addOption(":no-sub-autodetect-file");
             film.addOption(":no-spu");
@@ -141,22 +154,44 @@ final class Playback {
                         break;
                 }
             });
-            p.setMedia(film);film.release();
+            p.setMedia(film);film.release();film=null;
             silent=muted||!app.allowed();
             if(silent)p.setVolume(0);
             wantPlay=true;
             Log.i(MainActivity.TAG,"OPEN stream="+stream+" slot="+library.files.indexOf(key)+" resume="+startAt);
             p.play();
         }catch(Exception ex) {
+            if(film!=null)film.release();
             Log.e(MainActivity.TAG,"Open failed "+ex.getClass().getSimpleName());
             close();app.error("无法读取影片，按 B 重新选取");
         }
+    }
+    void openPhoto(String newKey,Bitmap bitmap,boolean sbs) {
+        close();
+        photoBitmap=bitmap;
+        key=newKey;item=null;network=null;buffering=100;stream++;
+        startAt=0;ended=false;started=true;wantPlay=true;silent=true;
+        width=bitmap.getWidth();height=bitmap.getHeight();
+        aspect=sbs?((float)width*.5f/height):(float)width/height;
+        int seq=stream;
+        // Static images are copied to the GL worker through JNI. Keeping them
+        // out of the SurfaceTexture producer queue avoids stale-buffer reuse
+        // when two stills are selected back-to-back.
+        app.photo(photoBitmap,seq,aspect,sbs);
+        Log.i(MainActivity.TAG,"PHOTO stream="+stream+" key="+newKey+" size="+width+"x"+height+
+            " sbs="+sbs+" aspect="+aspect);
     }
     void metadata() {
         if(player==null)return;
         IMedia.VideoTrack t=player.getCurrentVideoTrack();
         if(t!=null){
-            if(t.height!=1088)size(t.width,t.height,t.sarNum,t.sarDen);
+            boolean detected=false;
+            if(!fullSbs && looksLikeFullSbs(t.width,t.height)){
+                fullSbs=true;
+                detected=true;
+                app.stereoVideo(true);
+            }
+            if(t.height!=1088||detected)size(t.width,t.height,t.sarNum,t.sarDen);
             Log.i(MainActivity.TAG,"TRACK stream="+stream+" video="+t.codec+" size="+t.width+"x"+t.height+
                 " fps="+t.frameRateNum+"/"+t.frameRateDen+" length="+player.getLength()+
                 " audio="+player.getAudioTrack()+" total="+player.getAudioTracksCount());
@@ -166,11 +201,30 @@ final class Playback {
         VideoLayout layout=VideoLayout.resolve(w,h,sn,sd,network==null?0:network.getWidth(),
                 network==null?0:network.getHeight());
         if(layout==null)return;
-        if(width==layout.width && height==layout.height && Math.abs(aspect-layout.aspect)<.001f)return;
-        width=layout.width;height=layout.height;aspect=layout.aspect;
+        float nextAspect=fullSbs?layout.aspect*.5f:layout.aspect;
+        if(width==layout.width && height==layout.height && Math.abs(aspect-nextAspect)<.001f)return;
+        width=layout.width;height=layout.height;aspect=nextAspect;
+        app.stereoVideo(fullSbs);
         Log.i(MainActivity.TAG,"LAYOUT "+width+"x"+height+" aspect="+aspect);
         app.movie(stream,aspect,true);
         app.repaint();
+    }
+    private static boolean looksLikeFullSbs(String key,Tracks tracks){
+        if(key!=null){
+            String name=key.toLowerCase(java.util.Locale.ROOT);
+            if(name.contains("sbs")||name.contains("full-sbs")||name.contains("full_sbs")||name.contains("side-by-side")||
+                    name.contains("side_by_side")||name.contains("stereo"))return true;
+        }
+        return tracks!=null&&looksLikeFullSbs(tracks.getWidth(),tracks.getHeight());
+    }
+    private static boolean looksLikeFullSbs(int w,int h){
+        return w>0&&h>0&&((float)w/h)>=2.50f;
+    }
+    private static boolean looksLikeFullSbsName(String name){
+        if(name==null)return false;
+        String lower=name.toLowerCase(java.util.Locale.ROOT);
+        return lower.contains("sbs")||lower.contains("full-sbs")||lower.contains("full_sbs")||
+            lower.contains("side-by-side")||lower.contains("side_by_side")||lower.contains("stereo");
     }
     void active(boolean run){
         if(player==null||ended)return;
@@ -238,6 +292,7 @@ final class Playback {
             try{fd.close();}catch(IOException ignored){}
             fd=null;
         }
+        if(photoBitmap!=null){photoBitmap.recycle();photoBitmap=null;}
         started=false;
     }
     void release(){close();engine.release();}

@@ -45,7 +45,6 @@ final class Hud {
         line(s,x-Math.min(limit,p.measureText(s))/2,y,size,color,bold,limit);
     }
     void button(int id,String label,int x,int y,int w,int h,boolean on){
-        if(on)hit(id>=1920?-201:-1,x,y,w,h);
         centered(label,x+w*.5f,y+h*.5f+11,32,on?MINT:INK,on,w-12);
         hit(id,x,y,w,h);
     }
@@ -93,7 +92,8 @@ final class Hud {
         box(42,10,1494,630,40,0x9d101010);
         mark(98,51);
         line("本地片单",160,91,44,INK,true,330);
-        int files=a.library.files.size(),nf=files+2,first=a.firstRow();
+        int files=a.library.files.size(),samples=Library.SAMPLE_KEYS.length;
+        int media=files+samples,nf=media+2,first=a.firstRow();
         line("播放设置",1033,88,37,INK,true,350);
         if(nf>5){
             if(first>0)button(PREV,"上一页",480,34,156,68,false);
@@ -105,11 +105,13 @@ final class Hud {
             int y=128+(i-first)*82;
             boolean on=i==a.selected;
             boolean current=(i<files&&a.library.files.get(i).equals(a.playingKey))||
-                (i==files&&Library.DEMO.equals(a.playingKey));
+                (i>=files&&i<media&&Library.SAMPLE_KEYS[i-files].equals(a.playingKey))||
+                (i==media&&Library.DEMO.equals(a.playingKey));
             if(on)hit(-1,88,y,844,74);
             if(current)box(110,y+27,130,y+47,10,MINT);
             line(a.rows.get(i),150,y+50,35,INK,on,544);
-            String label=i<files?(current?"当前影片":"影片"):i==files?"12 秒测试":"文件选择器";
+            String label=i<files?(current?"当前影片":"影片"):
+                i<media?"SBS 对照":i==media?"12 秒测试":"文件选择器";
             line(label,714,y+48,27,DIM,false,206);
             hit(ROW+i,88,y,844,74);
         }

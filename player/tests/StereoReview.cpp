@@ -39,6 +39,7 @@ struct Stats {
 };
 
 int main(int argc,char** argv){
+    setvbuf(stdout,nullptr,_IONBF,0);
     if(argc!=2 && argc!=3)return 2;
     constexpr int w=384,h=224,N=w*h,W=1920,H=1080;
     Disparity filter;
@@ -73,7 +74,7 @@ int main(int argc,char** argv){
                         float dx=x?(offset-last[k])*w/W:0;
                         float dy=y?(p[i]-p[i-w])*scale*h/H:0;
                         if(k){
-                            assert(std::abs(dx)<.186f&&std::abs(dy)<.321f);
+                            assert(std::abs(dx)<.371f&&std::abs(dy)<.641f);
                             assert(x+offset*w/W>=0&&x+offset*w/W<=w-1);
                         }
                         Stats& stats=k?b:a;

@@ -21,6 +21,7 @@ namespace PiliVR.Core.Bili
 
         private readonly HttpClient _http;
         private readonly HttpClientHandler _handler;
+        private readonly object _cookieLock = new object();
 
         public string Cookie { get; private set; }
         public string UserAgent { get; set; } = DefaultUserAgent;
@@ -41,15 +42,24 @@ namespace PiliVR.Core.Bili
         /// <summary>Accepts either a raw "SESSDATA=...; bili_jct=..." header or null.</summary>
         public void SetCookie(string cookie)
         {
-            Cookie = cookie;
-            if (string.IsNullOrWhiteSpace(cookie)) return;
-            try
+            lock (_cookieLock)
             {
-                _handler.CookieContainer.SetCookies(new Uri("https://www.bilibili.com"), cookie);
-            }
-            catch
-            {
-                // Badly formatted cookie: keep it in Cookie property; callers may still use it.
+                Cookie = cookie;
+                var now = DateTime.UtcNow.AddSeconds(-1);
+                foreach (var host in new[] { "www.bilibili.com", "api.bilibili.com", "passport.bilibili.com" })
+                {
+                    foreach (Cookie old in _handler.CookieContainer.GetCookies(new Uri("https://" + host)))
+                        old.Expires = now;
+                }
+                if (string.IsNullOrWhiteSpace(cookie)) return;
+                try
+                {
+                    _handler.CookieContainer.SetCookies(new Uri("https://www.bilibili.com"), cookie);
+                }
+                catch
+                {
+                    // Badly formatted cookie: keep it in Cookie property; callers may still use it.
+                }
             }
         }
 

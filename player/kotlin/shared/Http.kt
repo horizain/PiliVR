@@ -130,6 +130,7 @@ class BiliHttp(private val vault: SessionVault? = null) {
         27,43,5,49,33,9,42,19,29,28,14,39,12,38,41,13)
     private val filtered = Regex("[!'()*]")
     private val configurationLock=Any()
+    private val cookieLock=Any()
     private var day = -1L
     private var mixKey = ""
     private var generation = 0
@@ -150,6 +151,8 @@ class BiliHttp(private val vault: SessionVault? = null) {
     @Synchronized fun clear() {
         generation++
         cookies = FirstParty.jar()
+        day = -1L
+        mixKey = ""
         vault?.write("")
     }
     @Synchronized fun cancelLogin() { generation++ }
@@ -172,7 +175,8 @@ class BiliHttp(private val vault: SessionVault? = null) {
         val uri = URI(url)
         val session = cookies
         if (url.startsWith(Web.API + "/")) {
-            for ((k, values) in session.get(uri, emptyMap())) {
+            val requestCookies=synchronized(cookieLock){session.get(uri, emptyMap())}
+            for ((k, values) in requestCookies) {
                 if (values.isNotEmpty()) c.setRequestProperty(k, values.joinToString("; "))
             }
         }
@@ -187,7 +191,7 @@ class BiliHttp(private val vault: SessionVault? = null) {
             if (login >= 0 && result.optInt("code",-1) == 0 && result.optJSONObject("data")?.optInt("code",-1) == 0) {
                 accept(h, login)
             } else if (url.startsWith(Web.API + "/") && h.isNotEmpty()) {
-                FirstParty.receive(session,uri,h)
+                synchronized(cookieLock){FirstParty.receive(session,uri,h)}
             }
             return result
         } finally { c.disconnect() }

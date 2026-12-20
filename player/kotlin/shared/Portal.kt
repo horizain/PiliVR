@@ -6,7 +6,7 @@ import java.util.Locale
 data class Options(val depth: Int = 384, val level: Int = 2, val eye: Int = 2400, val width: Int = 52,
                    val distance: Int = 31, val hz: Int = 0, val baseline: Int = 0, val current: String = "",
                    val audio: Boolean = false, val interpolate: Boolean = false, val spaceDepth: Int = 100)
-enum class Action { PICK, KEYBOARD, DISPLAY, IPD, QUALITY, LEVEL, CENTER, RESUME, AUDIO, RESTART, EXIT, CLEAR_HISTORY, INTERPOLATE, SPACE_DEPTH }
+enum class Action { PICK, PICK_FOLDER, KEYBOARD, DISPLAY, IPD, QUALITY, LEVEL, CENTER, RESUME, AUDIO, RESTART, EXIT, CLEAR_HISTORY, INTERPOLATE, SPACE_DEPTH }
 
 interface PortalHost {
     fun refreshImages() {}
@@ -709,9 +709,10 @@ class Portal(val host: PortalHost, val api: Catalogue, val shelf: Shelf) {
         }
     }
     companion object {
-        // Kept outside the rolling target-id range so native gesture code can
-        // recognize this continuous control across redraws.
-        const val SPACE_DEPTH_TRACK_ID=118
+        // Kept outside the rolling target-id range and clear of Cinema's
+        // button ids (118 is the playback OPTIONS button) so native gesture
+        // code can recognize this continuous control across redraws.
+        const val SPACE_DEPTH_TRACK_ID=199
         val topics=listOf("","海洋纪录片","航拍中国","城市漫步","星空延时","音乐现场","山地骑行","数码影像")
         val tabs=listOf(HOME,POPULAR,FOLLOW,LATER)
         val feeds=setOf(HOME,POPULAR,RESULTS,RELATED,FOLLOW,CLOUD_HISTORY,CLOUD_LATER,FAVORITES)

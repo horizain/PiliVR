@@ -34,9 +34,13 @@ namespace PiliVR.Core.Bili
             }
             if (video == null) video = atQn[0];
 
-            var audio = data.Dash.Audio?
-                .OrderByDescending(a => a.Bandwidth)
-                .FirstOrDefault();
+            var audios = data.Dash.Audio ?? new List<DashStream>();
+            var preferredAudio = audios.Where(a => a.Codecs != null &&
+                (a.Codecs.StartsWith("mp4a", System.StringComparison.OrdinalIgnoreCase) ||
+                 a.Codecs.StartsWith("opus", System.StringComparison.OrdinalIgnoreCase) ||
+                 a.Codecs.StartsWith("flac", System.StringComparison.OrdinalIgnoreCase))).ToList();
+            var audio = (preferredAudio.Count > 0 ? preferredAudio : audios)
+                .OrderByDescending(a => a.Bandwidth).FirstOrDefault();
 
             return new SelectedStream { Video = video, Audio = audio };
         }

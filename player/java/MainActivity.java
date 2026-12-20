@@ -27,9 +27,9 @@ public final class MainActivity extends Activity {
     static final int BAR=1,LIST=2,CALIBRATION=3,LOADING=4,DISPLAY=5,BROWSE=6,TOOLS=7,BROWSE_HOME=8;
     static final int SEEK_BAR=100,OPTICS=101,IPD_SETTINGS=102,LESS=103,MORE=104,AUTO=105,SAVE=106,
         CANCEL=107,PREV=108,NEXT=109,SCREEN=110,NARROW=111,WIDE=112,NEAR=113,FAR=114,
-        DEFAULTS=115,WIDTH_TRACK=116,DIST_TRACK=117,SPACE_DEPTH_TRACK=118,ROW=1000;
+        DEFAULTS=115,WIDTH_TRACK=116,DIST_TRACK=117,SPACE_DEPTH_TRACK=199,ROW=1000;
     static final int[] CAL_ACTIONS={IPD_SETTINGS,LESS,MORE,AUTO,SAVE,CANCEL};
-    static final int PICK_FILE=71;
+    static final int PICK_FILE=71, PICK_FOLDER=72;
     static {
         System.loadLibrary("openxr_loader");
         System.loadLibrary("ncnn");
@@ -40,11 +40,14 @@ public final class MainActivity extends Activity {
     private native void activeVideo(boolean enabled);
     private native void shutdown();
     private native void recenter();
-    private native void newFrame();
+    native void newFrame();
     private native void config(int width,int strength,int baseline,int spaceDepth);
     private native void inspectDepth(int presentation);
     private native void interpolation(boolean enabled);
+    private native boolean interpolationCapability();
     native void movie(int sequence,float aspect,boolean reset);
+    native void stereoVideo(boolean enabled);
+    native void photo(Bitmap bitmap,int sequence,float aspect,boolean sbs);
     private native void panel(Bitmap b,int kind,int[] targets,float previewShift);
     private native void proof(String directory);
     private native void testAim(int x,int y,int click);
@@ -60,7 +63,7 @@ public final class MainActivity extends Activity {
     volatile boolean dead;
     boolean booted,resumed,focused,ready,paused,menu,hidden,picking,ended,muted;
     boolean calibration,returnToList;
-    boolean interpolationEnabled;
+    boolean interpolationEnabled,interpolationAvailable;
     boolean quickSettings;
     int inspection=0,playFocus=0;
     ScreenSettings display=new ScreenSettings(),beforeScreen;
@@ -119,7 +122,14 @@ public final class MainActivity extends Activity {
         if(mode!=384&&mode!=512)mode=320;
         strength=savedStrength=Math.min(3,Math.max(1,library.prefs.getInt("level",2)));
         virtualTenths=library.prefs.getInt("virtualTenths",0);
-        interpolationEnabled=library.prefs.getBoolean("interpolation",false);
+        // The motion path is now guarded by the GPU capability check in the
+        // native worker. Enable it for existing installs once so the setting
+        // reflects the shipped renderer instead of silently staying off.
+        if(!library.prefs.getBoolean("interpolationDefaultV2",false)){
+            interpolationEnabled=true;
+            library.prefs.edit().putBoolean("interpolation",true)
+                .putBoolean("interpolationDefaultV2",true).apply();
+        }else interpolationEnabled=library.prefs.getBoolean("interpolation",true);
         spaceDepth=Math.max(75,Math.min(135,library.prefs.getInt("spaceDepth",100)));
         if(getIntent().hasExtra("interpolation"))
             interpolationEnabled=getIntent().getBooleanExtra("interpolation",interpolationEnabled);
@@ -162,7 +172,7 @@ public final class MainActivity extends Activity {
         String key=null;
         if(Intent.ACTION_VIEW.equals(intent.getAction())&&intent.getData()!=null){
             key=library.add(intent);
-            if(key==null)error("视频读取失败，请在片单中重新选择");
+            if(key==null)error("媒体读取失败，请在片单中重新选择");
         }else if(intent.getBooleanExtra("demo",false))key=Library.DEMO;
         if(Flags.TEST&&muted){
             display=new ScreenSettings(intent.getIntExtra("testEye",2400),52,31);
@@ -233,6 +243,10 @@ public final class MainActivity extends Activity {
     @SuppressWarnings("unused") private void onReady() {
         ui.post(()->{
             if(dead)return;
+            interpolationAvailable=interpolationCapability();
+            if(!interpolationAvailable)interpolationEnabled=false;
+            applyInterpolation();
+            Log.i(TAG,"INTERPOLATE available="+interpolationAvailable+" enabled="+interpolationEnabled);
             surface=new Surface(texture);
             try{
                 video=new Playback(this,surface,library);
@@ -320,13 +334,27 @@ public final class MainActivity extends Activity {
             if((kind==TOOLS||kind==BAR)&&phase==0){
                 playFocus=0;
                 if(action==Cinema.OPTIONS){playFocus=0;quickSettings=!quickSettings;reveal(5500);return;}
+                // The 2D/3D transport control is a real pointer target. Do not
+                // route it through the keyboard command path, which could be
+                // ignored while the quick-settings panel is being rebuilt.
+                if(action==Cinema.FLAT){
+                    strength=strength==0?savedStrength:0;
+                    applyConfig();
+                    message(strength==0?"2D 原画":"实时 3D 已开启");
+                    repaint();
+                    return;
+                }
                 if(action==Cinema.MAP){setInspection((inspection+1)%3);return;}
                 if(action>=Cinema.INSPECT && action<Cinema.INSPECT+3){setInspection(action-Cinema.INSPECT);return;}
                 if(action>=Cinema.SPACE_DEPTH && action<Cinema.SPACE_DEPTH+4){
                     int[] values={75,100,125,135};
                     spaceDepth=values[action-Cinema.SPACE_DEPTH];
+                    if(strength==0)strength=savedStrength;
                     if(!muted)library.prefs.edit().putInt("spaceDepth",spaceDepth).apply();
-                    applyConfig();repaint();return;
+                    applyConfig();
+                    Log.i(TAG,"SPACE_DEPTH value="+spaceDepth+" action="+action);
+                    message("视差深度 "+spaceDepth+"%");
+                    repaint();return;
                 }
                 if(action>=Cinema.STRENGTH && action<Cinema.STRENGTH+4){
                     strength=action-Cinema.STRENGTH;
@@ -340,14 +368,6 @@ public final class MainActivity extends Activity {
                     if(video!=null)video.seek(action==Cinema.FORWARD?10000:-10000);
                     reveal(4500);return;
                 }
-            }
-            if((kind==TOOLS||kind==BAR)&&action==SPACE_DEPTH_TRACK){
-                if(phase!=3){
-                    int value=75+Math.round((Math.max(554,Math.min(1255,x))-554)*60f/701f);
-                    portalAction(Action.SPACE_DEPTH,value);
-                }
-                if(phase>=2)reveal(4500);
-                return;
             }
             if(kind==BROWSE||kind==BROWSE_HOME){
                 if(browser.getUi().drag(action,x,phase))return;
@@ -383,7 +403,7 @@ public final class MainActivity extends Activity {
                 selected=action-ROW;
                 if(selected>=0&&selected<rows.size())pickRow();
             }else if(action==PREV||action==NEXT){
-                int size=library.files.size()+2;
+                int size=libraryEntryCount()+2;
                 selected=Math.min(size-1,Math.max(0,firstRow()+(action==NEXT?5:-5)));
                 repaint();
             }else if(action==SCREEN)startScreen();
@@ -394,8 +414,8 @@ public final class MainActivity extends Activity {
         });
     }
     int firstRow(){
-        int nf=library.files.size()+2;
-        return selected<nf?selected/5*5:Math.max(0,library.files.indexOf(playingKey))/5*5;
+        int nf=libraryEntryCount()+2;
+        return selected<nf?selected/5*5:Math.max(0,libraryEntryIndex(playingKey))/5*5;
     }
     private int baseline(int tenths){
         // The runtime controls the projection cameras and physical lenses. This ratio
@@ -404,7 +424,7 @@ public final class MainActivity extends Activity {
         return Math.max(8000,Math.min(12500,Math.round(tenths*10000f/systemTenths)));
     }
     private void applyConfig(){config(mode,strength,baseline(virtualTenths),spaceDepth);}
-    private void applyInterpolation(){interpolation(interpolationEnabled);}
+    private void applyInterpolation(){interpolation(interpolationEnabled&&(!ready||interpolationAvailable));}
     private void setQuality(int next){
         mode=next;
         if(strength==0)strength=savedStrength;
@@ -511,6 +531,10 @@ public final class MainActivity extends Activity {
         video.active(allowed());
     }
     void open(String key,boolean resume){
+        if(Library.isSample(key)||library.isPhoto(key)){
+            openPhoto(key);
+            return;
+        }
         if(video!=null&&video.network!=null&&key.equals(video.key)&&video.item!=null){
             menu=true;sync();browser.restart(video.item,strength!=0);reveal(4500);return;
         }
@@ -519,11 +543,33 @@ public final class MainActivity extends Activity {
         failure="";calibration=menu=paused=ended=false;seekPreview=-1;pending=key;resumeFile=resume;
         sync();reveal(5000);
     }
+    private void openPhoto(String key){
+        if(video==null)return;
+        Bitmap bitmap=null;
+        try {
+            bitmap=library.image(key);
+            boolean sbs=bitmap.getWidth()>bitmap.getHeight()*2.2f;
+            browser.hide();
+            pending=null;pendingItem=null;pendingTracks=null;pendingTime=-1;
+            failure="";calibration=menu=paused=ended=false;seekPreview=-1;
+            playingKey=key;resumeFile=false;
+            video.openPhoto(key,bitmap,sbs);
+            activeVideo(allowed());
+            sync();reveal(5000);
+        } catch(Exception ex){
+            Log.e(TAG,"Cannot open image "+ex.getClass().getSimpleName());
+            error("图片读取失败，请重新选择");
+        }
+    }
     void startFromPage(Video item,Tracks tracks,boolean stereo,long ms){
         if(dead||!browsing())return;
         if(!item.getLocal()&&tracks==null)return;
-        if(item.getLocal()&&!Library.DEMO.equals(item.getId())&&!library.files.contains(item.getId())){
+        if(item.getLocal()&&!Library.DEMO.equals(item.getId())&&!library.files.contains(item.getId())
+                &&!Library.isSample(item.getId())){
             browser.getUi().hint("请从本地片库重新选择该文件");return;
+        }
+        if(Library.isSample(item.getId())||library.isPhoto(item.getId())){
+            openPhoto(item.getId());return;
         }
         browser.hide();
         pendingItem=item;pendingTracks=tracks;pendingTime=ms;
@@ -649,7 +695,7 @@ public final class MainActivity extends Activity {
                 if(Flags.TEST&&Library.DEMO.equals(playingKey)&&getIntent().getBooleanExtra("testProof",false)
                         &&getExternalCacheDir()!=null)proof(getExternalCacheDir().getPath());
             }else if(code==-1)video.cycleAudio();
-            else if(code==-2){toggleMenu();selected=library.files.size()+1;pickRow();}
+            else if(code==-2){toggleMenu();selected=libraryEntryCount()+1;pickRow();}
             else if(code==-3&&picking)finishActivity(PICK_FILE);
             else command(code);
         },delay);
@@ -680,13 +726,14 @@ public final class MainActivity extends Activity {
         // Same near/far displacement as a film at the current strength, projected onto the guide.
         int level=strength==0?savedStrength:strength;
         float shift=(display.width/(float)display.distance)*(2.95f/3.72f)*1536*.5f*
-            (level==3?.014f:.005f*level)*baseline(draftTenths)/10000f;
+            (level==3?.044f:level==2?.035f:.022f)*baseline(draftTenths)/10000f;
         panel(hud.draw(this),panelKind(),hud.targets(),shift);
         hidden=false;
     }
     private void choose(){
         Intent intent=new Intent(Intent.ACTION_OPEN_DOCUMENT)
-            .addCategory(Intent.CATEGORY_OPENABLE).setType("video/*")
+            .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+            .putExtra(Intent.EXTRA_MIME_TYPES,new String[]{"video/*","image/*"})
             .putExtra(Intent.EXTRA_LOCAL_ONLY,true)
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
         externalRequest=PICK_FILE;picking=true;sync();
@@ -697,8 +744,36 @@ public final class MainActivity extends Activity {
             else {menu=false;error("系统文件选择器不可用，可从文件管理打开");}
         }
     }
+    private void chooseFolder(){
+        Intent intent=new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION|Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
+        externalRequest=PICK_FOLDER;picking=true;sync();
+        try{startActivityForResult(intent,PICK_FOLDER);}
+        catch(RuntimeException ex){
+            picking=false;
+            if(browsing())message("系统文件夹选择器不可用");
+            else {menu=false;error("系统文件夹选择器不可用");}
+        }
+    }
     @Override protected void onActivityResult(int request,int result,Intent data){
         super.onActivityResult(request,result,data);
+        if(request==PICK_FOLDER){
+            picking=false;
+            if(result==RESULT_OK&&data!=null&&data.getData()!=null){
+                browser.getUi().hint("正在扫描文件夹…");
+                final Intent selected=data;
+                new Thread(()->{
+                    int count=library.scanTree(selected);
+                    ui.post(()->{
+                        if(dead)return;
+                        browser.getUi().refresh();
+                        browser.getUi().hint(count>0?"已加入 "+count+" 个媒体":"文件夹中没有可播放的图片或视频");
+                        sync();reveal(5000);
+                    });
+                },"PiliMediaScan").start();
+            }else{sync();reveal(5000);}
+            return;
+        }
         if(request!=PICK_FILE)return;
         picking=false;
         Log.i(TAG,"PICKER returned result="+result);
@@ -714,6 +789,7 @@ public final class MainActivity extends Activity {
         if(dead||!browsing()||picking)return;
         switch(action){
             case PICK:choose();return;
+            case PICK_FOLDER:chooseFolder();return;
             case CLEAR_HISTORY:
                 android.content.SharedPreferences.Editor clear=library.prefs.edit();
                 for(String key:library.files)clear.remove("time."+key);
@@ -732,9 +808,11 @@ public final class MainActivity extends Activity {
                 applyConfig();repaint();return;
             case SPACE_DEPTH:
                 spaceDepth=Math.max(75,Math.min(135,value));
+                if(strength==0)strength=savedStrength;
                 if(!muted)library.prefs.edit().putInt("spaceDepth",spaceDepth).apply();
                 applyConfig();repaint();return;
             case INTERPOLATE:
+                if(!interpolationAvailable){message("当前设备不支持插帧");return;}
                 interpolationEnabled=!interpolationEnabled;
                 if(!muted)library.prefs.edit().putBoolean("interpolation",interpolationEnabled).apply();
                 applyInterpolation();
@@ -770,16 +848,17 @@ public final class MainActivity extends Activity {
         if(menu){
             rows.clear();
             for(String key:library.files)rows.add(library.title(key));
+            for(String key:Library.SAMPLE_KEYS)rows.add(library.title(key));
             rows.add("1080P 测试片");rows.add("打开其他视频");rows.add("瞳距与标定");rows.add("银幕设置");rows.add("切换音轨");
             rows.add(strength==0?"恢复 3D":"对比 2D 原画");rows.add("从头播放");rows.add("退出播放器");
-            selected=Library.DEMO.equals(playingKey)?library.files.size():Math.max(0,library.files.indexOf(playingKey));
+            selected=Library.DEMO.equals(playingKey)?libraryEntryCount():Math.max(0,libraryEntryIndex(playingKey));
         }
         sync();reveal(4800);
     }
     private void pickRow(){
-        int n=library.files.size();
+        int n=libraryEntryCount();
         if(selected<0||selected>=rows.size())return;
-        if(selected<n){open(library.files.get(selected),true);return;}
+        if(selected<n){open(libraryEntry(selected),true);return;}
         switch(selected-n){
             case 0:open(Library.DEMO,false);return;
             case 1:choose();return;
@@ -791,6 +870,16 @@ public final class MainActivity extends Activity {
             case 7:finish();return;
             default:break;
         }
+    }
+    private int libraryEntryCount(){return library.files.size()+Library.SAMPLE_KEYS.length;}
+    private String libraryEntry(int index){
+        return index<library.files.size()?library.files.get(index):Library.SAMPLE_KEYS[index-library.files.size()];
+    }
+    private int libraryEntryIndex(String key){
+        int i=library.files.indexOf(key);
+        if(i>=0)return i;
+        for(int j=0;j<Library.SAMPLE_KEYS.length;j++)if(Library.SAMPLE_KEYS[j].equals(key))return library.files.size()+j;
+        return 0;
     }
     void command(int key){
         if(key==MENU && searchInput!=null && searchInput.hide())return;
@@ -848,7 +937,7 @@ public final class MainActivity extends Activity {
         }
         if(menu&&key==OK){pickRow();return;}
         if(menu&&key>=LEFT&&key<=DOWN){
-            int nf=library.files.size()+2;
+            int nf=libraryEntryCount()+2;
             if(key==LEFT)selected=selected>=nf?Math.min(nf-1,firstRow()+selected-nf):Math.max(0,selected-5);
             else if(key==RIGHT)selected=nf;
             else selected=Math.floorMod(selected+(key==UP?-1:1),rows.size());
@@ -868,7 +957,7 @@ public final class MainActivity extends Activity {
             paused=!paused;sync();reveal(3500);
         }
         if(menu&&(key==FLAT||key==QUALITY)){
-            rows.set(library.files.size()+5,strength==0?"恢复 3D":"对比 2D 原画");
+            rows.set(libraryEntryCount()+5,strength==0?"恢复 3D":"对比 2D 原画");
             repaint();
         }
     }

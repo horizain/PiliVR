@@ -15,7 +15,7 @@ data class Video(
     val position: Long = 0,
     val subtitle: String = ""
 ) {
-    val local: Boolean get() = id == "demo" || id.startsWith("content://")
+    val local: Boolean get() = id == "demo" || id.startsWith("content://") || id.startsWith("sample:")
     val key: String get() = if (local) id else "web.$id.$cid"
     val label: String get() = if (part > 1) "P$part  ·  $title" else title
 }

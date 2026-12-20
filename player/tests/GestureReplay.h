@@ -66,8 +66,8 @@ static void replay(){
         h.move={};h.squeeze=h.squeezeStart=true;r.frame(BROWSE);
         h.move={0,1};r.frame(BROWSE);
         assert(r.g.window.distance>z);h.move={};release(BROWSE);r.only(191);
-        // The browse layer grew from 1024 to 1152 rows. Keep this point on
-        // the bottom transport strip instead of relying on the old pixel.
+        // Keep this point on the bottom transport strip instead of relying on
+        // an absolute pixel from an older browse canvas.
         r.aim(i,BROWSE,768,panelRows(BROWSE)-175);
         press(BROWSE);h.pose.position.z+=.17f;r.frame(BROWSE);
         assert(r.g.window.distance<z);release(BROWSE);r.only(191);

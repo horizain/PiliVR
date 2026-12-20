@@ -3,6 +3,7 @@
 
 struct Pointing : Gestures {
     GLuint shader=0;
+    GLint ends=-1,pixel=-1,tint=-1,tip=-1;
     void init(){
         shader=program(R"glsl(#version 300 es
 precision highp float;
@@ -55,6 +56,10 @@ void main(){
     gl_Position=vec4(p,0.,1.);
 }
 )glsl");
+        ends=glGetUniformLocation(shader,"ends");
+        pixel=glGetUniformLocation(shader,"pixel");
+        tint=glGetUniformLocation(shader,"tint");
+        tip=glGetUniformLocation(shader,"tip");
     }
     ~Pointing(){if(shader)glDeleteProgram(shader);}
     void draw(const XrView& v){
@@ -76,11 +81,9 @@ void main(){
             glEnable(GL_BLEND);
             glBlendFuncSeparate(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,GL_ONE,GL_ONE_MINUS_SRC_ALPHA);
             glUseProgram(shader);
-            glUniform4f(glGetUniformLocation(shader,"ends"),a.x,a.y,z.x,z.y);
-            glUniform2f(glGetUniformLocation(shader,"pixel"),2.f/1920,2.f/1920);
-            auto tint=glGetUniformLocation(shader,"tint");
+            glUniform4f(ends,a.x,a.y,z.x,z.y);
+            glUniform2f(pixel,2.f/1920,2.f/1920);
             glUniform4f(tint,1.f,1.f,1.f,alpha*(ray.held||grab==idx?1.f:.88f));
-            auto tip=glGetUniformLocation(shader,"tip");
             glUniform1i(tip,0);glDrawArrays(GL_TRIANGLE_STRIP,0,4);
             glUniform1i(tip,corner[idx]?corner[idx]:(ray.hit.id||overBar[idx]||grab==idx?2:1));glDrawArrays(GL_TRIANGLE_STRIP,0,4);
             glDisable(GL_BLEND);

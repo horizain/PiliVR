@@ -137,7 +137,7 @@ object PortalTest {
         tap("restart");check(h.action==Action.RESTART)
         u.key(10);check(h.action==Action.RESUME)
         for(size in listOf(1920,2400,2880)) {
-            val bmp=h.paint(size);check(bmp.width==size && bmp.height==size*9/16)
+            val bmp=h.paint(size);check(bmp.width==size && bmp.height==size*3/4)
         }
         println("PASS ${h.pages.size} routes · ${h.layouts} state renders · ${h.hits} validated hit regions · 1920/2400/2880")
         h.done()
@@ -211,7 +211,7 @@ object PortalTest {
         for(open in listOf(false,true)){
             val view=state.copy(expanded=open)
             val boxes=Cinema.draw(a,view).toList().chunked(5)
-            check(boxes.size==if(open)18 else 8)
+            check(boxes.size==if(open)14 else 8)
             lines+=boxes.flatten().joinToString(" ")
             val ids=boxes.map{it[0]}.toSet()
             val visited=mutableSetOf(Cinema.navigate(open,0,0,2))
@@ -230,8 +230,8 @@ object PortalTest {
                 }
                 check(Cinema.draw(spy,current).toList().chunked(5)==boxes)
                 if(open){
-                    check(selected.size==4&&selected.map{it.second}.distinct().size==4)
-                    for((index,id)in listOf(Cinema.STRENGTH+s,d,Cinema.INSPECT+i,Cinema.SPACE_DEPTH+1).withIndex()){
+                    check(selected.size==3&&selected.map{it.second}.distinct().size==3)
+                    for((index,id)in listOf(Cinema.STRENGTH+s,d,Cinema.INSPECT+i).withIndex()){
                         val v=boxes.single{it[0]==id}
                         val b=selected[index].first
                         check(b.x>=v[1]&&b.y>=v[2]&&b.r<=v[3]&&b.b<=v[4])

@@ -93,7 +93,7 @@ def run(name,plan,slot=-1,eye=2400,width=320):
             if time.monotonic()>=until:break
             time.sleep(.85)
     if production:
-        need("FOCUS true" in text and "film=0 ui=1 projection=1 panel=6" in text,"no focused home page")
+        need("FOCUS true" in text and "film=0 ui=1 projection=1 panel=8" in text,"no focused home page")
     else:need("FOCUS true" in text and "PRESENT left+right" in text,name+" no focused stereo playback")
     for key in (" RATE active="," VIDEO stream="," XR focused=1"," DELIVERY samples="):
         latest=[line for line in text.splitlines() if key in line]

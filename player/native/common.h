@@ -156,6 +156,8 @@ inline void attach(GLuint fbo,GLuint tex,GLenum target=GL_FRAMEBUFFER) {
 #include "panel_geometry.h"
 struct Frame {
     GLuint tex=0;
+    GLsync fence=nullptr;
+    GLsync consumerFence=nullptr;
     int stream=0,mode=0,strength=0,width=0;
     int64_t timestamp=0;
     uint64_t id=0;
@@ -166,7 +168,7 @@ struct App {
     jobject activity=nullptr;
     AAssetManager* assets=nullptr;
     jmethodID command=nullptr,focus=nullptr,makeSurface=nullptr,ready=nullptr,failed=nullptr,pointer=nullptr,eyes=nullptr,display=nullptr;
-    std::atomic<bool> quit{false},playing{false},preview{false},interpolate{false};
+    std::atomic<bool> quit{false},playing{false},preview{false},photoMode{false},photoSbs{false},videoSbs{false},interpolate{false},interpolationAvailable{false};
     std::string cachePath;
     std::atomic<int> center{1}, mode{320}, strength{2}, spaceDepth{100}, stream{0}, epoch{0}, baseline{10000};
     std::atomic<int> renderWidth{2400};
@@ -174,9 +176,16 @@ struct App {
     int windowMm=2050,windowWidthMm=2895;
     std::atomic<float> aspect{16.f/9};
     std::atomic<uint64_t> signaled{0},revision{0},produced{0},consumed{0};
+    std::mutex photoMutex;
+    std::vector<uint8_t> photoPixels;
+    int photoWidth=0,photoHeight=0;
+    std::atomic<uint64_t> photoSerial{0};
     std::atomic<int64_t> outputPeriodNs{0};
     std::mutex workMutex,frameMutex,uiMutex;
     std::condition_variable cv;
+    std::mutex lifecycleMutex;
+    std::condition_variable lifecycleCv;
+    bool sessionDone=false;
     std::array<Frame,10> frames{};
     int latest=-1,reading=-1;
     std::vector<uint8_t> ui;

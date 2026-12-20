@@ -5,7 +5,7 @@ import java.util.Locale
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-/** D's 3:2 selection window. The public catalog and local library share one navigation model. */
+/** The 4:3 selection window. The public catalog and local library share one navigation model. */
 class Pages(private val ui: Portal, private val c: Surface2D) {
     private val p=ui.page
     private val o=ui.host.options()
@@ -407,7 +407,8 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
     }
     private fun local() {
         line("这台头显",48,177,36,377,INK,true)
-        button("pick",Box(863,126,348,70),"打开其他视频",Icon.ADD,filled=true,size=27){ui.host.act(Action.PICK)}
+        button("scanFolder",Box(742,126,220,70),"扫描文件夹",Icon.LOCAL,filled=true,size=22){ui.host.act(Action.PICK_FOLDER)}
+        button("pick",Box(974,126,226,70),"打开单个文件",Icon.ADD,size=22){ui.host.act(Action.PICK)}
         pager(133)
         beginList()
         rows(p.list,219) { i,item ->
@@ -419,7 +420,7 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
             val meta=when {
                 v.id=="demo" -> "1080P   ·   12 秒   ·   内置测试"
                 v.position>0 -> "已看 "+duration(v.position)+(if (v.duration>0) "   /   "+duration(v.duration) else "")
-                else -> "本地视频"
+                else -> if (v.title.lowercase().matches(Regex(".*\\.(jpg|jpeg|png|webp|bmp|gif)$"))) "本地图片" else "本地视频"
             }
             line(meta,b.x+243,b.y+100,24,758,SUB)
             progress(v,Box(b.x+14,b.y+115,196,6))
@@ -428,7 +429,7 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
                 if(v.position>0) "3D 续播" else "3D 播放",Icon.PLAY,size=26,filled=i==0){ui.play(v)}
         }
         endList(p.list.size)
-        if (p.list.isEmpty()) empty(Icon.LOCAL,"还没有本地视频","从头显的文件选择器打开影片。","选择文件"){ui.host.act(Action.PICK)}
+        if (p.list.isEmpty()) empty(Icon.LOCAL,"还没有本地媒体","扫描文件夹或打开一个图片/视频文件。","扫描文件夹"){ui.host.act(Action.PICK_FOLDER)}
     }
     private fun search() {
         val field=Box(48,133,1090,85)
@@ -841,7 +842,7 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
         }
         c.edge(frame,56,0x88c1dceb.toInt(),2.4f)
         c.edge(frame.inset(3),53,0x14ffffff,3f)
-        c.fill(Box(680,847,176,6),3,0x90ffffff.toInt())
+        c.fill(Box(680,full.h-23,176,6),3,0x90ffffff.toInt())
         return hits
     }
 }

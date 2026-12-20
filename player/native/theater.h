@@ -26,7 +26,7 @@ struct Theater {
     int testX=-1,testY=-1,testClick=0;
     int slot=-1,displayedStream=0,displayedMode=0,displayedStrength=-1;
     XrTime base=0;
-    uint64_t baseProduced=0;
+    uint64_t baseProduced=0,displayedId=0;
     int baseStream=-1;
     int64_t basePeriod=0;
     std::unique_ptr<Controls> controls;
@@ -36,6 +36,8 @@ struct Theater {
     std::unique_ptr<Lake> lake;
     Screen screen;
     GLuint scene=0;
+    GLint sceneTex=-1,sceneSrgb=-1,scenePanelKind=-1,sceneEye=-1,sceneHover=-1;
+    GLint sceneLensCount=-1,sceneLenses=-1,sceneLightPoint=-1,sceneGuide=-1;
     using CopyImage=void(*)(GLuint,GLenum,GLint,GLint,GLint,GLint,GLuint,GLenum,GLint,GLint,GLint,GLint,GLsizei,GLsizei,GLsizei);
     CopyImage copyImage=nullptr;
     int lastRate=0,lastLayerCount=-1,lastPanel=-1,displayedWidth=0;
@@ -207,8 +209,17 @@ void main(){
 }
 )glsl");
         glUseProgram(scene);
-        glUniform1i(glGetUniformLocation(scene,"tex"),0);
-        glUniform1i(glGetUniformLocation(scene,"srgb"),srgb);
+        sceneTex=glGetUniformLocation(scene,"tex");
+        sceneSrgb=glGetUniformLocation(scene,"srgb");
+        scenePanelKind=glGetUniformLocation(scene,"panelKind");
+        sceneEye=glGetUniformLocation(scene,"eye");
+        sceneHover=glGetUniformLocation(scene,"hover");
+        sceneLensCount=glGetUniformLocation(scene,"lensCount");
+        sceneLenses=glGetUniformLocation(scene,"lenses[0]");
+        sceneLightPoint=glGetUniformLocation(scene,"lightPoint");
+        sceneGuide=glGetUniformLocation(scene,"guide");
+        glUniform1i(sceneTex,0);
+        glUniform1i(sceneSrgb,srgb);
         glcheck("XR init");
     }
     void report(int rejected=0){
@@ -314,7 +325,13 @@ void main(){
         const uint64_t total=app.produced.load();
         if(!total)return;
         const int64_t period=app.outputPeriodNs.load();
-        if(base==0||baseStream!=stream||period<=0||basePeriod!=period){
+        // Only re-anchor the presentation clock on stream change or a genuine >5%
+        // cadence change (e.g. toggling interpolation). Small EMA jitter in frame
+        // period previously reset baseProduced=total almost every frame and skipped
+        // queued interpolated mid-frames.
+        const bool periodChanged=period>0 && (basePeriod<=0 || std::llabs(period-basePeriod) > basePeriod/20);
+        if(baseStream!=stream)displayedId=0;
+        if(base==0||baseStream!=stream||period<=0||periodChanged){
             base=when;baseProduced=total;baseStream=stream;basePeriod=period;
         }
         uint64_t wanted=total;
@@ -322,20 +339,48 @@ void main(){
             const uint64_t elapsed=uint64_t(when-base);
             wanted=std::min(total,baseProduced+elapsed/uint64_t(basePeriod));
             wanted=std::max(wanted,baseProduced);
+            // When the producer publishes an interpolated (mid, cur) pair back-to-back
+            // after an inference interval, advance one frame at a time and re-anchor
+            // the cadence clock so mid frames are paced evenly instead of skipped.
+            if(displayedId>0 && wanted>displayedId+1 && total>displayedId && total-displayedId<=4){
+                wanted=displayedId+1;
+                base=when;
+                baseProduced=wanted;
+            }
+            // Keep audio-video latency bounded (~2-3 frames) without skipping
+            // alternating interpolated frames when the clock slightly lags.
+            if(total>wanted+3){
+                wanted=total-3;
+                base=when;
+                baseProduced=wanted;
+            }
         }
         int wantedSlot=int((wanted-1)%app.frames.size());
         if(app.frames[wantedSlot].id!=wanted||app.frames[wantedSlot].stream!=stream)
             wantedSlot=app.latest;
-        if(wantedSlot<0||app.frames[wantedSlot].stream!=stream)return;
+        if(wantedSlot<0||app.frames[wantedSlot].stream!=stream){
+            // A stream switch invalidates the old texture immediately. Leaving
+            // slot intact here flashes the previous film while the new stream
+            // is opening and also keeps the producer from reclaiming it.
+            slot=-1;
+            app.reading=-1;
+            return;
+        }
         if(slot==wantedSlot)return;
-        // Never hand the texture back to the worker until both eyes have sampled it.
-        if(slot>=0)glFinish();
         slot=wantedSlot;
         if(slot>=0&&app.frames[slot].stream!=stream)slot=-1;
         app.reading=slot;
         if(slot>=0){
             auto& cur=app.frames[slot];
+            if(cur.fence){
+                // Wait in the compositor context instead of forcing the video
+                // worker to finish its full 3D draw before publishing.
+                glWaitSync(cur.fence,0,GL_TIMEOUT_IGNORED);
+                glDeleteSync(cur.fence);
+                cur.fence=nullptr;
+            }
             app.consumed=cur.id;
+            displayedId=cur.id;
             if(cur.mode!=displayedMode||cur.stream!=displayedStream||cur.strength!=displayedStrength||cur.width!=displayedWidth){
                 LOGI("PRESENT left+right stream=%d id=%llu mode=%d level=%d pts=%lld eye=%dx%d",
                      cur.stream,(unsigned long long)cur.id,cur.mode,cur.strength,(long long)cur.timestamp,cur.width,videoHeight(cur.width));
@@ -371,8 +416,8 @@ void main(){
         if(!copied){
             glUseProgram(scene);
             glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,cur.tex);
-            glUniform1i(glGetUniformLocation(scene,"panelKind"),0);
-            glUniform1i(glGetUniformLocation(scene,"eye"),i);
+            glUniform1i(scenePanelKind,0);
+            glUniform1i(sceneEye,i);
             glDrawArrays(GL_TRIANGLES,0,3);
         }
 #if PILI_TEST
@@ -388,15 +433,15 @@ void main(){
         sw.begin();
         glUseProgram(scene);
         glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,renderSet->hud);
-        glUniform1i(glGetUniformLocation(scene,"panelKind"),panelKind);
+        glUniform1i(scenePanelKind,panelKind);
         const auto& box=pointing.hover;
-        glUniform4f(glGetUniformLocation(scene,"hover"),box.left,box.top,box.right,box.bottom);
-        glUniform1i(glGetUniformLocation(scene,"lensCount"),glass.active);
+        glUniform4f(sceneHover,box.left,box.top,box.right,box.bottom);
+        glUniform1i(sceneLensCount,glass.active);
         if(glass.active){
-            glUniform4fv(glGetUniformLocation(scene,"lenses[0]"),glass.active,glass.rects.data());
-            glUniform2f(glGetUniformLocation(scene,"lightPoint"),glass.x,glass.y);
+            glUniform4fv(sceneLenses,glass.active,glass.rects.data());
+            glUniform2f(sceneLightPoint,glass.x,glass.y);
         }
-        glUniform2f(glGetUniformLocation(scene,"guide"),i?1.f:-1.f,(i?1.f:-1.f)*previewShift);
+        glUniform2f(sceneGuide,i?1.f:-1.f,(i?1.f:-1.f)*previewShift);
         glDrawArrays(GL_TRIANGLES,0,3);
 #if PILI_TEST
         proof(sw,sample,"ui",i);
@@ -454,11 +499,11 @@ void main(){
         }
 #endif
         RenderSet& r=*renderSet;
-        // Regular browse keeps the movie quad visible beside the list panel.
-        // The home landing layer intentionally starts clean after returning
-        // from playback, while detail and library pages retain dual-window mode.
-        const bool film=(slot>=0&&panelKind!=CALIBRATION&&panelKind!=BROWSE_HOME) ||
-                        (panelKind==BROWSE&&r.filmId!=0);
+        // Browsing pauses the movie and keeps the film quad visible behind the
+        // list panel, including the home page. Returning from playback therefore
+        // leaves the last stereo frame on screen beside the browse window.
+        const bool film=(slot>=0&&panelKind!=CALIBRATION) ||
+                        (isBrowseKind(panelKind)&&r.filmId!=0);
         const bool panel=show&&r.hudVersion!=0;
         const bool pointers=panel&&(pointing.rays[0].visible||pointing.rays[1].visible);
         const auto visibility=[](int i){return i?XR_EYE_VISIBILITY_RIGHT:XR_EYE_VISIBILITY_LEFT;};
@@ -466,15 +511,25 @@ void main(){
         if(film){
             auto pose=pointing.film.pose(origin);
             if(slot>=0){
-                const Frame& cur=app.frames[slot];
+                Frame& cur=app.frames[slot];
+                bool filmUpdated=false;
                 for(int i=0;i<2;i++){
                     // Browsing pauses the movie. Keep the last film swapchain image
                     // stable while the list UI is active so the two composition
-                    // layers cannot flash during UI repaints.
-                    if((panelKind!=BROWSE && r.filmId!=cur.id)||!sample.empty())updateFilm(cur,i,sample);
+                    // layers cannot flash during UI repaints. Refresh it once when
+                    // the film swapchain is new.
+                    if(r.filmId==0||(!isBrowseKind(panelKind)&&r.filmId!=cur.id)||!sample.empty()){
+                        updateFilm(cur,i,sample);
+                        filmUpdated=true;
+                    }
                     layers.quad(local,r.film[i],pose,pointing.film.width,visibility(i),false);
                 }
                 r.filmId=cur.id;
+                if(filmUpdated){
+                    if(cur.consumerFence)glDeleteSync(cur.consumerFence);
+                    cur.consumerFence=glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);
+                    glFlush();
+                }
             }else{
                 for(int i=0;i<2;i++)
                     layers.quad(local,r.film[i],pose,pointing.film.width,visibility(i),false);
@@ -526,7 +581,7 @@ void main(){
     }
     void recorded(){
         ++submitted;
-        if(slot>=0&&panelKind!=CALIBRATION&&panelKind!=BROWSE){
+        if(slot>=0&&panelKind!=CALIBRATION&&!isBrowseKind(panelKind)){
             // The worker cannot reclaim app.reading until the next latch().
             const Frame& f=app.frames[slot];
             if(f.id!=submittedMovieId){

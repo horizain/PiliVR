@@ -19,6 +19,7 @@ import android.util.Log
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 
 /** Decode only the covers of visible cards. All cache mutations and repaint callbacks run on main. */
 internal class Covers(private val app: MainActivity) {
@@ -45,35 +46,39 @@ internal class Covers(private val app: MainActivity) {
         if(closed || ref in jobs || (failures[ref] ?: 0)>SystemClock.uptimeMillis()) return null
         jobs.add(ref)
         val file=ref=="demo" || ref.startsWith("content://")
-        (if (file) localPool else pool).execute {
-            if(closed) return@execute
-            val image=try {
-                if(file) local(ref) else CoverDecoder.decode(Web.image(ref))
-            } catch (e:Exception) {
-                // Do not log URLs, file paths, titles or response contents.
-                Log.i("PiliPlayer","COVER retry local=$file type=${e.javaClass.simpleName}")
-                null
-            } catch (_:OutOfMemoryError) { null }
-            app.ui.post {
-                if (closed) return@post
-                jobs.remove(ref)
-                if (image!=null) {
-                    cache.put(ref,image)
-                    stable[ref]=image
-                    while(stable.size>64) stable.remove(stable.entries.first().key)
-                    failures.remove(ref)
-                } else {
-                    if(failures.size>=128) failures.clear()
-                    failures[ref]=SystemClock.uptimeMillis()+10_000
-                }
-                if(!redraw && ref in visible && app.browsing()) {
-                    redraw=true
-                    app.ui.postDelayed({
-                        redraw=false
-                        if(!closed && app.browsing() && app.resumed) app.repaint()
-                    },75)
+        try {
+            (if (file) localPool else pool).execute {
+                if(closed) return@execute
+                val image=try {
+                    if(file) local(ref) else CoverDecoder.decode(Web.image(ref))
+                } catch (e:Exception) {
+                    // Do not log URLs, file paths, titles or response contents.
+                    Log.i("PiliPlayer","COVER retry local=$file type=${e.javaClass.simpleName}")
+                    null
+                } catch (_:OutOfMemoryError) { null }
+                app.ui.post {
+                    if (closed) return@post
+                    jobs.remove(ref)
+                    if (image!=null) {
+                        cache.put(ref,image)
+                        stable[ref]=image
+                        while(stable.size>64) stable.remove(stable.entries.first().key)
+                        failures.remove(ref)
+                    } else {
+                        if(failures.size>=128) failures.clear()
+                        failures[ref]=SystemClock.uptimeMillis()+10_000
+                    }
+                    if(!redraw && ref in visible && app.browsing()) {
+                        redraw=true
+                        app.ui.postDelayed({
+                            redraw=false
+                            if(!closed && app.browsing() && app.resumed) app.repaint()
+                        },75)
+                    }
                 }
             }
+        } catch (_:RejectedExecutionException) {
+            jobs.remove(ref)
         }
         return null
     }
@@ -142,6 +147,16 @@ internal class AndroidSurface(private val covers:Covers):Surface2D {
         return true
     }
     override fun clearLenses(){lenses.clear()}
+    /** Keep native glass geometry in the same coordinate space as the Canvas. */
+    fun scaleLenses(scale:Float,cx:Float,cy:Float) {
+        if (scale==1f) return
+        for (i in lenses.indices step 5) {
+            lenses[i+1]=(cx+(lenses[i+1]-cx)*scale).toInt()
+            lenses[i+2]=(cy+(lenses[i+2]-cy)*scale).toInt()
+            lenses[i+3]=(cx+(lenses[i+3]-cx)*scale).toInt()
+            lenses[i+4]=(cy+(lenses[i+4]-cy)*scale).toInt()
+        }
+    }
     fun finish(hits:IntArray)=if(lenses.isEmpty())hits else hits+lenses.toIntArray()
     fun frame(c:Canvas) { canvas=c;covers.begin();clearLenses();clipped=false }
     override fun beginList(top:Int,bottom:Int,offset:Int) {
@@ -155,7 +170,10 @@ internal class AndroidSurface(private val covers:Covers):Surface2D {
     override fun backdrop(frame:Box) {
         // Cache only the diffuse background. Text, controls and images always render at
         // the selected display resolution, and the native cursor never needs a Canvas repaint.
-        val dark=background ?: Bitmap.createBitmap(768,512,Bitmap.Config.ARGB_8888).also {
+        // The browse layer is 1536x1152 logical units. Keep the cached
+        // backdrop at the same 4:3 aspect; the active Canvas is already
+        // scaled to display pixels, so draw it in logical coordinates.
+        val dark=background ?: Bitmap.createBitmap(768,576,Bitmap.Config.ARGB_8888).also {
             val current=canvas
             canvas=Canvas(it).apply{scale(.5f,.5f)}
             super.backdrop(frame)
@@ -163,7 +181,7 @@ internal class AndroidSurface(private val covers:Covers):Surface2D {
             background=it
         }
         p.color=-1
-        box.set(0f,0f,canvas.width.toFloat(),canvas.height.toFloat())
+        box.set(0f,0f,1536f,1152f)
         canvas.drawBitmap(dark,null,box,p)
     }
     private fun rect(b:Box,r:Int) {

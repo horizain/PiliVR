@@ -7,6 +7,7 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import java.security.KeyStore
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -71,17 +72,23 @@ class AndroidPortal(private val app:MainActivity): PortalHost {
         val scale=kotlin.math.sqrt((view.screenWidth/52f)*(31f/view.screenDistance))
             .coerceIn(.72f,1.18f)
         c.save()
-        c.scale(scale,scale,768f,432f)
+        // Cinema is authored in the 1536x640 transport coordinate system.
+        // Keep the scale around its real centre. Using the browse canvas
+        // centre here shifted every playback control vertically.
+        c.scale(scale,scale,768f,320f)
         val raw=Cinema.draw(surface,view)
         c.restore()
         val out=raw.copyOf()
         for (i in out.indices step 5) {
             val x=768+(out[i+1]-768)*scale
-            val y=432+(out[i+2]-432)*scale
+            val y=320+(out[i+2]-320)*scale
             val r=768+(out[i+3]-768)*scale
-            val b=432+(out[i+4]-432)*scale
+            val b=320+(out[i+4]-320)*scale
             out[i+1]=x.toInt();out[i+2]=y.toInt();out[i+3]=r.toInt();out[i+4]=b.toInt()
         }
+        // The compositor draws selected glass from these records. Apply the
+        // transport scale to them as well as to the hit boxes and Canvas.
+        surface.scaleLenses(scale,768f,320f)
         return surface.finish(out)
     }
     fun draw(c:Canvas):IntArray {
@@ -126,12 +133,12 @@ class AndroidPortal(private val app:MainActivity): PortalHost {
             duration=if(demo) 12 else old?.duration ?: 0,
             position=if(demo) 0 else prefs.getLong("time.$key",0)/1000)
     }
-    override fun files():List<Video> = (app.library.files + Library.DEMO).map(::local)
+    override fun files():List<Video> = (app.library.files + Library.SAMPLE_KEYS.asList() + Library.DEMO).map(::local)
     override fun options():Options {
         val d=app.display
         val player=app.video
         val current=if (player!=null && player.started && !player.ended && app.failure.isEmpty())
-            player.item?.label ?: app.playingKey.orEmpty() else ""
+            player.item?.label ?: app.library.title(app.playingKey.orEmpty()) else ""
         return Options(app.mode,app.strength,d.eye,d.width,d.distance,(app.rateTenths+5)/10,
             app.virtualTenths,current,player?.network==null && current.isNotEmpty(),app.interpolationEnabled,app.spaceDepth)
     }
@@ -139,7 +146,13 @@ class AndroidPortal(private val app:MainActivity): PortalHost {
         if (app.browsing() && !app.dead && app.resumed) app.repaint()
     }
     override fun background(task:()->Unit) {
-        if(!pool.isShutdown) pool.execute { if(!app.dead) task() }
+        if(pool.isShutdown)return
+        try {
+            pool.execute { if(!app.dead) task() }
+        } catch (_:RejectedExecutionException) {
+            // Activity teardown can race the check above. The task is optional
+            // once the portal is closed, so discard it without touching the UI.
+        }
     }
     override fun later(ms:Long,task:()->Unit) {
         if(!app.dead) app.ui.postDelayed({if(!app.dead) task()},ms)

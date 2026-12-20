@@ -98,7 +98,7 @@ struct RenderSet {
     }
     // Browse has its own UI swapchain. The movie quads remain available beside it.
     Swap& panelSwap(int kind,int i){
-        return kind==BROWSE?browse[i]:ui[i];
+        return isBrowseKind(kind)?browse[i]:ui[i];
     }
     void beginEye(int i){
         eye[i].begin();

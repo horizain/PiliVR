@@ -61,8 +61,8 @@ private class Preview:DeskHost(Bili()) {
             val g=graphics.create() as Graphics2D
             g.setRenderingHint(RenderingHints.KEY_INTERPOLATION,RenderingHints.VALUE_INTERPOLATION_BILINEAR)
             g.setRenderingHint(RenderingHints.KEY_ANTIALIASING,RenderingHints.VALUE_ANTIALIAS_ON)
-            val scale=minOf(width/1536.0,height/1024.0)
-            g.translate((width-1536*scale)/2,(height-1024*scale)/2)
+            val scale=minOf(width/1536.0,height/1152.0)
+            g.translate((width-1536*scale)/2,(height-1152*scale)/2)
             g.scale(scale,scale)
             val image=this@Preview.paint { photos.load(it,this@Preview) }
             g.drawImage(image,0,0,null)
@@ -79,9 +79,9 @@ private class Preview:DeskHost(Bili()) {
     }
     private val frame=JFrame("PiliVR    ·    桌面布局预览    /    游客浏览    ·    Esc 返回")
     private fun hit(e:MouseEvent):Hit? {
-        val size=minOf(view.width/1536.0,view.height/1024.0)
+        val size=minOf(view.width/1536.0,view.height/1152.0)
         val x=(e.x-view.width/2)/size+768
-        val y=(e.y-view.height/2)/size+512
+        val y=(e.y-view.height/2)/size+576
         return ui.targets.firstOrNull {x>=it.box.x && x<it.box.r && y>=it.box.y && y<it.box.b}
     }
     override fun redraw(){ view.repaint() }

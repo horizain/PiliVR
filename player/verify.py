@@ -217,9 +217,11 @@ def current_traces(require90=False,full=False):
     w=int(size[1])
     need(tuple(map(int,size.groups()[2:]))==(w,w*9//16,w,w*5//12),"wrong layer dimensions")
     sky=re.search(r"LAKE format=(\d+) faces=(\d+) source=(\d+)x(\d+)",installed)
-    need(sky and f"LAYERS count={int(sky[2])+2} film=0 ui=1 projection=1 panel=6" in installed,"no panorama with home")
+    need(sky and f"LAYERS count={int(sky[2])+2} film=0 ui=1 projection=1 panel=8" in installed,"no panorama with home")
     boot=re.findall(r"ZipDepth (\d+x\d+) Vulkan ready (\d+) ms",installed)
     need([s[0] for s in boot]==["320x192","384x224","512x288"],"missing depth models")
+    interp=re.findall(r"INTERPOLATE active=(\d+) requested=(\d+) capability=(\d+)",installed)
+    need(interp and all(int(a)<=int(r) and int(a)<=int(c) for a,r,c in interp),"missing or inconsistent interpolation state")
     home=[float(n) for n in re.findall(r"XR focused=1 display=([\d.]+) newVideo=0.0 stereoViews=2 HUD=1 menu=1",installed)][1:11]
     need(home and any(abs(h-rate)<2 for h in home),"missing steady home observations")
     records=[(s,e,w) for s in range(len(MOVIES)) for e in EYES for w in WIDTHS]
@@ -229,6 +231,7 @@ def current_traces(require90=False,full=False):
     return {"scope":"installed app and available recordings","active_hz":rate,"eye":w,
             "home_fps_after_first_window":home,"sky_format":int(sky[1]),
             "gpu_warmup_ms":{s:int(ms) for s,ms in boot},
+            "interpolation":{"active":int(interp[-1][0]),"requested":int(interp[-1][1]),"capability":int(interp[-1][2])},
             "confirmed_account_event":"AUTH stage=SIGNED_IN code=0" in installed or bool(followup and followup["confirmed_to_signed_in_ms"]),
             "login_followup":followup,
             "restored_account_event":"AUTH stage=RESTORED code=0" in installed,

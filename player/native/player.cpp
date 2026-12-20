@@ -34,6 +34,11 @@ static void runSession(std::shared_ptr<App> a) {
         if(current==a)current.reset();
     }
     j.e->DeleteGlobalRef(a->activity);
+    {
+        std::lock_guard lock(a->lifecycleMutex);
+        a->sessionDone=true;
+    }
+    a->lifecycleCv.notify_all();
 }
 
 #define JNI_FN(name) extern "C" JNIEXPORT void JNICALL Java_dev_pilivr_zipplayer_MainActivity_##name
@@ -61,7 +66,18 @@ JNI_FN(screen)(JNIEnv* env,jobject self,jint eye,jint width,jint distance){
     }
 }
 JNI_FN(shutdown)(JNIEnv* env,jobject self){
-    if(auto app=get(env,self)) app->requestStop();
+    if(auto app=get(env,self)){
+        app->requestStop();
+        // Java releases the SurfaceTexture immediately after this call. Wait
+        // until Theater has joined the video worker and destroyed its GL use.
+        std::unique_lock lock(app->lifecycleMutex);
+        app->lifecycleCv.wait(lock,[&]{return app->sessionDone;});
+    }
+}
+extern "C" JNIEXPORT jboolean JNICALL
+Java_dev_pilivr_zipplayer_MainActivity_interpolationCapability(JNIEnv* env,jobject self){
+    if(auto app=get(env,self))return app->interpolationAvailable?JNI_TRUE:JNI_FALSE;
+    return JNI_FALSE;
 }
 JNI_FN(recenter)(JNIEnv* env,jobject self){
     if(auto app=get(env,self))app->center++;
@@ -104,6 +120,9 @@ JNI_FN(interpolation)(JNIEnv* env,jobject self,jboolean enabled){
         app->interpolate=enabled;
         app->refresh();
         LOGI("INTERPOLATE requested=%d",enabled?1:0);
+        LOGI("INTERPOLATE active=%d requested=%d capability=%d",
+             (enabled&&app->interpolationAvailable)?1:0,enabled?1:0,
+             app->interpolationAvailable?1:0);
     }
 }
 JNI_FN(inspectDepth)(JNIEnv* env,jobject self,jint presentation){
@@ -115,10 +134,46 @@ JNI_FN(inspectDepth)(JNIEnv* env,jobject self,jint presentation){
 }
 JNI_FN(movie)(JNIEnv* env,jobject self,jint stream,jfloat aspect,jboolean reset){
     if(auto app=get(env,self)){
+        app->photoMode=false;app->photoSbs=false;
         app->aspect=(aspect>.05f&&aspect<20.f?aspect:16.f/9);
         app->stream=stream;
         if(reset){app->epoch++;app->preview=stream!=0;}
         app->refresh();
+    }
+}
+JNI_FN(stereoVideo)(JNIEnv* env,jobject self,jboolean enabled){
+    if(auto app=get(env,self)){
+        app->videoSbs=enabled;
+        app->refresh();
+        LOGI("VIDEO_SBS enabled=%d",enabled?1:0);
+    }
+}
+JNI_FN(photo)(JNIEnv* env,jobject self,jobject bitmap,jint stream,jfloat aspect,jboolean sbs){
+    if(auto app=get(env,self)){
+        AndroidBitmapInfo info{};
+        if(!bitmap||AndroidBitmap_getInfo(env,bitmap,&info)!=ANDROID_BITMAP_RESULT_SUCCESS||
+           info.format!=ANDROID_BITMAP_FORMAT_RGBA_8888||info.width==0||info.height==0){
+            LOGE("PHOTO bitmap rejected");return;
+        }
+        void* ptr=nullptr;
+        if(AndroidBitmap_lockPixels(env,bitmap,&ptr)!=ANDROID_BITMAP_RESULT_SUCCESS||!ptr){
+            LOGE("PHOTO bitmap lock failed");return;
+        }
+        {
+            std::lock_guard photoLock(app->photoMutex);
+            app->photoWidth=int(info.width);app->photoHeight=int(info.height);
+            app->photoPixels.resize(size_t(info.width)*info.height*4);
+            for(uint32_t row=0;row<info.height;row++)
+                std::memcpy(app->photoPixels.data()+size_t(row)*info.width*4,
+                    static_cast<unsigned char*>(ptr)+size_t(row)*info.stride,info.width*4);
+            app->photoSerial++;
+        }
+        AndroidBitmap_unlockPixels(env,bitmap);
+        app->photoMode=true;app->photoSbs=sbs;app->videoSbs=false;
+        app->aspect=(aspect>.05f&&aspect<20.f?aspect:16.f/9);
+        app->stream=stream;
+        app->epoch++;app->preview=true;app->refresh();
+        LOGI("PHOTO stream=%d aspect=%.4f sbs=%d",int(stream),float(app->aspect.load()),sbs?1:0);
     }
 }
 JNI_FN(panel)(JNIEnv* env,jobject self,jobject bitmap,jint kind,jintArray targets,jfloat previewShift) {

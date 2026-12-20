@@ -12,7 +12,7 @@ import javax.imageio.ImageIO
 
 /** Geometry, typography, button bounds and routes are supplied by the real shared Kotlin pages. */
 class AwtSurface(private val images:(String)->BufferedImage?,val width:Int=1536):Surface2D {
-    val image=BufferedImage(width,width*9/16,BufferedImage.TYPE_INT_ARGB)
+    val image=BufferedImage(width,width*3/4,BufferedImage.TYPE_INT_ARGB)
     private val g=image.createGraphics()
     private val fonts=hashMapOf<Pair<Int,Boolean>,Font>()
     private val base=Font("Microsoft YaHei",Font.PLAIN,24)

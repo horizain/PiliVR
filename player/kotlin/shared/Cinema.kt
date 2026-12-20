@@ -36,7 +36,7 @@ object Cinema {
     /** Directional navigation moves focus only. A/X activates the focused action. */
     @JvmStatic fun navigate(open:Boolean,current:Int,key:Int,strength:Int):Int {
         val rows=if(open)listOf(listOf(OPTIONS,HIDE),List(4){STRENGTH+it},depths,
-            List(3){INSPECT+it},List(4){SPACE_DEPTH+it},listOf(SCREEN,CALIBRATE))
+            List(3){INSPECT+it},listOf(SCREEN,CALIBRATE))
             else listOf(listOf(MENU,REWIND,PLAY,FORWARD,FLAT,MAP,OPTIONS))
         val i=rows.indexOfFirst {current in it}
         if(i<0)return if(open) STRENGTH+strength.coerceIn(0,3) else PLAY
@@ -52,29 +52,32 @@ internal fun Surface2D.veil(b:Box,active:Boolean=false,track:Int=0) {
     val rad=b.h/2
     if(!active)return
     if(lens(b,track))return
-    gradient(b,rad,0x19ffffff,0x07ffffff)
-    glow(b,rad,b.x+b.w/5,b.y-10,b.w.coerceAtLeast(100)/2,0x21ffffff)
-    glow(b,rad,b.r-12,b.b+4,b.w/3,0x16ffffff)
-    edge(b,rad,0x62ffffff,1.5f)
-    edge(b.inset(3),rad-3,0x10ffffff,1f)
+    // visionOS-style selection. The fill stays neutral so album art can show
+    // through the control without inheriting the old blue/teal tint.
+    gradient(b,rad,0x3cffffff,0x16ffffff)
+    glow(b,rad,b.x+b.w/5,b.y-10,b.w.coerceAtLeast(100)/2,0x28ffffff)
+    glow(b,rad,b.r-12,b.b+4,b.w/3,0x12ffffff)
+    edge(b,rad,0x70f5f7fa,1.35f)
+    edge(b.inset(3),rad-3,0x16ffffff,1f)
 }
 
 internal fun Surface2D.smoke(b:Box,rad:Int,strong:Boolean=false) {
-    // Wide diffused lower edge and a narrow reflected highlight along the top.
-    for(i in 4 downTo 1) fill(b.inset(-i*4).copy(y=b.y-i*4+6),rad+i*4,0x04000000)
-    gradient(b,rad,if(strong)0x7c111111 else 0x34272727,
-        if(strong)0x93080808.toInt() else 0x4a090909)
-    glow(b,rad,b.x+b.w/5,b.y-33,b.w/2,0x1bffffff)
-    glow(b,rad,b.r-68,b.y-21,b.w/3,0x0dffffff)
-    edge(b,rad,0x55ffffff,1.7f)
-    edge(b.inset(3),rad-3,0x12ffffff,2f)
-    gradient(Box(b.x+rad,b.y,b.w-2*rad,2),1,0x66ffffff,0x07ffffff,true)
+    // Frosted neutral glass. Keep the lower edge darker for legibility over
+    // bright SBS frames while preserving the image underneath the panel.
+    for(i in 4 downTo 1) fill(b.inset(-i*4).copy(y=b.y-i*4+6),rad+i*4,0x03050a10)
+    gradient(b,rad,if(strong)0x711b1e25 else 0x4d222832,
+        if(strong)0x9a090b10.toInt() else 0x7210131b)
+    glow(b,rad,b.x+b.w/5,b.y-33,b.w/2,0x24ffffff)
+    glow(b,rad,b.r-68,b.y-21,b.w/3,0x10ffffff)
+    edge(b,rad,0x68edf1f5,1.55f)
+    edge(b.inset(3),rad-3,0x16ffffff,1.8f)
+    gradient(Box(b.x+rad,b.y,b.w-2*rad,2),1,0x78ffffff,0x0affffff,true)
 }
 
 private class PlayPanel(val c:Surface2D,val s:NowPlaying) {
     private val regions=mutableListOf<Int>()
-    private val white=0xffffffff.toInt()
-    private val label=0xcaffffff.toInt()
+    private val white=0xfff7f8fb.toInt()
+    private val label=0xc6d0d6dd.toInt()
     private fun hit(id:Int,b:Box){
         regions.addAll(listOf(id,b.x,b.y,b.r,b.b))
         if(s.focus==id)c.fill(Box(b.cx-14,b.b-4,28,3),2,0xbfffffff.toInt())
@@ -131,7 +134,7 @@ private class PlayPanel(val c:Surface2D,val s:NowPlaying) {
         val sy=386
         mid(duration(t/1000),211,sy,25)
         mid(if(s.duration>0)duration(s.duration/1000) else "–:––",1325,sy,25,label)
-        c.fill(Box(Cinema.L,sy-4,Cinema.R-Cinema.L,8),4,0x50ffffff)
+        c.fill(Box(Cinema.L,sy-4,Cinema.R-Cinema.L,8),4,0x4affffff)
         if(x>Cinema.L)c.fill(Box(Cinema.L,sy-4,x-Cinema.L,8),4,white)
         val r=if(s.seeking)16 else 11
         c.fill(Box(x-r-6,sy-r-6,2*r+12,2*r+12),r+6,0x24ffffff)
@@ -160,21 +163,19 @@ private class PlayPanel(val c:Surface2D,val s:NowPlaying) {
         }
     }
     private fun settings(){
-        val card=Box(221,5,1094,630)
-        c.smoke(card,69,true)
+        val card=Box(221,25,1094,590)
+        c.smoke(card,52,true)
         pict(Cinema.OPTIONS,Icon.BACK,306,104,38,white,74)
         c.text("播放设置",361f,118f,41,white,true)
         c.text("单眼 ${s.screen}    ·    ${s.hz} Hz",857f,113f,25,label,false)
         pict(Cinema.HIDE,Icon.CLOSE,1230,104,36,label,74)
-        for(yy in listOf(153,261,368,475))c.fill(Box(284,yy,968,1),0,0x27ffffff)
+        for(yy in listOf(153,261,368))c.fill(Box(284,yy,968,1),0,0x22e7edf2)
         row(209,"立体强度",Icon.EYE,Cinema.levels,s.strength,List(4){Cinema.STRENGTH+it})
         row(315,"估深分辨率",Icon.LAYERS,Cinema.depths.map{it.toString()},Cinema.depths.indexOf(s.depth),Cinema.depths)
         row(421,"深度图",Icon.DEPTH,Cinema.inspection,s.inspection,List(3){Cinema.INSPECT+it})
-        val depthValues=listOf(75,100,125,135)
-        row(528,"视差自定义",Icon.AIM,depthValues.map{"${it}%"},depthValues.indexOf(s.spaceDepth).coerceAtLeast(0),List(4){Cinema.SPACE_DEPTH+it})
-        c.fill(Box(284,556,968,1),0,0x27ffffff)
+        c.fill(Box(284,477,968,1),0,0x22e7edf2)
         for(i in 0..1){
-            val b=Box(278+i*504,570,475,55)
+            val b=Box(278+i*504,505,475,83)
             c.veil(b.inset(3))
             val icon=if(i==0)Icon.SCREEN else Icon.AIM
             c.icon(icon,b.x+37,b.cy,34,label)

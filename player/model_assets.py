@@ -1,14 +1,16 @@
-"""Pinned ncnn bundles. Both variants use the same three input graphs."""
+"""Pinned ncnn bundles. All supported variants use the same three input graphs."""
 import hashlib
 from pathlib import Path
 
 BENCH=Path(__file__).resolve().parent.parent/"bench"
 SIZES={320:192,384:224,512:288}
-ROOTS={"edge01":BENCH/"experiments/edge01/assets","stock":BENCH/".cache"}
+ROOTS={"edge01":BENCH/"experiments/edge01/assets","stock":BENCH/".cache",
+       "final_temporal":BENCH/"experiments/pilivr_final_temporal_v1/assets"}
 WEIGHTS={
     "edge01":"2987bc2943f08e6c786eebbcf4c2ae675ffcbb25bba9474bf894e8f18abfa393",
     "stock":"1a1c48efa6a4f19523fa7ac395ef2c2b6c40483fe1f069ea812af77bdc6d3237",
     "dance160":"fcfca803d6b3eaad1501e81a7d2555523fdefed2acd55c94c80163b1d8cf3f86",
+    "final_temporal":"42a572651b6a3c3f3466c36760471728fcf7223999796b0a5222b6e4a87942d9",
 }
 GRAPHS={
     320:"1bb14b338cdb17784bbf0db0013a877993ae96ba1059cf6eb8cfd6b26aa02eb5",

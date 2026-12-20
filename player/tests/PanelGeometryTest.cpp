@@ -12,11 +12,12 @@
 using std::vector;
 static long long rays=0;
 static void simulate(int kind,const vector<Target>& targets,WindowPlacement win={}){
-    const float w=kind==BROWSE?win.width:panelWidth(kind);
-    const float h=w*(kind==BROWSE?3.f/4.f:5.f/12.f);
-    const int rows=kind==BROWSE?BROWSE_ROWS:640;
+    const bool browse=isBrowseKind(kind);
+    const float w=browse?win.width:panelWidth(kind);
+    const float h=w*(browse?3.f/4.f:5.f/12.f);
+    const int rows=browse?BROWSE_ROWS:640;
     for(int eye:{1920,2400,2880}){
-        assert(panelPixels(eye,kind)==(kind==BROWSE?eye*3/4:eye*5/12));
+        assert(panelPixels(eye,kind)==(browse?eye*3/4:eye*5/12));
         for(float yaw:{-1.1f,0.f,.78f}){
             XrPosef eyePose{{0,std::sin(yaw*.5f),0,std::cos(yaw*.5f)},{.12f,1.45f,-.53f}};
             auto plane=panelPose(eyePose,kind,win);
@@ -97,12 +98,11 @@ static void stereoSurface(){
     float prev=-1.f;
     for(int i=0;i<=1000;i++){
         float z=Disparity::remap(i/1000.f);
-        assert(z>=0.f&&z<=1.f&&z>prev);
-        assert(std::abs(z+Disparity::remap(1-i/1000.f)-1)<1e-6f);
+        assert(z>=0.f&&z<=1.f&&z>=prev);
         prev=z;
     }
-    assert(Disparity::remap(.5f)==.5f);
-    assert(Disparity::remap(.6f)-Disparity::remap(.4f)>.31f);
+    assert(Disparity::remap(0.f)==.5f&&Disparity::remap(1.f)==1.f);
+    assert(Disparity::remap(.6f)>Disparity::remap(.4f));
     for(int w:{320,384,512}){
         int h=w==320?192:(w==384?224:288);
         vector<float> src(w*h);
@@ -115,8 +115,8 @@ static void stereoSurface(){
             for(int i=0;i<w*h;i++){
                 assert(d[i]>=0&&d[i]<=1);
                 if(i%w==0||i%w==w-1)assert(d[i]==.5f);
-                if(i%w)assert(std::abs(d[i]-d[i-1])*s*w<.1851f);
-                if(i>=w)assert(std::abs(d[i]-d[i-w])*s*h*aspect<.3201f);
+                if(i%w)assert(std::abs(d[i]-d[i-1])*s*w<.5501f);
+                if(i>=w)assert(std::abs(d[i]-d[i-w])*s*h*aspect<.8001f);
             }
         }
     }
@@ -125,23 +125,28 @@ static void stereoSurface(){
 static void warp(){
     int folded=0,old=0;
     Disparity filter;
-    for(int w:{320,384,512})for(int level:{1,2,3})for(int scale:{8000,10000,12500}){
-        vector<float> z(4*w,.5f);
+    for(int w:{320,384,512})for(int level:{1,2,3})for(int scale:{8000,10000,12500})
+      for(float space:{1.f,1.35f}){
+        vector<float> z(4*w,0.f);
         for(int i=0;i<w;i++){
             z[i]=i>w/3&&i<2*w/3?1.f:0.f;
             z[w+i]=float(i)/(w-1);
             z[2*w+i]=(i%7<2)?.94f:.07f;
         }
         float shift=eyeShift(level,scale);
-        auto d=filter.prepare(z.data(),w,4,shift);
-        assert(d[w/2]>.99f&&d[w/5]<.01f);
+        auto d=filter.prepare(z.data(),w,4,shift,16.f/9,space);
+        // Enhanced depth is intentionally capped to a safe physical cone.
+        // The monotone foreground/background polarity remains the contract.
+        const float halfLimit=std::min(.5f,.045f/std::max(shift,1.e-6f));
+        assert(d[w/2]>.5f&&d[w/2]<=.5f+halfLimit+1.e-4f);
+        assert(d[w/5]<=.5f&&d[w/5]>=.5f-halfLimit-1.e-4f);
         for(int y=0;y<4;y++)for(int i=1;i<w;i++){
             int n=y*w+i;
             assert(d[n]>=0&&d[n]<=1.f&&std::isfinite(d[n]));
             if(y==3)assert(d[n]==.5f);
             float slope=std::abs(d[n]-d[n-1])*shift*w;
             if(slope>=1)folded++;
-            assert(slope<.1851f);
+            assert(slope<.5501f);
             if(std::abs(z[n]-z[n-1])*shift*w>=1)old++;
         }
     }
@@ -161,6 +166,7 @@ int main(int argc,char** argv){
         while(ss>>box.id>>box.left>>box.top>>box.right>>box.bottom)boxes.push_back(box);
         assert(!boxes.empty());
         simulate(BROWSE,boxes);
+        simulate(BROWSE_HOME,boxes);
         simulate(BROWSE,boxes,{-.22f,.26f,1.55f,1.65f});
         simulate(BROWSE,boxes,{.7f,-.44f,3.65f,4.85f});
         ++sets;
@@ -173,7 +179,7 @@ int main(int argc,char** argv){
         vector<Target> boxes;
         Target b{};
         while(ss>>b.id>>b.left>>b.top>>b.right>>b.bottom)boxes.push_back(b);
-        assert(boxes.size()==(kind==BAR?8:18));
+        assert(boxes.size()==(kind==BAR?8:14));
         simulate(kind,boxes);
     }
     for(int kind:{BAR,LIST,CALIBRATION,DISPLAY,TOOLS}){

@@ -212,8 +212,11 @@ class Bili(private val http: BiliHttp = BiliHttp()) : Catalogue {
                     else -> 3
                 }
             }
-            val audio = dash.optJSONArray("audio").objects().filter { url(it).isNotBlank() }
-                .maxByOrNull { it.num("bandwidth") }
+            val audios = dash.optJSONArray("audio").objects().filter { url(it).isNotBlank() }
+            val preferredAudio = audios.filter {
+                it.str("codecs").substringBefore('.').lowercase() in setOf("mp4a", "opus", "flac")
+            }
+            val audio = (preferredAudio.ifEmpty { audios }).maxByOrNull { it.num("bandwidth") }
             if (audio == null && (dash.optJSONArray("audio")?.length() ?: 0) > 0) throw Problem("没有可用的音频地址")
             return Tracks(url(track), audio?.let(::url).orEmpty(), chosen, track.optInt("width"),
                 track.optInt("height"), track.str("codecs").substringBefore('.'), backup(track),

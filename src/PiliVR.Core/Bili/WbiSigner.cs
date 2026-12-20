@@ -54,9 +54,18 @@ namespace PiliVR.Core.Bili
         {
             if (_mixinKey != null && _cachedDay == DateTime.Now.Date) return _mixinKey;
             if (_pending == null) _pending = FetchAsync();
-            var key = await _pending.ConfigureAwait(false);
-            _pending = null;
-            return key;
+            var pending = _pending;
+            try
+            {
+                return await pending.ConfigureAwait(false);
+            }
+            finally
+            {
+                // A transient nav failure must not poison this signer for the
+                // rest of the process. Keep a replacement task if another
+                // caller installed one while this request was completing.
+                if (ReferenceEquals(_pending, pending)) _pending = null;
+            }
         }
 
         private async Task<string> FetchAsync()
