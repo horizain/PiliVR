@@ -30,7 +30,7 @@ final class Hud {
     }
     int[] targets(){return browseTargets!=null?browseTargets:Arrays.copyOf(rects,used);}
     static float seekRatio(int x){return Math.max(0,Math.min(1,(x-(float)Cinema.L)/(Cinema.R-Cinema.L)));}
-    static String resolution(int w){return w+" × "+(w==320?192:w==384?224:288);}
+    static String resolution(int w){return w+" × "+(w==320?192:w==384?224:w==512?288:w==640?352:448);}
     void box(float x,float y,float r,float b,float rad,int col){
         p.setColor(col);c.drawRoundRect(x,y,r,b,rad,rad,p);
     }

@@ -34,7 +34,7 @@ object Cinema {
     val levels=listOf("2D","轻微","标准","增强")
     val inspection=listOf("关闭","并排","画中画")
     val interpLabels=listOf("关闭","开启")
-    val depths=listOf(320,384,512)
+    val depths=listOf(320,384,512,640,768)
     fun draw(c:Surface2D,state:NowPlaying):IntArray = PlayPanel(c,state).render()
     /** Directional navigation moves focus only. A/X activates the focused action. */
     @JvmStatic fun navigate(open:Boolean,current:Int,key:Int,strength:Int):Int {

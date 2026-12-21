@@ -98,7 +98,7 @@ struct Zip {
     Zip(AAssetManager* assets,int width,int height,ncnn::PipelineCache* cache):w(width),h(height),n(w*h),
         rgba(n*4),smooth(n,.5f),lastLuma(n),previousDepth(n,.5f),previousLuma(n) {
         auto t=Clock::now();
-        if(w==384 || w==512){
+        if(w==384 || w==512 || w==640 || w==768){
             const std::string qAsset="qnn/zip"+std::to_string(w)+"_w8a16_v2_htp_v69.bin";
             const std::string qGraph="zip"+std::to_string(w)+"_w8a16_v2";
             auto cand=std::make_unique<pilivr_qnn::QnnDepth>(assets,w,h,qAsset,qGraph);
@@ -316,7 +316,7 @@ struct Movie {
     ASurfaceTexture* texture=nullptr;
     float transform[16]{};
     std::unique_ptr<ncnn::PipelineCache> pipelines;
-    std::unique_ptr<Zip> z320,z384,z512;
+    std::unique_ptr<Zip> z320,z384,z512,z640,z768;
     PixelReadback rgbaReadback,motionReadback;
     struct PendingCapture {
         bool valid=false, rgbaReady=false, motionReady=false;
@@ -344,6 +344,14 @@ struct Movie {
             std::string temp=app.cachePath+".new";
             if(pipelines->save_cache(temp.c_str())==0) rename(temp.c_str(),app.cachePath.c_str());
         };
+        if(mode==768){
+            if(!z768){ z768=std::make_unique<Zip>(app.assets,768,448,pipelines.get()); saveCache(); }
+            return *z768;
+        }
+        if(mode==640){
+            if(!z640){ z640=std::make_unique<Zip>(app.assets,640,352,pipelines.get()); saveCache(); }
+            return *z640;
+        }
         if(mode==512){
             if(!z512){ z512=std::make_unique<Zip>(app.assets,512,288,pipelines.get()); saveCache(); }
             return *z512;
@@ -1136,6 +1144,8 @@ void main(){
                 if(z320) z320->history=false;
                 if(z384) z384->history=false;
                 if(z512) z512->history=false;
+                if(z640) z640->history=false;
+                if(z768) z768->history=false;
                 frames=inferred=skips=pboMiss=0;inferTotal=ncnnTotal=motionTotal=dispTotal=work=maxMs=0;stats=Clock::now();
                 fpsRealCnt=fpsOutCnt=0;fpsWin=Clock::now();
                 havePrevious=false;previousIndex=-1;sourcePeriod=0;app.outputPeriodNs=0;
