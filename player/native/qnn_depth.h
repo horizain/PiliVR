@@ -135,11 +135,15 @@ public:
         const size_t outElems = outMeta_.elemCount();
         if (inMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_8) {
             inU8_.resize(inElems);
+        } else if (inMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_16) {
+            inU16_.resize(inElems);
         } else {
             inF32_.resize(inElems);
         }
         if (outMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_8) {
             outU8_.resize(outElems);
+        } else if (outMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_16) {
+            outU16_.resize(outElems);
         }
 
         ok_ = true;
@@ -185,6 +189,21 @@ public:
             }
             if (inT.version == QNN_TENSOR_VERSION_2) { inT.v2.clientBuf.data = inU8_.data(); inT.v2.clientBuf.dataSize = (uint32_t)inU8_.size(); }
             else { inT.v1.clientBuf.data = inU8_.data(); inT.v1.clientBuf.dataSize = (uint32_t)inU8_.size(); }
+        } else if (inMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_16) {
+            const float scale = inMeta_.quant.scaleOffsetEncoding.scale;
+            const int32_t offset = inMeta_.quant.scaleOffsetEncoding.offset;
+            const float mul = (scale > 0.f) ? ((1.f / 255.f) / scale) : 257.f;
+            const float bias = -float(offset) + 0.5f;
+            uint16_t* dst = inU16_.data();
+            for (size_t i = 0; i < n; ++i) {
+                const uint8_t* p = rgba + i * 4;
+                dst[i * 3 + 0] = (uint16_t)std::clamp(int(p[0] * mul + bias), 0, 65535);
+                dst[i * 3 + 1] = (uint16_t)std::clamp(int(p[1] * mul + bias), 0, 65535);
+                dst[i * 3 + 2] = (uint16_t)std::clamp(int(p[2] * mul + bias), 0, 65535);
+            }
+            const uint32_t bytes = (uint32_t)(inU16_.size() * sizeof(uint16_t));
+            if (inT.version == QNN_TENSOR_VERSION_2) { inT.v2.clientBuf.data = inU16_.data(); inT.v2.clientBuf.dataSize = bytes; }
+            else { inT.v1.clientBuf.data = inU16_.data(); inT.v1.clientBuf.dataSize = bytes; }
         } else {
             const float inv = 1.f / 255.f;
             float* dst = inF32_.data();
@@ -203,6 +222,10 @@ public:
         if (outMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_8) {
             if (outT.version == QNN_TENSOR_VERSION_2) { outT.v2.clientBuf.data = outU8_.data(); outT.v2.clientBuf.dataSize = (uint32_t)outU8_.size(); }
             else { outT.v1.clientBuf.data = outU8_.data(); outT.v1.clientBuf.dataSize = (uint32_t)outU8_.size(); }
+        } else if (outMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_16) {
+            const uint32_t bytes = (uint32_t)(outU16_.size() * sizeof(uint16_t));
+            if (outT.version == QNN_TENSOR_VERSION_2) { outT.v2.clientBuf.data = outU16_.data(); outT.v2.clientBuf.dataSize = bytes; }
+            else { outT.v1.clientBuf.data = outU16_.data(); outT.v1.clientBuf.dataSize = bytes; }
         } else {
             if (outT.version == QNN_TENSOR_VERSION_2) { outT.v2.clientBuf.data = outDepth; outT.v2.clientBuf.dataSize = (uint32_t)(n * sizeof(float)); }
             else { outT.v1.clientBuf.data = outDepth; outT.v1.clientBuf.dataSize = (uint32_t)(n * sizeof(float)); }
@@ -218,6 +241,13 @@ public:
             const float scale = outMeta_.quant.scaleOffsetEncoding.scale;
             const int32_t offset = outMeta_.quant.scaleOffsetEncoding.offset;
             const uint8_t* src = outU8_.data();
+            for (size_t i = 0; i < n; ++i) {
+                outDepth[i] = (float(src[i]) + float(offset)) * scale;
+            }
+        } else if (outMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_16) {
+            const float scale = outMeta_.quant.scaleOffsetEncoding.scale;
+            const int32_t offset = outMeta_.quant.scaleOffsetEncoding.offset;
+            const uint16_t* src = outU16_.data();
             for (size_t i = 0; i < n; ++i) {
                 outDepth[i] = (float(src[i]) + float(offset)) * scale;
             }
@@ -375,6 +405,7 @@ private:
     int w_ = 0, h_ = 0;
     TensorMeta inMeta_, outMeta_;
     std::vector<uint8_t> inU8_, outU8_;
+    std::vector<uint16_t> inU16_, outU16_;
     std::vector<float> inF32_;
     void* htpLib_ = nullptr;
     const QNN_INTERFACE_VER_TYPE* api_ = nullptr;

@@ -98,8 +98,8 @@ struct Zip {
         rgba(n*4),smooth(n,.5f),lastLuma(n),previousDepth(n,.5f),previousLuma(n) {
         auto t=Clock::now();
         if(w==384 || w==512){
-            const std::string qAsset="qnn/zip"+std::to_string(w)+"_w8a8_real_htp_v69.bin";
-            const std::string qGraph="zip"+std::to_string(w)+"_w8a8_real";
+            const std::string qAsset="qnn/zip"+std::to_string(w)+"_w8a16_v2_htp_v69.bin";
+            const std::string qGraph="zip"+std::to_string(w)+"_w8a16_v2";
             auto cand=std::make_unique<pilivr_qnn::QnnDepth>(assets,w,h,qAsset,qGraph);
             if(cand->ok()){
                 qnn=std::move(cand);
@@ -280,7 +280,7 @@ struct Zip {
             const float ly=luma709(&rgba[i*4]);
             if(blend) {
                 const float prev=smooth[i];
-                const float keep=.72f*std::max(0.f,1.f-9.f*std::abs(ly-lastLuma[i]))*std::max(0.f,1.f-6.f*std::abs(d-prev));
+                const float keep=.78f*std::max(0.f,1.f-7.5f*std::abs(ly-lastLuma[i]))*std::max(0.f,1.f-6.f*std::abs(d-prev));
                 d+=keep*(prev-d);
             }
             smooth[i]=d; lastLuma[i]=ly;
@@ -590,7 +590,7 @@ void main(){
     }
     float bestX=sumX/sumW, bestD=sumD/sumW;
     float dSharp=sharpDepth(vec2(clamp(bestX,0.,1.),y),dTex);
-    float finalD=bestD+clamp(dSharp-bestD,-0.008,0.008);
+    float finalD=bestD+clamp(dSharp-bestD,-0.014,0.014);
     float finalX=uv.x+effOff*(finalD-.5-convBase);
     float clampedX=clamp(finalX,0.,1.);
     vec3 fg=sampleAdaptive(vec2(clampedX,y));

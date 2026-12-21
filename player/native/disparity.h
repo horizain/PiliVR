@@ -213,12 +213,21 @@ struct Disparity {
         float* __restrict vBuf=gBcoef.data();
         for(int y=0;y<h;y++){
             const int row=y*w;
-            const int yd=std::min(h-1,y+1)*w;
-            for(int x=0;x<w;x++){
-                const int i=row+x;
-                dRbuf[i]=rgbDist2(i,row+std::min(w-1,x+1));
-                dDbuf[i]=rgbDist2(i,yd+x);
+            const int yd=(y+1<h?y+1:h-1)*w;
+            const unsigned char* __restrict pRow=rgba+size_t(row)*4;
+            const unsigned char* __restrict pDown=rgba+size_t(yd)*4;
+            for(int x=0;x<w-1;x++){
+                const unsigned char* qa=pRow+size_t(x)*4;
+                const unsigned char* qr=qa+4;
+                const unsigned char* qd=pDown+size_t(x)*4;
+                const int dr1=int(qa[0])-int(qr[0]),dg1=int(qa[1])-int(qr[1]),db1=int(qa[2])-int(qr[2]);
+                const int dr2=int(qa[0])-int(qd[0]),dg2=int(qa[1])-int(qd[1]),db2=int(qa[2])-int(qd[2]);
+                dRbuf[row+x]=float(dr1*dr1+dg1*dg1+db1*db1)*kInv255Sq;
+                dDbuf[row+x]=float(dr2*dr2+dg2*dg2+db2*db2)*kInv255Sq;
             }
+            const int last=row+w-1;
+            dRbuf[last]=0.f;
+            dDbuf[last]=rgbDist2(last,yd+w-1);
         }
         constexpr float kInvEdge=1.f/0.12f;
         for(int y=0;y<h;y++){
@@ -300,7 +309,12 @@ struct Disparity {
         refined.resize(nPix);
         for(int i=0;i<nPix;i++){
             const float v=source[i];
-            refined[i]=std::clamp(v+0.18f*(v-gTmp[i]),0.f,1.f);
+            float r=std::clamp(v+0.24f*(v-gTmp[i]),0.f,1.f);
+            // Gentle midground S-curve (smooth cubic) widens front/back separation
+            // without clipping near/far plateaus or exceeding safe Panum disparity.
+            const float c=r-0.5f;
+            r=std::clamp(r+0.35f*c*(0.25f-c*c),0.f,1.f);
+            refined[i]=r;
         }
         source=refined.data();
 
