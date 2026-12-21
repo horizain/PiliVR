@@ -9,7 +9,7 @@
 #include <android/surface_texture_jni.h>
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
-#include <GLES3/gl3.h>
+#include <GLES3/gl31.h>
 #include <GLES2/gl2ext.h>
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>

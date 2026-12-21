@@ -2,6 +2,7 @@
 #include "common.h"
 #include "qnn_depth.h"
 #include "disparity.h"
+#include "disparity_gpu.h"
 #include <net.h>
 #include <gpu.h>
 #include <cpu.h>
@@ -311,6 +312,7 @@ struct Movie {
     MotionEstimate estimate=nullptr;
     bool motionReady=false;
     Disparity disparity;
+    DisparityGpu disparityGpu;
     ASurfaceTexture* texture=nullptr;
     float transform[16]{};
     std::unique_ptr<ncnn::PipelineCache> pipelines;
@@ -922,10 +924,12 @@ void main(){
         }
         const auto tDisp=Clock::now();
         const float effectiveShift=shift*zip.sceneScale;
-        const float* data=disparity.prepare(zip.smooth.data(),zip.w,zip.h,effectiveShift,aspect,1.f,zip.rgba.data());
+        if(!disparityGpu.run(zip.smooth.data(),zip.small,zip.depth,zip.w,zip.h,effectiveShift,aspect)){
+            const float* data=disparity.prepare(zip.smooth.data(),zip.w,zip.h,effectiveShift,aspect,1.f,zip.rgba.data());
+            glBindTexture(GL_TEXTURE_2D,zip.depth);
+            glTexSubImage2D(GL_TEXTURE_2D,0,0,0,zip.w,zip.h,GL_RED,GL_FLOAT,data);
+        }
         dispMs=millis(tDisp);
-        glBindTexture(GL_TEXTURE_2D,zip.depth);
-        glTexSubImage2D(GL_TEXTURE_2D,0,0,0,zip.w,zip.h,GL_RED,GL_FLOAT,data);
         aiMs=millis(t);
         return true;
     }
@@ -1292,6 +1296,7 @@ void main(){
                 const float safeConv=computeSafeConv(zip.convState,effShift,
                     app.screen.width>0?app.screen.width*0.1f:5.2f,
                     app.screen.distance>0?app.screen.distance*0.1f:3.1f);
+                if(disparityGpu.ok) disparityGpu.readback(disparity.surface,zip.w,zip.h);
                 const auto dm=(disparity.surface.size()==size_t(zip.w)*size_t(zip.h))
                     ?Disparity::measure(disparity.surface.data(),zip.w,zip.h,effShift,safeConv,disparity.surface.size())
                     :Disparity::DisparityMetrics{};

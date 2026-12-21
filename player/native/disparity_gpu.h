@@ -1,0 +1,645 @@
+#pragma once
+#include "common.h"
+#include "disparity.h"
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <vector>
+
+// Adreno 740 OpenGL ES 3.1 compute-shader port of Disparity::prepare().
+// Preserves exact math parity with disparity.h (despike3x3, BT.709 guidedRGB r=2,
+// chroma-aware 5-tap joint-bilateral snap, r=7 relief boost + smooth cubic S-curve,
+// power remap, and bidirectional Lipschitz slope bounds) while eliminating the
+// ~10.8 ms CPU pass and zero-copying guide/output textures directly on the GPU.
+struct DisparityGpu {
+    bool initialized=false;
+    bool ok=false;
+    int allocW=0,allocH=0;
+
+    GLuint pDespike=0;
+    GLuint pGuidedInit=0;
+    GLuint pBoxR2H4=0,pBoxR2V4=0;
+    GLuint pGuidedAB=0;
+    GLuint pBoxR2H2=0,pBoxR2V2=0;
+    GLuint pChromaDist=0,pChromaBlend=0,pChromaBilat=0;
+    GLuint pBox7H=0,pBox7V=0;
+    GLuint pReliefRemap=0;
+    GLuint pLipH=0,pLipV=0;
+
+    // SSBOs (allocated for allocW*allocH)
+    GLuint bRaw=0,bClean=0,bVec4=0,bVec4Tmp=0,bAB=0,bABTmp=0;
+    GLuint bDRD=0,bV=0,bBoxTmp=0,bUpper=0,bOut=0;
+
+    static GLuint compileCompute(const char* src,const char* name){
+        GLuint s=glCreateShader(GL_COMPUTE_SHADER);
+        glShaderSource(s,1,&src,nullptr);
+        glCompileShader(s);
+        GLint compiled=0;
+        glGetShaderiv(s,GL_COMPILE_STATUS,&compiled);
+        if(!compiled){
+            char info[2048]{};
+            glGetShaderInfoLog(s,sizeof(info),nullptr,info);
+            LOGE("DisparityGpu compile error (%s): %s",name,info);
+            glDeleteShader(s);
+            return 0;
+        }
+        GLuint p=glCreateProgram();
+        glAttachShader(p,s);
+        glLinkProgram(p);
+        glDeleteShader(s);
+        GLint linked=0;
+        glGetProgramiv(p,GL_LINK_STATUS,&linked);
+        if(!linked){
+            char info[2048]{};
+            glGetProgramInfoLog(p,sizeof(info),nullptr,info);
+            LOGE("DisparityGpu link error (%s): %s",name,info);
+            glDeleteProgram(p);
+            return 0;
+        }
+        return p;
+    }
+
+    static void allocBuf(GLuint& b,size_t bytes){
+        if(!b) glGenBuffers(1,&b);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER,b);
+        glBufferData(GL_SHADER_STORAGE_BUFFER,GLsizeiptr(bytes),nullptr,GL_DYNAMIC_COPY);
+    }
+
+    bool init(){
+        if(initialized) return ok;
+        initialized=true;
+        GLint maj=0,min=0;
+        glGetIntegerv(GL_MAJOR_VERSION,&maj);
+        glGetIntegerv(GL_MINOR_VERSION,&min);
+        if(maj<3||(maj==3&&min<1)){
+            LOGI("DisparityGpu skipped: GLES %d.%d < 3.1",maj,min);
+            return false;
+        }
+
+        // 1. despike3x3: raw(0) -> clean(1)
+        pDespike=compileCompute(R"glsl(#version 310 es
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+layout(std430,binding=0) readonly buffer InB { float rawD[]; };
+layout(std430,binding=1) writeonly buffer OutB { float outD[]; };
+uniform int uW,uH;
+void main(){
+    int x=int(gl_GlobalInvocationID.x);
+    int y=int(gl_GlobalInvocationID.y);
+    if(x>=uW||y>=uH) return;
+    int i=y*uW+x;
+    float v=rawD[i];
+    float q[8];
+    int n=0,farCnt=0;
+    if(y>0&&y<uH-1&&x>0&&x<uW-1){
+        q[0]=rawD[i-uW-1]; q[1]=rawD[i-uW]; q[2]=rawD[i-uW+1];
+        q[3]=rawD[i-1];                    q[4]=rawD[i+1];
+        q[5]=rawD[i+uW-1]; q[6]=rawD[i+uW]; q[7]=rawD[i+uW+1];
+        n=8;
+        for(int k=0;k<8;k++) farCnt+=int(abs(q[k]-v)>0.09);
+        if(farCnt<5){ outD[i]=v; return; }
+    }else{
+        for(int oy=-1;oy<=1;oy++){
+            int ny=y+oy;
+            if(ny<0||ny>=uH) continue;
+            for(int ox=-1;ox<=1;ox++){
+                if(ox==0&&oy==0) continue;
+                int nx=x+ox;
+                if(nx<0||nx>=uW) continue;
+                float nv=rawD[ny*uW+nx];
+                q[n++]=nv;
+                farCnt+=int(abs(nv-v)>0.09);
+            }
+        }
+        if(n<5||farCnt<n-3){ outD[i]=v; return; }
+    }
+    for(int k=1;k<n;k++){
+        float key=q[k];
+        int j=k-1;
+        while(j>=0&&q[j]>key){ q[j+1]=q[j]; j--; }
+        q[j+1]=key;
+    }
+    float med=q[n/2];
+    int nearCnt=0;
+    for(int k=0;k<n;k++) nearCnt+=int(abs(q[k]-med)<0.045);
+    outD[i]=(nearCnt>=max(4,n-3)&&abs(v-med)>0.09)?med:v;
+}
+)glsl","despike3x3");
+
+        // 2. guidedInit: clean(0) + guideTex -> vec4(L, p, L*L, L*p)(1)
+        pGuidedInit=compileCompute(R"glsl(#version 310 es
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+layout(std430,binding=0) readonly buffer InP { float pBuf[]; };
+layout(std430,binding=1) writeonly buffer OutV4 { vec4 v4[]; };
+uniform sampler2D uGuide;
+uniform int uW,uH;
+void main(){
+    int x=int(gl_GlobalInvocationID.x);
+    int y=int(gl_GlobalInvocationID.y);
+    if(x>=uW||y>=uH) return;
+    int i=y*uW+x;
+    vec3 rgb=texelFetch(uGuide,ivec2(x,y),0).rgb;
+    float L=dot(rgb,vec3(0.2126,0.7152,0.0722));
+    float p=pBuf[i];
+    v4[i]=vec4(L,p,L*L,L*p);
+}
+)glsl","guidedInit");
+
+        // 3a. boxMeanR2 Horizontal (vec4)
+        pBoxR2H4=compileCompute(R"glsl(#version 310 es
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+layout(std430,binding=0) readonly buffer InB { vec4 src[]; };
+layout(std430,binding=1) writeonly buffer OutB { vec4 dst[]; };
+uniform int uW,uH;
+void main(){
+    int x=int(gl_GlobalInvocationID.x);
+    int y=int(gl_GlobalInvocationID.y);
+    if(x>=uW||y>=uH) return;
+    int row=y*uW;
+    vec4 s=src[row+clamp(x-2,0,uW-1)]
+          +src[row+clamp(x-1,0,uW-1)]
+          +src[row+x]
+          +src[row+clamp(x+1,0,uW-1)]
+          +src[row+clamp(x+2,0,uW-1)];
+    dst[row+x]=s*0.2;
+}
+)glsl","boxR2H4");
+
+        // 3b. boxMeanR2 Vertical (vec4)
+        pBoxR2V4=compileCompute(R"glsl(#version 310 es
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+layout(std430,binding=0) readonly buffer InB { vec4 src[]; };
+layout(std430,binding=1) writeonly buffer OutB { vec4 dst[]; };
+uniform int uW,uH;
+void main(){
+    int x=int(gl_GlobalInvocationID.x);
+    int y=int(gl_GlobalInvocationID.y);
+    if(x>=uW||y>=uH) return;
+    vec4 s=src[clamp(y-2,0,uH-1)*uW+x]
+          +src[clamp(y-1,0,uH-1)*uW+x]
+          +src[y*uW+x]
+          +src[clamp(y+1,0,uH-1)*uW+x]
+          +src[clamp(y+2,0,uH-1)*uW+x];
+    dst[y*uW+x]=s*0.2;
+}
+)glsl","boxR2V4");
+
+        // 4. guidedAB: vec4(mL,mP,mLL,mLP)(0) -> vec2(a,b)(1)
+        pGuidedAB=compileCompute(R"glsl(#version 310 es
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+layout(std430,binding=0) readonly buffer InV4 { vec4 m[]; };
+layout(std430,binding=1) writeonly buffer OutAB { vec2 ab[]; };
+uniform int uW,uH;
+void main(){
+    int x=int(gl_GlobalInvocationID.x);
+    int y=int(gl_GlobalInvocationID.y);
+    if(x>=uW||y>=uH) return;
+    int i=y*uW+x;
+    vec4 v=m[i];
+    float mL=v.x, mP=v.y;
+    float varL=max(0.0,v.z-mL*mL);
+    float cov=v.w-mL*mP;
+    float a=cov/(varL+0.0010);
+    ab[i]=vec2(a,mP-a*mL);
+}
+)glsl","guidedAB");
+
+        // 5a. boxMeanR2 Horizontal (vec2)
+        pBoxR2H2=compileCompute(R"glsl(#version 310 es
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+layout(std430,binding=0) readonly buffer InB { vec2 src[]; };
+layout(std430,binding=1) writeonly buffer OutB { vec2 dst[]; };
+uniform int uW,uH;
+void main(){
+    int x=int(gl_GlobalInvocationID.x);
+    int y=int(gl_GlobalInvocationID.y);
+    if(x>=uW||y>=uH) return;
+    int row=y*uW;
+    vec2 s=src[row+clamp(x-2,0,uW-1)]
+          +src[row+clamp(x-1,0,uW-1)]
+          +src[row+x]
+          +src[row+clamp(x+1,0,uW-1)]
+          +src[row+clamp(x+2,0,uW-1)];
+    dst[row+x]=s*0.2;
+}
+)glsl","boxR2H2");
+
+        // 5b. boxMeanR2 Vertical (vec2)
+        pBoxR2V2=compileCompute(R"glsl(#version 310 es
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+layout(std430,binding=0) readonly buffer InB { vec2 src[]; };
+layout(std430,binding=1) writeonly buffer OutB { vec2 dst[]; };
+uniform int uW,uH;
+void main(){
+    int x=int(gl_GlobalInvocationID.x);
+    int y=int(gl_GlobalInvocationID.y);
+    if(x>=uW||y>=uH) return;
+    vec2 s=src[clamp(y-2,0,uH-1)*uW+x]
+          +src[clamp(y-1,0,uH-1)*uW+x]
+          +src[y*uW+x]
+          +src[clamp(y+1,0,uH-1)*uW+x]
+          +src[clamp(y+2,0,uH-1)*uW+x];
+    dst[y*uW+x]=s*0.2;
+}
+)glsl","boxR2V2");
+
+        // 6a. chromaDist: guideTex -> vec2(dR, dD)(0)
+        pChromaDist=compileCompute(R"glsl(#version 310 es
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+layout(std430,binding=0) writeonly buffer OutD { vec2 dRD[]; };
+uniform sampler2D uGuide;
+uniform int uW,uH;
+void main(){
+    int x=int(gl_GlobalInvocationID.x);
+    int y=int(gl_GlobalInvocationID.y);
+    if(x>=uW||y>=uH) return;
+    vec3 c=texelFetch(uGuide,ivec2(x,y),0).rgb;
+    float dR=0.0;
+    if(x+1<uW){
+        vec3 dr=c-texelFetch(uGuide,ivec2(x+1,y),0).rgb;
+        dR=dot(dr,dr);
+    }
+    vec3 dd=c-texelFetch(uGuide,ivec2(x,min(y+1,uH-1)),0).rgb;
+    float dD=dot(dd,dd);
+    dRD[y*uW+x]=vec2(dR,dD);
+}
+)glsl","chromaDist");
+
+        // 6b. chromaBlend: clean(0), mAB(1), dRD(2), guideTex -> vBuf(3)
+        pChromaBlend=compileCompute(R"glsl(#version 310 es
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+layout(std430,binding=0) readonly buffer InP { float pBuf[]; };
+layout(std430,binding=1) readonly buffer InAB { vec2 mAB[]; };
+layout(std430,binding=2) readonly buffer InD { vec2 dRD[]; };
+layout(std430,binding=3) writeonly buffer OutV { float vBuf[]; };
+uniform sampler2D uGuide;
+uniform int uW,uH;
+void main(){
+    int x=int(gl_GlobalInvocationID.x);
+    int y=int(gl_GlobalInvocationID.y);
+    if(x>=uW||y>=uH) return;
+    int i=y*uW+x;
+    vec3 rgb=texelFetch(uGuide,ivec2(x,y),0).rgb;
+    float L=dot(rgb,vec3(0.2126,0.7152,0.0722));
+    vec2 ab=mAB[i];
+    float g=clamp(ab.x*L+ab.y,0.0,1.0);
+    float dL=(x>0)?dRD[i-1].x:0.0;
+    float dR=dRD[i].x;
+    float dU=(y>0)?dRD[(y-1)*uW+x].y:0.0;
+    float dD=dRD[i].y;
+    float maxE=max(max(dL,dR),max(dU,dD));
+    float trust=clamp((maxE-0.035)*(1.0/0.12),0.0,1.0);
+    vBuf[i]=g+trust*(pBuf[i]-g);
+}
+)glsl","chromaBlend");
+
+        // 6c. chromaBilat: vBuf(0), dRD(1) -> refined(2)
+        pChromaBilat=compileCompute(R"glsl(#version 310 es
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+layout(std430,binding=0) readonly buffer InV { float vBuf[]; };
+layout(std430,binding=1) readonly buffer InD { vec2 dRD[]; };
+layout(std430,binding=2) writeonly buffer OutR { float outR[]; };
+uniform int uW,uH;
+float fastExpNeg(float x){
+    return 1.0/(1.0+x+0.5*x*x+0.166667*x*x*x);
+}
+void main(){
+    int x=int(gl_GlobalInvocationID.x);
+    int y=int(gl_GlobalInvocationID.y);
+    if(x>=uW||y>=uH) return;
+    int row=y*uW;
+    int i=row+x;
+    int xl=row+max(0,x-1);
+    int xr=row+min(uW-1,x+1);
+    int yu=max(0,y-1)*uW;
+    int yd=min(uH-1,y+1)*uW;
+    float dL=(x>0)?dRD[i-1].x:0.0;
+    float dR=dRD[i].x;
+    float dU=(y>0)?dRD[yu+x].y:0.0;
+    float dD=dRD[i].y;
+    float wL=fastExpNeg(dL*28.0);
+    float wR=fastExpNeg(dR*28.0);
+    float wU=fastExpNeg(dU*28.0)*0.7;
+    float wD=fastExpNeg(dD*28.0)*0.7;
+    float num=vBuf[i]+wL*vBuf[xl]+wR*vBuf[xr]+wU*vBuf[yu+x]+wD*vBuf[yd+x];
+    float den=1.0+wL+wR+wU+wD;
+    outR[i]=clamp(num/den,0.0,1.0);
+}
+)glsl","chromaBilat");
+
+        // 7a. boxMean r=7 Horizontal
+        pBox7H=compileCompute(R"glsl(#version 310 es
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+layout(std430,binding=0) readonly buffer InB { float src[]; };
+layout(std430,binding=1) writeonly buffer OutB { float dst[]; };
+uniform int uW,uH;
+void main(){
+    int x=int(gl_GlobalInvocationID.x);
+    int y=int(gl_GlobalInvocationID.y);
+    if(x>=uW||y>=uH) return;
+    int row=y*uW;
+    float s=0.0;
+    for(int k=-7;k<=7;k++) s+=src[row+clamp(x+k,0,uW-1)];
+    dst[row+x]=s*(1.0/15.0);
+}
+)glsl","box7H");
+
+        // 7b. boxMean r=7 Vertical
+        pBox7V=compileCompute(R"glsl(#version 310 es
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+layout(std430,binding=0) readonly buffer InB { float src[]; };
+layout(std430,binding=1) writeonly buffer OutB { float dst[]; };
+uniform int uW,uH;
+void main(){
+    int x=int(gl_GlobalInvocationID.x);
+    int y=int(gl_GlobalInvocationID.y);
+    if(x>=uW||y>=uH) return;
+    float s=0.0;
+    for(int k=-7;k<=7;k++) s+=src[clamp(y+k,0,uH-1)*uW+x];
+    dst[y*uW+x]=s*(1.0/15.0);
+}
+)glsl","box7V");
+
+        // 8. relief + smooth cubic S-curve + remap + clamp -> upper(2), surf(3)
+        pReliefRemap=compileCompute(R"glsl(#version 310 es
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+layout(std430,binding=0) readonly buffer InS { float src[]; };
+layout(std430,binding=1) readonly buffer InM { float mean7[]; };
+layout(std430,binding=2) writeonly buffer OutU { float upperB[]; };
+layout(std430,binding=3) writeonly buffer OutD { float surfB[]; };
+uniform int uW,uH;
+uniform float uHalfLimit;
+void main(){
+    int x=int(gl_GlobalInvocationID.x);
+    int y=int(gl_GlobalInvocationID.y);
+    if(x>=uW||y>=uH) return;
+    int i=y*uW+x;
+    float v=src[i];
+    float r=clamp(v+0.24*(v-mean7[i]),0.0,1.0);
+    float c=r-0.5;
+    r=clamp(r+0.35*c*(0.25-c*c),0.0,1.0);
+    float d=0.5+0.5*pow(r,1.30);
+    d=clamp(d,0.5-uHalfLimit,0.5+uHalfLimit);
+    upperB[i]=d;
+    surfB[i]=d;
+}
+)glsl","reliefRemap");
+
+        // 9a. Lipschitz Horizontal (1 thread per row y)
+        pLipH=compileCompute(R"glsl(#version 310 es
+layout(local_size_x=64,local_size_y=1,local_size_z=1) in;
+layout(std430,binding=0) buffer UpperB { float upperB[]; };
+layout(std430,binding=1) buffer SurfB { float surfB[]; };
+uniform int uW,uH;
+uniform float uDx;
+void main(){
+    int y=int(gl_GlobalInvocationID.x);
+    if(y>=uH) return;
+    int row=y*uW;
+    float u=upperB[row];
+    float s=surfB[row];
+    for(int x=1;x<uW;x++){
+        u=max(upperB[row+x],u-uDx);
+        s=min(surfB[row+x],s+uDx);
+        upperB[row+x]=u;
+        surfB[row+x]=s;
+    }
+    u=upperB[row+uW-1];
+    s=surfB[row+uW-1];
+    for(int x=uW-2;x>=0;x--){
+        u=max(upperB[row+x],u-uDx);
+        s=min(surfB[row+x],s+uDx);
+        upperB[row+x]=u;
+        surfB[row+x]=s;
+    }
+}
+)glsl","lipH");
+
+        // 9b. Lipschitz Vertical + Combine -> bOut (copied GPU->GPU to GL_R16F via PBO)
+        pLipV=compileCompute(R"glsl(#version 310 es
+layout(local_size_x=64,local_size_y=1,local_size_z=1) in;
+layout(std430,binding=0) buffer UpperB { float upperB[]; };
+layout(std430,binding=1) buffer SurfB { float surfB[]; };
+uniform int uW,uH;
+uniform float uDx,uDy;
+void main(){
+    int x=int(gl_GlobalInvocationID.x);
+    if(x>=uW) return;
+    float u=upperB[x];
+    float s=surfB[x];
+    for(int y=1;y<uH;y++){
+        int i=y*uW+x;
+        u=max(upperB[i],u-uDy);
+        s=min(surfB[i],s+uDy);
+        upperB[i]=u;
+        surfB[i]=s;
+    }
+    u=upperB[(uH-1)*uW+x];
+    s=surfB[(uH-1)*uW+x];
+    float room=uDx*float(min(x,uW-1-x));
+    float val=clamp(0.55*u+0.45*s,0.5-room,0.5+room);
+    surfB[(uH-1)*uW+x]=val;
+    for(int y=uH-2;y>=0;y--){
+        int i=y*uW+x;
+        u=max(upperB[i],u-uDy);
+        s=min(surfB[i],s+uDy);
+        upperB[i]=u;
+        val=clamp(0.55*u+0.45*s,0.5-room,0.5+room);
+        surfB[i]=val;
+    }
+}
+)glsl","lipV");
+
+        ok = pDespike && pGuidedInit && pBoxR2H4 && pBoxR2V4 && pGuidedAB
+          && pBoxR2H2 && pBoxR2V2 && pChromaDist && pChromaBlend && pChromaBilat
+          && pBox7H && pBox7V && pReliefRemap && pLipH && pLipV;
+        LOGI("DisparityGpu init %s (GLES %d.%d)",ok?"OK":"FAILED",maj,min);
+        return ok;
+    }
+
+    void ensureSize(int w,int h){
+        if(w==allocW&&h==allocH) return;
+        allocW=w; allocH=h;
+        const size_t n=size_t(w)*size_t(h);
+        allocBuf(bRaw,n*sizeof(float));
+        allocBuf(bClean,n*sizeof(float));
+        allocBuf(bVec4,n*4*sizeof(float));
+        allocBuf(bVec4Tmp,n*4*sizeof(float));
+        allocBuf(bAB,n*2*sizeof(float));
+        allocBuf(bABTmp,n*2*sizeof(float));
+        allocBuf(bDRD,n*2*sizeof(float));
+        allocBuf(bV,n*sizeof(float));
+        allocBuf(bBoxTmp,n*sizeof(float));
+        allocBuf(bUpper,n*sizeof(float));
+        allocBuf(bOut,n*sizeof(float));
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER,0);
+    }
+
+    bool run(const float* rawDepth,GLuint guideTex,GLuint outDepthTex,int w,int h,float shift,float aspect){
+        if(!init()||!rawDepth||w<=0||h<=0||shift<=0.f) return false;
+        if(!std::isfinite(aspect)||aspect<=0.f) aspect=float(w)/float(std::max(1,h));
+        ensureSize(w,h);
+        const GLuint gx=(GLuint(w)+7u)/8u;
+        const GLuint gy=(GLuint(h)+7u)/8u;
+        const GLuint gh=(GLuint(h)+63u)/64u;
+        const GLuint gw=(GLuint(w)+63u)/64u;
+
+        // Upload raw depth (single small transfer; guide & output stay on GPU!)
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER,bRaw);
+        glBufferSubData(GL_SHADER_STORAGE_BUFFER,0,GLsizeiptr(size_t(w)*size_t(h)*sizeof(float)),rawDepth);
+
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D,guideTex);
+
+        auto setWH=[&](GLuint p){
+            glUseProgram(p);
+            glUniform1i(glGetUniformLocation(p,"uW"),w);
+            glUniform1i(glGetUniformLocation(p,"uH"),h);
+        };
+        auto setGuide=[&](GLuint p){
+            glUniform1i(glGetUniformLocation(p,"uGuide"),0);
+        };
+
+        // 1. despike3x3
+        setWH(pDespike);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bRaw);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bClean);
+        glDispatchCompute(gx,gy,1);
+        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+
+        // 2. guidedInit
+        setWH(pGuidedInit); setGuide(pGuidedInit);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bClean);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bVec4);
+        glDispatchCompute(gx,gy,1);
+        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+
+        // 3. boxMeanR2 (vec4)
+        setWH(pBoxR2H4);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bVec4);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bVec4Tmp);
+        glDispatchCompute(gx,gy,1);
+        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+
+        setWH(pBoxR2V4);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bVec4Tmp);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bVec4);
+        glDispatchCompute(gx,gy,1);
+        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+
+        // 4. guidedAB
+        setWH(pGuidedAB);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bVec4);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bAB);
+        glDispatchCompute(gx,gy,1);
+        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+
+        // 5. boxMeanR2 (vec2)
+        setWH(pBoxR2H2);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bAB);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bABTmp);
+        glDispatchCompute(gx,gy,1);
+        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+
+        setWH(pBoxR2V2);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bABTmp);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bAB);
+        glDispatchCompute(gx,gy,1);
+        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+
+        // 6a. chromaDist
+        setWH(pChromaDist); setGuide(pChromaDist);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bDRD);
+        glDispatchCompute(gx,gy,1);
+        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+
+        // 6b. chromaBlend
+        setWH(pChromaBlend); setGuide(pChromaBlend);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bClean);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bAB);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,2,bDRD);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,3,bV);
+        glDispatchCompute(gx,gy,1);
+        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+
+        // 6c. chromaBilat -> bClean (reused as refined source)
+        setWH(pChromaBilat);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bV);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bDRD);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,2,bClean);
+        glDispatchCompute(gx,gy,1);
+        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+
+        // 7. boxMean r=7 -> bBoxTmp -> bUpper (mean7)
+        setWH(pBox7H);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bClean);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bBoxTmp);
+        glDispatchCompute(gx,gy,1);
+        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+
+        setWH(pBox7V);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bBoxTmp);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bUpper);
+        glDispatchCompute(gx,gy,1);
+        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+
+        // 8. relief + S-curve + remap + clamp -> bV (upper), bOut (surf)
+        const float dx=std::min(.28f,28.f*shift)/(shift*w);
+        const float dy=std::min(.34f,34.f*shift)/(shift*h*aspect);
+        const float halfLimit=std::min(.5f,.045f/std::max(shift,1.e-6f));
+
+        setWH(pReliefRemap);
+        glUniform1f(glGetUniformLocation(pReliefRemap,"uHalfLimit"),halfLimit);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bClean);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bUpper);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,2,bV);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,3,bOut);
+        glDispatchCompute(gx,gy,1);
+        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+
+        // 9a. Lipschitz Horizontal (1 thread per row)
+        setWH(pLipH);
+        glUniform1f(glGetUniformLocation(pLipH,"uDx"),dx);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bV);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bOut);
+        glDispatchCompute(gh,1,1);
+        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+
+        // 9b. Lipschitz Vertical + Combine + imageStore to zip.depth (GL_R16F)
+        setWH(pLipV);
+        glUniform1f(glGetUniformLocation(pLipV,"uDx"),dx);
+        glUniform1f(glGetUniformLocation(pLipV,"uDy"),dy);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bV);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bOut);
+        glDispatchCompute(gw,1,1);
+        glMemoryBarrier(GL_PIXEL_BUFFER_BARRIER_BIT|GL_SHADER_STORAGE_BARRIER_BIT);
+
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER,0);
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER,bOut);
+        glBindTexture(GL_TEXTURE_2D,outDepthTex);
+        glTexSubImage2D(GL_TEXTURE_2D,0,0,0,w,h,GL_RED,GL_FLOAT,nullptr);
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER,0);
+        return true;
+    }
+
+    // Optional low-frequency telemetry readback (called once every 3s for stats log).
+    bool readback(std::vector<float>& dst,int w,int h){
+        if(!ok||!bOut||w!=allocW||h!=allocH) return false;
+        const size_t n=size_t(w)*size_t(h);
+        dst.resize(n);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER,bOut);
+        void* ptr=glMapBufferRange(GL_SHADER_STORAGE_BUFFER,0,GLsizeiptr(n*sizeof(float)),GL_MAP_READ_BIT);
+        if(!ptr){ glBindBuffer(GL_SHADER_STORAGE_BUFFER,0); return false; }
+        std::memcpy(dst.data(),ptr,n*sizeof(float));
+        glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER,0);
+        return true;
+    }
+
+    ~DisparityGpu(){
+        GLuint progs[]={pDespike,pGuidedInit,pBoxR2H4,pBoxR2V4,pGuidedAB,pBoxR2H2,pBoxR2V2,
+                        pChromaDist,pChromaBlend,pChromaBilat,pBox7H,pBox7V,pReliefRemap,pLipH,pLipV};
+        for(GLuint p:progs) if(p) glDeleteProgram(p);
+        GLuint bufs[]={bRaw,bClean,bVec4,bVec4Tmp,bAB,bABTmp,bDRD,bV,bBoxTmp,bUpper,bOut};
+        for(GLuint b:bufs) if(b) glDeleteBuffers(1,&b);
+    }
+};
