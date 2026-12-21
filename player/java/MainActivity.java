@@ -122,14 +122,13 @@ public final class MainActivity extends Activity {
         if(mode!=384&&mode!=512)mode=320;
         strength=savedStrength=Math.min(3,Math.max(1,library.prefs.getInt("level",2)));
         virtualTenths=library.prefs.getInt("virtualTenths",0);
-        // The motion path is now guarded by the GPU capability check in the
-        // native worker. Enable it for existing installs once so the setting
-        // reflects the shipped renderer instead of silently staying off.
-        if(!library.prefs.getBoolean("interpolationDefaultV2",false)){
-            interpolationEnabled=true;
-            library.prefs.edit().putBoolean("interpolation",true)
-                .putBoolean("interpolationDefaultV2",true).apply();
-        }else interpolationEnabled=library.prefs.getBoolean("interpolation",true);
+        // Default motion interpolation OFF so 384/512 depth budgets go to real
+        // inference frames instead of heavy optical-flow overhead.
+        if(!library.prefs.getBoolean("interpolationDefaultV3",false)){
+            interpolationEnabled=false;
+            library.prefs.edit().putBoolean("interpolation",false)
+                .putBoolean("interpolationDefaultV3",true).apply();
+        }else interpolationEnabled=library.prefs.getBoolean("interpolation",false);
         spaceDepth=Math.max(75,Math.min(135,library.prefs.getInt("spaceDepth",100)));
         if(getIntent().hasExtra("interpolation"))
             interpolationEnabled=getIntent().getBooleanExtra("interpolation",interpolationEnabled);
@@ -346,6 +345,15 @@ public final class MainActivity extends Activity {
                 }
                 if(action==Cinema.MAP){setInspection((inspection+1)%3);return;}
                 if(action>=Cinema.INSPECT && action<Cinema.INSPECT+3){setInspection(action-Cinema.INSPECT);return;}
+                if(action==Cinema.INTERPOLATE || action==Cinema.INTERPOLATE+1){
+                    if(!interpolationAvailable){message("当前设备不支持插帧");reveal(5500);return;}
+                    interpolationEnabled=(action==Cinema.INTERPOLATE+1);
+                    if(!muted)library.prefs.edit().putBoolean("interpolation",interpolationEnabled).apply();
+                    applyInterpolation();
+                    Log.i(TAG,"INTERPOLATE menu enabled="+interpolationEnabled);
+                    message(interpolationEnabled?"插帧已开启":"插帧已关闭");
+                    reveal(5500);return;
+                }
                 if(action>=Cinema.SPACE_DEPTH && action<Cinema.SPACE_DEPTH+4){
                     int[] values={75,100,125,135};
                     spaceDepth=values[action-Cinema.SPACE_DEPTH];

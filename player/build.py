@@ -18,6 +18,7 @@ JAVA=T/"jdk/jdk-17.0.21.1+2/bin"
 JAR=T/"sdk/android-35/android.jar"
 NDK=BENCH/".tools/android-ndk-r29/toolchains/llvm/prebuilt/windows-x86_64/bin"
 NCNN=BENCH/".tools/ncnn-20261020-android-vulkan-shared/arm64-v8a"
+QAIRT=ROOT.parent.parent/"qairt/2.53.0.261127"
 XR=T/"xr"
 VLC=T/"vlc"
 BUILD=ROOT/"build"
@@ -50,7 +51,7 @@ def native():
         "-fPIC","-shared","-static-libstdc++","-Wl,--exclude-libs,ALL",
         "-ffunction-sections","-fdata-sections","-Wl,--gc-sections","-Wl,--no-undefined",
         "-Wl,-z,max-page-size=16384","-Wl,-soname,libpilivr.so",
-        "-I"+str(NCNN/"include/ncnn"),"-L"+str(NCNN/"lib"),
+        "-I"+str(NCNN/"include/ncnn"),"-I"+str(QAIRT/"include/QNN"),"-L"+str(NCNN/"lib"),
         "-I"+str(XR/"prefab/modules/headers/include"),"-L"+str(XR/"jni/arm64-v8a"),
         ROOT/"native/player.cpp","-lncnn","-lopenxr_loader","-landroid","-llog","-ldl","-lEGL","-lGLESv3","-ljnigraphics","-o",out)
     run(NDK/"llvm-strip.exe","--strip-unneeded",out)
@@ -128,7 +129,15 @@ def build(tmp):
         raise ValueError("All ZipDepth input graphs must share identical weights")
     with zipfile.ZipFile(unsigned,"a",zipfile.ZIP_DEFLATED,compresslevel=2) as z:
         z.write(dex,"classes.dex")
-        for lib in [so,NCNN/"lib/libncnn.so",XR/"jni/arm64-v8a/libopenxr_loader.so",*sorted((VLC/"jni/arm64-v8a").glob("*.so"))]:
+        qnn_libs=[
+            QAIRT/"lib/aarch64-android/libQnnHtp.so",
+            QAIRT/"lib/aarch64-android/libQnnHtpV69Stub.so",
+            QAIRT/"lib/aarch64-android/libQnnHtpV69CalculatorStub.so",
+            QAIRT/"lib/aarch64-android/libQnnSystem.so",
+            QAIRT/"lib/hexagon-v69/unsigned/libQnnHtpV69Skel.so",
+            QAIRT/"lib/hexagon-v69/unsigned/libCalculator_skel.so",
+        ]
+        for lib in [so,NCNN/"lib/libncnn.so",XR/"jni/arm64-v8a/libopenxr_loader.so",*sorted((VLC/"jni/arm64-v8a").glob("*.so")),*qnn_libs]:
             z.write(lib,"lib/arm64-v8a/"+lib.name)
         z.write(weights[0],"assets/zip.bin",zipfile.ZIP_STORED)
         z.writestr("assets/zip_model.txt",MODEL_VARIANT+"\n")
@@ -136,6 +145,8 @@ def build(tmp):
             z.write(CACHE/f"zip_{w}.ncnn.param",f"assets/zip_{w}.param",zipfile.ZIP_STORED)
         z.write(demo(),"assets/demo.mp4",zipfile.ZIP_STORED)
         z.write(ROOT/"assets/dusk-lake.png","assets/dusk-lake.png",zipfile.ZIP_STORED)
+        for qf in sorted((ROOT/"assets/qnn").glob("*.bin")):
+            z.write(qf,"assets/qnn/"+qf.name,zipfile.ZIP_STORED)
         for f in sorted((ROOT/"assets/samples").glob("*.jpg")):
             z.write(f,"assets/samples/"+f.name,zipfile.ZIP_STORED)
         for f in (ROOT/"notices").glob("*.txt"):

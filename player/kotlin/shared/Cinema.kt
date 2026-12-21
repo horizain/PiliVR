@@ -10,7 +10,8 @@ data class NowPlaying(val title:String, val elapsed:Long, val duration:Long, val
                       val ended:Boolean, val seeking:Boolean, val message:String, val depth:Int,
                       val strength:Int, val inspection:Int, val screen:Int, val hz:Int,
                       val sourceW:Int,val sourceH:Int, val expanded:Boolean,val focus:Int=0,
-                      val screenWidth:Int=52,val screenDistance:Int=31,val spaceDepth:Int=100)
+                      val screenWidth:Int=52,val screenDistance:Int=31,val spaceDepth:Int=100,
+                      val interpolate:Boolean=true)
 
 object Cinema {
     const val PLAY=5
@@ -25,18 +26,20 @@ object Cinema {
     const val INSPECT=130
     const val MAP=140
     const val SPACE_DEPTH=150
+    const val INTERPOLATE=160
     const val REWIND=141
     const val FORWARD=142
     const val L=285
     const val R=1251
     val levels=listOf("2D","轻微","标准","增强")
     val inspection=listOf("关闭","并排","画中画")
+    val interpLabels=listOf("关闭","开启")
     val depths=listOf(320,384,512)
     fun draw(c:Surface2D,state:NowPlaying):IntArray = PlayPanel(c,state).render()
     /** Directional navigation moves focus only. A/X activates the focused action. */
     @JvmStatic fun navigate(open:Boolean,current:Int,key:Int,strength:Int):Int {
         val rows=if(open)listOf(listOf(OPTIONS,HIDE),List(4){STRENGTH+it},depths,
-            List(3){INSPECT+it},listOf(SCREEN,CALIBRATE))
+            List(3){INSPECT+it},listOf(INTERPOLATE,INTERPOLATE+1),listOf(SCREEN,CALIBRATE))
             else listOf(listOf(MENU,REWIND,PLAY,FORWARD,FLAT,MAP,OPTIONS))
         val i=rows.indexOfFirst {current in it}
         if(i<0)return if(open) STRENGTH+strength.coerceIn(0,3) else PLAY
@@ -150,15 +153,15 @@ private class PlayPanel(val c:Surface2D,val s:NowPlaying) {
         }
     }
     private fun row(y:Int,title:String,icon:Icon,labels:List<String>,index:Int,actions:List<Int>){
-        c.icon(icon,315,y,34,label)
-        c.text(title,353f,y+10f,30,white,true)
-        val rail=Box(554,y-42,701,84)
+        c.icon(icon,315,y,32,label)
+        c.text(title,353f,y+10f,29,white,true)
+        val rail=Box(554,y-34,701,68)
         val w=(rail.w-12)/labels.size
         labels.forEachIndexed{i,v->
-            val cell=Box(rail.x+6+i*w,rail.y+6,w,72)
+            val cell=Box(rail.x+6+i*w,rail.y+5,w,58)
             val selected=i==index
             if(selected)c.veil(cell.copy(x=cell.x+6,w=cell.w-12),true,y)
-            mid(v,cell.cx,y,29,if(selected)white else 0xddffffff.toInt(),selected)
+            mid(v,cell.cx,y,27,if(selected)white else 0xddffffff.toInt(),selected)
             hit(actions[i],cell)
         }
     }
@@ -169,11 +172,12 @@ private class PlayPanel(val c:Surface2D,val s:NowPlaying) {
         c.text("播放设置",361f,118f,41,white,true)
         c.text("单眼 ${s.screen}    ·    ${s.hz} Hz",857f,113f,25,label,false)
         pict(Cinema.HIDE,Icon.CLOSE,1230,104,36,label,74)
-        for(yy in listOf(153,261,368))c.fill(Box(284,yy,968,1),0,0x22e7edf2)
-        row(209,"立体强度",Icon.EYE,Cinema.levels,s.strength,List(4){Cinema.STRENGTH+it})
-        row(315,"估深分辨率",Icon.LAYERS,Cinema.depths.map{it.toString()},Cinema.depths.indexOf(s.depth),Cinema.depths)
-        row(421,"深度图",Icon.DEPTH,Cinema.inspection,s.inspection,List(3){Cinema.INSPECT+it})
-        c.fill(Box(284,477,968,1),0,0x22e7edf2)
+        for(yy in listOf(148,230,312,394))c.fill(Box(284,yy,968,1),0,0x22e7edf2)
+        row(189,"立体强度",Icon.EYE,Cinema.levels,s.strength,List(4){Cinema.STRENGTH+it})
+        row(271,"估深分辨率",Icon.LAYERS,Cinema.depths.map{it.toString()},Cinema.depths.indexOf(s.depth),Cinema.depths)
+        row(353,"深度图",Icon.DEPTH,Cinema.inspection,s.inspection,List(3){Cinema.INSPECT+it})
+        row(435,"运动插帧",Icon.LAYERS,Cinema.interpLabels,if(s.interpolate)1 else 0,listOf(Cinema.INTERPOLATE,Cinema.INTERPOLATE+1))
+        c.fill(Box(284,476,968,1),0,0x22e7edf2)
         for(i in 0..1){
             val b=Box(278+i*504,505,475,83)
             c.veil(b.inset(3))
