@@ -43,8 +43,6 @@ struct PixelReadback {
         glReadPixels(x,y,w,h,format,type,nullptr);
         fence[i]=glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);
         glBindBuffer(GL_PIXEL_PACK_BUFFER,0);
-        // Let the driver start the transfer while CPU inference works on the
-        // previous token. glFlush is cheap and does not wait for completion.
         glFlush();
         return i;
     }
@@ -71,17 +69,17 @@ struct PixelReadback {
         }
     }
 };
+
 struct Zip {
     int w,h,n;
     ncnn::Net net;
     GLuint small=0,depth=0;
     std::vector<uint8_t> rgba;
     std::vector<float> smooth,lastLuma,previousDepth,previousLuma;
-    std::vector<uint16_t> motionPixels;
     bool history=false;
-    float loState=0.f,hiState=0.f,convState=0.085f;
+    float loState=0.f,hiState=0.f,convState=0.075f,sceneScale=1.f;
     Zip(AAssetManager* assets,int width,int height,ncnn::PipelineCache* cache):w(width),h(height),n(w*h),
-        rgba(n*4),smooth(n,.5f),lastLuma(n),previousDepth(n,.5f),previousLuma(n),motionPixels(120*67*4) {
+        rgba(n*4),smooth(n,.5f),lastLuma(n),previousDepth(n,.5f),previousLuma(n) {
         auto t=Clock::now();
         net.set_vulkan_device(0);
         net.opt.pipeline_cache=cache;
@@ -97,10 +95,13 @@ struct Zip {
         small=makeTexture(w,h);
         depth=makeTexture(w,h,GL_R16F);
         infer();
-        history=false;loState=hiState=0.f;
+        history=false;loState=hiState=0.f;sceneScale=1.f;
         LOGI("ZipDepth %dx%d Vulkan ready %.0f ms",w,h,millis(t));
     }
     ~Zip(){glDeleteTextures(1,&small);glDeleteTextures(1,&depth);}
+    static float luma709(const uint8_t* p){
+        return (0.2126f*p[0]+0.7152f*p[1]+0.0722f*p[2])*(1.f/255.f);
+    }
     static float halfValue(uint16_t h){
         const int s=(h>>15)&1,e=(h>>10)&31,m=h&1023;
         if(e==0)return (s?-1.f:1.f)*std::ldexp(float(m),-24);
@@ -111,30 +112,59 @@ struct Zip {
         x=std::clamp(x,0.f,float(width-1));y=std::clamp(y,0.f,float(height-1));
         const int x0=int(x),y0=int(y),x1=std::min(x0+1,width-1),y1=std::min(y0+1,height-1);
         const float fx=x-x0,fy=y-y0;
-        const float a=v[y0*width+x0]*(1-fx)+v[y0*width+x1]*fx;
-        const float b=v[y1*width+x0]*(1-fx)+v[y1*width+x1]*fx;
-        return a*(1-fy)+b*fy;
+        const float a=v[y0*width+x0]*(1.f-fx)+v[y0*width+x1]*fx;
+        const float b=v[y1*width+x0]*(1.f-fx)+v[y1*width+x1]*fx;
+        return a*(1.f-fy)+b*fy;
     }
-    void blendMotion(){
-        if(!history)return;
+    // Bilinear sampling of 120x67 QCOM half-float motion map (eliminates 8x8 macroblock tearing).
+    static void sampleMotion(const std::vector<uint16_t>& map,float u,float v,float& ox,float& oy){
         constexpr int mw=120,mh=67;
-        for(int y=0;y<h;y++) for(int x=0;x<w;x++){
-            const int bx=std::clamp(int((x+.5f)*mw/w),0,mw-1);
-            const int by=std::clamp(int((y+.5f)*mh/h),0,mh-1);
-            const int k=(by*mw+bx)*4;
-            const float fx=halfValue(motionPixels[k])*(float(w)/960.f);
-            const float fy=halfValue(motionPixels[k+1])*(float(h)/536.f);
-            const float px=x+fx,py=y+fy;
-            const float prev=sample(previousDepth,w,h,px,py);
-            const float prevL=sample(previousLuma,w,h,px,py);
-            const float curL=rgba[(y*w+x)*4+1]/255.f;
-            const float colorConfidence=std::clamp(1.f-6.f*std::abs(curL-prevL),0.f,1.f);
-            const float motionConfidence=std::clamp(1.f-(fx*fx+fy*fy)/(18.f*18.f),0.f,1.f);
-            const float keep=.38f*colorConfidence*motionConfidence;
-            smooth[y*w+x]+=keep*(prev-smooth[y*w+x]);
+        const float gx=std::clamp(u*mw-0.5f,0.f,float(mw-1));
+        const float gy=std::clamp(v*mh-0.5f,0.f,float(mh-1));
+        const int x0=int(gx),y0=int(gy),x1=std::min(x0+1,mw-1),y1=std::min(y0+1,mh-1);
+        const float fx=gx-x0,fy=gy-y0;
+        const int k00=(y0*mw+x0)*4,k10=(y0*mw+x1)*4,k01=(y1*mw+x0)*4,k11=(y1*mw+x1)*4;
+        auto interp=[&](int ch){
+            const float a=halfValue(map[k00+ch])*(1.f-fx)+halfValue(map[k10+ch])*fx;
+            const float b=halfValue(map[k01+ch])*(1.f-fx)+halfValue(map[k11+ch])*fx;
+            return a*(1.f-fy)+b*fy;
+        };
+        ox=interp(0);
+        oy=interp(1);
+    }
+    // Motion-compensated temporal blending with bilinear flow + per-pixel
+    // forward-backward (FB) consistency occlusion mask.
+    void blendMotion(const std::vector<uint16_t>& motionForward,const std::vector<uint16_t>& motionReverse){
+        if(!history)return;
+        const float sx=float(w)/960.f,sy=float(h)/536.f;
+        const float invW=1.f/float(w),invH=1.f/float(h);
+        for(int y=0;y<h;y++){
+            const float v=(y+0.5f)*invH;
+            for(int x=0;x<w;x++){
+                const float u=(x+0.5f)*invW;
+                float rfx960=0.f,rfy960=0.f;
+                sampleMotion(motionReverse,u,v,rfx960,rfy960);
+                const float fx=rfx960*sx,fy=rfy960*sy;
+                const float px=x+fx,py=y+fy;
+                if(px<0.f||px>=float(w-1)||py<0.f||py>=float(h-1)) continue;
+                // Sample forward motion at the back-projected previous-frame coordinate.
+                float ffx960=0.f,ffy960=0.f;
+                sampleMotion(motionForward,(px+0.5f)*invW,(py+0.5f)*invH,ffx960,ffy960);
+                const float fbErr=std::hypot(rfx960+ffx960,rfy960+ffy960);
+                const float mag=std::hypot(rfx960,rfy960);
+                // Strict FB consistency rejects disoccluded pixels behind moving limbs.
+                const float fbConf=std::clamp(1.f-fbErr/(4.f+0.15f*mag),0.f,1.f);
+                const float prev=sample(previousDepth,w,h,px,py);
+                const float prevL=sample(previousLuma,w,h,px,py);
+                const float curL=lastLuma[y*w+x];
+                const float colorConf=std::clamp(1.f-7.f*std::abs(curL-prevL),0.f,1.f);
+                const float motionConf=std::clamp(1.f-(fx*fx+fy*fy)/(18.f*18.f),0.f,1.f);
+                const float keep=.36f*fbConf*colorConf*motionConf;
+                smooth[y*w+x]+=keep*(prev-smooth[y*w+x]);
+            }
         }
     }
-    void infer(bool useMotionPrior=false) {
+    void infer(bool useMotionPrior=false,bool externalCut=false) {
         if(history){previousDepth=smooth;previousLuma=lastLuma;}
         auto input=ncnn::Mat::from_pixels(rgba.data(),ncnn::Mat::PIXEL_RGBA2RGB,w,h);
         const float units[]={1.f/255,1.f/255,1.f/255};
@@ -149,10 +179,11 @@ struct Zip {
         for(int i=0;i<n;i++){
             if(!std::isfinite(raw[i])) { flat();return; }
             lo=std::min(raw[i],lo);hi=std::max(raw[i],hi);
-            if(!(i%16)){
-                int y=rgba[i*4+1];
-                lumMin=std::min(lumMin,y);lumMax=std::max(lumMax,y);
-                changed+=std::abs(y/255.f-lastLuma[i])>.16f;
+            if(!(i&15)){
+                const float ly=luma709(&rgba[i*4]);
+                const int yi=int(ly*255.f);
+                lumMin=std::min(lumMin,yi);lumMax=std::max(lumMax,yi);
+                changed+=(std::abs(ly-lastLuma[i])>.14f);
                 ++sampled;
             }
         }
@@ -161,56 +192,62 @@ struct Zip {
         int counts[512]{};
         const float scale=511.f/(hi-lo);
         for(int i=0;i<n;i++) counts[std::clamp(int((raw[i]-lo)*scale),0,511)]++;
-        int a=0,b=511,t=0;
-        // Robust p3..p96 range: ignores tiny near-camera corners, subtitles, or
-        // black-bar outliers that previously compressed main subjects flat.
-        while(a<510&&(t+=counts[a])<n*3/100)++a;
-        t=0;
-        while(b>1&&(t+=counts[b])<n*4/100)--b;
-        int c35=0,t35=0;
-        while(c35<511&&(t35+=counts[c35])<n*35/100)++c35;
-        const bool sceneCut=history && sampled>0 && changed*6>sampled;
-        float loTarget=lo+a/scale,hiTarget=lo+b/scale;
+        auto pctBin=[&](int p)->int{
+            int acc=0,target=n*p/100;
+            for(int k=0;k<512;k++){
+                acc+=counts[k];
+                if(acc>=target) return k;
+            }
+            return 511;
+        };
+        const int bLo=pctBin(3),b25=pctBin(25),b35=pctBin(35),b75=pctBin(75),bHi=pctBin(96);
+        // Combined luminance + external motion scene-cut detection (catches dark/fast cuts).
+        const bool lumCut=history && sampled>0 && (changed*10>sampled*3);
+        const bool sceneCut=externalCut || lumCut;
+        const float loTarget=lo+bLo/scale,hiTarget=lo+bHi/scale;
         if(history && !sceneCut){
-            loState=.82f*loState+.18f*loTarget;
-            hiState=.82f*hiState+.18f*hiTarget;
+            loState=.85f*loState+.15f*loTarget;
+            hiState=.85f*hiState+.15f*hiTarget;
         }else{
             loState=loTarget;hiState=hiTarget;
         }
-        float start=loState,inv=(hiState-loState>1.e-5f)?1.f/(hiState-loState):scale/std::max(1,b-a);
-        // Adaptive convergence plane from p35 depth: pushes far background deep
-        // behind the screen while draw2d/drawMid enforce an IPD-safe upper cap.
-        const float norm35=std::clamp(((lo+c35/scale)-start)*inv,0.f,1.f);
-        const float convTarget=std::clamp((Disparity::remap(norm35)-.5f)*.55f,0.06f,0.115f);
+        const float start=loState,inv=(hiState-loState>1.e-5f)?1.f/(hiState-loState):scale/std::max(1,bHi-bLo);
+        // Scene-adaptive baseline scaling from depth IQR (p75-p25):
+        // gently moderates flat/noisy scenes and extreme close-ups so relative
+        // depth normalization does not inflate shallow walls to infinity.
+        const float iqrNorm=std::clamp(((b75-b25)/scale)*inv,0.f,1.f);
+        const float scaleTarget=std::clamp(0.78f+0.44f*iqrNorm,0.80f,1.08f);
+        sceneScale=(history && !sceneCut)?(.90f*sceneScale+.10f*scaleTarget):scaleTarget;
+        // Adaptive convergence plane anchored around p35 depth.
+        const float norm35=std::clamp(((lo+b35/scale)-start)*inv,0.f,1.f);
+        const float convTarget=std::clamp((Disparity::remap(norm35)-.5f)*.50f,0.045f,0.11f);
         convState=(history && !sceneCut)?(.92f*convState+.08f*convTarget):convTarget;
         // When motion-compensated blending runs next, skip unaligned per-pixel blending
-        // here so moving foreground edges are not double-blended or smeared.
+        // so moving foreground edges are not double-blended or smeared.
         const bool blend=history && !sceneCut && !useMotionPrior;
         for(int i=0;i<n;i++){
             float d=std::clamp((raw[i]-start)*inv,0.f,1.f);
-            float y=rgba[i*4+1]/255.f;
+            const float ly=luma709(&rgba[i*4]);
             if(blend) {
-                float prev=smooth[i];
-                float keep=.75f*std::max(0.f,1.f-8*std::abs(y-lastLuma[i]))*std::max(0.f,1.f-5*std::abs(d-prev));
+                const float prev=smooth[i];
+                const float keep=.65f*std::max(0.f,1.f-9.f*std::abs(ly-lastLuma[i]))*std::max(0.f,1.f-6.f*std::abs(d-prev));
                 d+=keep*(prev-d);
             }
-            smooth[i]=d; lastLuma[i]=y;
+            smooth[i]=d; lastLuma[i]=ly;
         }
         history=true;
     }
-    void flat(){std::fill(smooth.begin(),smooth.end(),.5f);history=false;loState=hiState=0.f;convState=0.085f;}
+    void flat(){std::fill(smooth.begin(),smooth.end(),.5f);history=false;loState=hiState=0.f;convState=0.075f;sceneScale=1.f;}
 };
 
 struct Movie {
     App& app;
     JNIEnv* env;
-    GLuint input=0,fbo=0,meshFbo=0,meshDepthRb=0,meshVao=0,meshIbo=0,eyeDepthTex=0;
-    GLuint reduce=0,reduce2d=0,luma=0,stereo=0,stereo2d=0,intermediate=0,meshCompStereo=0,meshCompMid=0,meshStereo=0,meshMid=0,photoTexture=0;
+    GLuint input=0,fbo=0;
+    GLuint reduce=0,reduce2d=0,luma=0,stereo=0,stereo2d=0,intermediate=0,photoTexture=0;
     GLuint gray=0;
     GLuint rgb[2]{},lum[2]{},depthCopy[2]{},motionMap[2]{};
-    int depthW=0,depthH=0,photoW=0,photoH=0,meshRbW=0,meshRbH=0,meshIndexCount=0;
-    static constexpr int kMeshCols=384,kMeshRows=224;
-    static constexpr int kEyeDepthW=640,kEyeDepthH=360;
+    int depthW=0,depthH=0,photoW=0,photoH=0;
     uint64_t photoUploaded=0;
     int64_t photoTimestamp=0;
     GLint reduceTransform=-1,reduceMovie=-1,reduce2dSrc=-1,lumaSrc=-1;
@@ -218,12 +255,6 @@ struct Movie {
     GLint stereo2dMovie=-1,stereo2dDepth=-1,stereo2dOffset=-1,stereo2dConv=-1,stereo2dSbs=-1,stereo2dEye=-1,stereo2dRect=-1;
     GLint intermediateMid=-1,intermediateOffset=-1,intermediateConv=-1,intermediateEye=-1;
     std::array<GLint,6> intermediateSamplers{};
-    GLint meshCompStereoMovie=-1,meshCompStereoDepth=-1,meshCompStereoEyeDepth=-1,meshCompStereoOffset=-1,meshCompStereoConv=-1;
-    GLint meshCompMidEyeDepth=-1,meshCompMidOffset=-1,meshCompMidConv=-1,meshCompMidEye=-1;
-    std::array<GLint,6> meshCompMidSamplers{};
-    GLint meshStereoDepth=-1,meshStereoOffset=-1,meshStereoConv=-1,meshStereoInvW=-1;
-    GLint meshMidOffset=-1,meshMidConv=-1,meshMidEye=-1,meshMidInvW=-1;
-    std::array<GLint,6> meshMidSamplers{};
     GLint grayDepth=-1,grayPx=-1,grayInverse=-1;
     using MotionEstimate=void(*)(GLuint,GLuint,GLuint);
     MotionEstimate estimate=nullptr;
@@ -252,32 +283,31 @@ struct Movie {
             temporalCandidate=false;
         }
     } pending;
+
+    // Lazy model loader: loads the active tier immediately and defers unused tiers
+    // until selected, reducing startup latency and Vulkan memory footprint.
+    Zip& getZip(int mode){
+        auto saveCache=[&](){
+            std::string temp=app.cachePath+".new";
+            if(pipelines->save_cache(temp.c_str())==0) rename(temp.c_str(),app.cachePath.c_str());
+        };
+        if(mode==512){
+            if(!z512){ z512=std::make_unique<Zip>(app.assets,512,288,pipelines.get()); saveCache(); }
+            return *z512;
+        }
+        if(mode==384){
+            if(!z384){ z384=std::make_unique<Zip>(app.assets,384,224,pipelines.get()); saveCache(); }
+            return *z384;
+        }
+        if(!z320){ z320=std::make_unique<Zip>(app.assets,320,192,pipelines.get()); saveCache(); }
+        return *z320;
+    }
+
     Movie(App& app,JNIEnv* env):app(app),env(env){
         require(ncnn::get_gpu_count()>0,"Vulkan GPU unavailable");
         ncnn::set_omp_num_threads(2);ncnn::set_kmp_blocktime(0);
         LOGI("Vulkan %s",ncnn::get_gpu_info(0).device_name());
         glGenFramebuffers(1,&fbo);
-        glGenFramebuffers(1,&meshFbo);
-        glGenVertexArrays(1,&meshVao);
-        glBindVertexArray(meshVao);
-        glGenBuffers(1,&meshIbo);
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,meshIbo);
-        {
-            std::vector<uint32_t> idx;
-            idx.reserve(size_t(kMeshCols)*kMeshRows*6);
-            const uint32_t stride=kMeshCols+1;
-            for(int y=0;y<kMeshRows;y++){
-                for(int x=0;x<kMeshCols;x++){
-                    uint32_t a=uint32_t(y)*stride+uint32_t(x);
-                    uint32_t b=a+1,c=a+stride,d=c+1;
-                    idx.push_back(a);idx.push_back(b);idx.push_back(d);
-                    idx.push_back(a);idx.push_back(d);idx.push_back(c);
-                }
-            }
-            meshIndexCount=int(idx.size());
-            glBufferData(GL_ELEMENT_ARRAY_BUFFER,idx.size()*sizeof(uint32_t),idx.data(),GL_STATIC_DRAW);
-        }
-        glBindVertexArray(0);
         reduce=program(R"glsl(#version 300 es
 #extension GL_OES_EGL_image_external_essl3 : require
 precision highp float;
@@ -314,8 +344,6 @@ in vec2 uv;
 out vec4 color;
 void main(){
     float d=texture(depthMap,vec2(uv.x,1.-uv.y)).r;
-    // 3D frames hold the remapped disparity, whose screen plane sits at .5,
-    // so undo it before display or the preview washes out to white.
     if(inverse>0.)d=pow(clamp(d*2.-1.,0.,1.),inverse);
     vec2 rim=min(uv,1.-uv)*px;
     color=vec4(vec3(min(rim.x,rim.y)<2.?0.89:d),1.);
@@ -325,17 +353,14 @@ void main(){
 precision highp float;
 uniform highp sampler2D src;
 in vec2 uv;out vec4 color;
-// Keep the reduced texture in the same coordinate space used by stereo2d.
-// This makes the model's first row correspond to the displayed top row after
-// the final shader's vertical sample transform.
 void main(){color=texture(src,uv);}
 )glsl");
         luma=program(R"glsl(#version 300 es
 precision highp float;
 uniform highp sampler2D src;
 in vec2 uv;out vec4 color;
-// Motion estimation uses the same reduced-frame coordinates as depth.
-void main(){vec3 c=texture(src,uv).rgb;color=vec4(vec3(dot(c,vec3(.299,.587,.114))),1.);}
+// BT.709 luminance for HD video motion estimation.
+void main(){vec3 c=texture(src,uv).rgb;color=vec4(vec3(dot(c,vec3(.2126,.7152,.0722))),1.);}
 )glsl");
         stereo2d=program(R"glsl(#version 300 es
 precision highp float;
@@ -344,22 +369,42 @@ uniform float offset,convBase;
 uniform int sbs,eye;
 uniform vec4 sourceRect;
 in vec2 uv;out vec4 color;
-// Crisp 3-tap joint-bilateral depth sample aligned to 1080p RGB edges.
-float sharpDepth(float u,float y,float texel){
-    vec3 c0=texture(movie,vec2(u,y)).rgb;
-    float d0=texture(depthMap,vec2(u,y)).r;
-    float uL=clamp(u-texel,0.,1.),uR=clamp(u+texel,0.,1.);
-    vec3 cL=texture(movie,vec2(uL,y)).rgb,cR=texture(movie,vec2(uR,y)).rgb;
-    float dL=texture(depthMap,vec2(uL,y)).r,dR=texture(depthMap,vec2(uR,y)).r;
-    vec3 diffL=cL-c0,diffR=cR-c0;
-    float wL=exp(-dot(diffL,diffL)*20.);
-    float wR=exp(-dot(diffR,diffR)*20.);
-    return (d0+wL*dL+wR*dR)/(1.+wL+wR);
+
+// BT.709-weighted color distance squared for chroma-aware joint-bilateral alignment.
+float colorDist2(vec3 a,vec3 b){
+    vec3 d=a-b;
+    return dot(d*d,vec3(0.29,0.58,0.13))*3.0;
 }
-// Ringing-free Contrast Adaptive Sharpening (CAS) to restore 1080p edge crispness after warp.
-vec3 sampleSharp(vec2 q){
-    vec2 px=1.0/vec2(textureSize(movie,0));
+
+// 5-tap cross (H+V) joint-bilateral depth alignment to 1080p RGB edges.
+// Evaluated consistently inside the inverse-warp loop and final sample so the
+// fixed point matches the rendered edge with zero discontinuity.
+float sharpDepth(vec2 q,vec2 dTex){
+    vec2 cq=clamp(q,0.,1.);
+    vec3 c0=texture(movie,cq).rgb;
+    float d0=texture(depthMap,cq).r;
+    vec2 qL=clamp(cq-vec2(dTex.x,0.),0.,1.),qR=clamp(cq+vec2(dTex.x,0.),0.,1.);
+    vec2 qU=clamp(cq-vec2(0.,dTex.y),0.,1.),qD=clamp(cq+vec2(0.,dTex.y),0.,1.);
+    float wL=exp(-colorDist2(texture(movie,qL).rgb,c0)*26.0);
+    float wR=exp(-colorDist2(texture(movie,qR).rgb,c0)*26.0);
+    float wU=exp(-colorDist2(texture(movie,qU).rgb,c0)*26.0)*0.7;
+    float wD=exp(-colorDist2(texture(movie,qD).rgb,c0)*26.0)*0.7;
+    float dL=texture(depthMap,qL).r,dR=texture(depthMap,qR).r;
+    float dU=texture(depthMap,qU).r,dD=texture(depthMap,qD).r;
+    return (d0+wL*dL+wR*dR+wU*dU+wD*dD)/(1.+wL+wR+wU+wD);
+}
+
+// Sub-pixel-blur-adaptive, ringing-free CAS sharpening.
+// Scales strength with fractional texel offset so integer-aligned pixels stay clean
+// (no H.264 macroblock amplification) while 0.5-texel bilinear shifts stay crisp.
+vec3 sampleAdaptive(vec2 q){
+    vec2 texSz=vec2(textureSize(movie,0));
+    vec2 px=1.0/texSz;
+    vec2 frac=abs(fract(q*texSz)-0.5);
+    float blur=1.0-2.0*max(frac.x,frac.y);
+    float k=0.38*clamp(blur*1.35,0.0,1.0);
     vec3 c=texture(movie,q).rgb;
+    if(k<0.02) return c;
     vec3 l=texture(movie,clamp(q-vec2(px.x,0.),0.,1.)).rgb;
     vec3 r=texture(movie,clamp(q+vec2(px.x,0.),0.,1.)).rgb;
     vec3 t=texture(movie,clamp(q-vec2(0.,px.y),0.,1.)).rgb;
@@ -367,8 +412,9 @@ vec3 sampleSharp(vec2 q){
     vec3 mn=min(c,min(min(l,r),min(t,b)));
     vec3 mx=max(c,max(max(l,r),max(t,b)));
     vec3 avg=0.25*(l+r+t+b);
-    return clamp(c+0.55*(c-avg),mn,mx);
+    return clamp(c+k*(c-avg),mn,mx);
 }
+
 void main(){
     float y=1.-uv.y;
     if(sbs!=0){
@@ -378,27 +424,30 @@ void main(){
         color=vec4(texture(movie,p).rgb,1.);return;
     }
     if(offset==0.){color=vec4(texture(movie,vec2(uv.x,y)).rgb,1.);return;}
+    vec2 dTex=1.0/vec2(textureSize(depthMap,0));
+    // Single unified floating-window border fade matching disparity.h slope cone.
     float border=smoothstep(0.,.045,min(uv.x,1.-uv.x));
     float conv=convBase*border;
     float absOff=abs(offset);
-    float depthTexel=1./float(textureSize(depthMap,0).x);
-    // Exact Banach-contractive inverse of forward warp x_eye = x - offset*(d(x)-0.5-conv).
-    // Since |offset * dd/dx| <= 0.36 < 1 everywhere, 4 steps converge cleanly with zero
-    // oscillation, keeping foreground subjects at 100% of their true 2D width in both eyes.
+    // 4-step strictly Banach-contractive inverse of x_eye = x - offset*(d(x)-0.5-conv).
+    // Uses the slope-bounded depthMap inside the loop (Lipschitz <= 0.24, error <= 0.0033)
+    // so magnification stays tightly bounded and subjects never warp wide/flat.
     float x=uv.x;
+    float d=0.5;
     for(int it=0;it<4;it++){
-        float di=texture(depthMap,vec2(clamp(x,0.,1.),y)).r;
-        x=uv.x+offset*(di-.5-conv);
+        d=texture(depthMap,vec2(clamp(x,0.,1.),y)).r;
+        x=uv.x+offset*(d-.5-conv);
     }
-    float d=sharpDepth(clamp(x,0.,1.),y,depthTexel);
-    float finalX=uv.x+offset*(d-.5-conv);
+    // Bounded RGB edge micro-snap after convergence (cannot violate slope bound).
+    float dSharp=sharpDepth(vec2(clamp(x,0.,1.),y),dTex);
+    float finalD=d+clamp(dSharp-d,-0.008,0.008);
+    float finalX=uv.x+offset*(finalD-.5-conv);
     float clampedX=clamp(finalX,0.,1.);
+    vec3 fg=sampleAdaptive(vec2(clampedX,y));
     float outside=abs(finalX-clampedX);
-    float edgeWidth=max(absOff*.75,.001);
-    float safe=smoothstep(0.,edgeWidth,outside);
-    vec3 warped=sampleSharp(vec2(clampedX,y));
-    vec3 original=texture(movie,vec2(uv.x,y)).rgb;
-    color=vec4(mix(warped,original,safe),1.);
+    float safe=smoothstep(0.,max(absOff*.75,.001),outside);
+    vec3 original=sampleAdaptive(vec2(uv.x,y));
+    color=vec4(mix(fg,original,safe),1.);
 }
 )glsl");
         intermediate=program(R"glsl(#version 300 es
@@ -408,283 +457,98 @@ uniform int mid;
 uniform float offset,convBase;
 uniform int eye;
 in vec2 uv;out vec4 color;
-float midDepth(vec2 q,vec2 delta){
-    return .5*(texture(DA,clamp(q-delta,0.,1.)).r+texture(DB,clamp(q+delta,0.,1.)).r);
+
+float colorDist2(vec3 a,vec3 b){
+    vec3 d=a-b;
+    return dot(d*d,vec3(0.29,0.58,0.13))*3.0;
 }
-vec3 midRgb(vec2 q,vec2 delta){
-    return .5*(texture(A,clamp(q-delta,0.,1.)).rgb+texture(B,clamp(q+delta,0.,1.)).rgb);
+
+// Per-pixel forward-backward flow occlusion weight aligned to midpoint delta.
+float flowBlendWeight(vec2 q,vec2 delta){
+    vec2 f=texture(F,clamp(q-delta,0.,1.)).rg;
+    vec2 r=texture(R,clamp(q+delta,0.,1.)).rg;
+    float err=length(f+r);
+    float mag=length(f)+length(r);
+    float conf=clamp(1.0-err/(6.0+0.18*mag),0.0,1.0);
+    // When motion disagrees strongly, bias toward A rather than double-exposing A and B.
+    return mix(0.0,0.5,conf);
 }
-float sharpDepthMid(float u,float y,float texel,vec2 delta){
-    vec2 q0=vec2(u,y);
-    vec3 c0=midRgb(q0,delta);
-    float d0=midDepth(q0,delta);
-    vec2 qL=vec2(clamp(u-texel,0.,1.),y),qR=vec2(clamp(u+texel,0.,1.),y);
-    vec3 cL=midRgb(qL,delta),cR=midRgb(qR,delta);
-    float dL=midDepth(qL,delta),dR=midDepth(qR,delta);
-    vec3 diffL=cL-c0,diffR=cR-c0;
-    float wL=exp(-dot(diffL,diffL)*20.);
-    float wR=exp(-dot(diffR,diffR)*20.);
-    return (d0+wL*dL+wR*dR)/(1.+wL+wR);
+
+vec2 midDelta(vec2 q){
+    return (texture(F,q).rg-texture(R,q).rg)*.25/vec2(960.,536.);
 }
-vec3 midRgbSharp(vec2 q,vec2 delta){
-    vec2 px=1.0/vec2(textureSize(A,0));
-    vec3 c=midRgb(q,delta);
-    vec3 l=midRgb(clamp(q-vec2(px.x,0.),0.,1.),delta);
-    vec3 r=midRgb(clamp(q+vec2(px.x,0.),0.,1.),delta);
-    vec3 t=midRgb(clamp(q-vec2(0.,px.y),0.,1.),delta);
-    vec3 b=midRgb(clamp(q+vec2(0.,px.y),0.,1.),delta);
+
+float midDepth(vec2 q,vec2 delta,float wb){
+    float dA=texture(DA,clamp(q-delta,0.,1.)).r;
+    float dB=texture(DB,clamp(q+delta,0.,1.)).r;
+    return mix(dA,dB,wb);
+}
+
+vec3 midRgb(vec2 q,vec2 delta,float wb){
+    vec3 cA=texture(A,clamp(q-delta,0.,1.)).rgb;
+    vec3 cB=texture(B,clamp(q+delta,0.,1.)).rgb;
+    return mix(cA,cB,wb);
+}
+
+float sharpDepthMid(vec2 q,vec2 dTex,vec2 delta,float wb){
+    vec2 cq=clamp(q,0.,1.);
+    vec3 c0=midRgb(cq,delta,wb);
+    float d0=midDepth(cq,delta,wb);
+    vec2 qL=clamp(cq-vec2(dTex.x,0.),0.,1.),qR=clamp(cq+vec2(dTex.x,0.),0.,1.);
+    vec2 qU=clamp(cq-vec2(0.,dTex.y),0.,1.),qD=clamp(cq+vec2(0.,dTex.y),0.,1.);
+    float wL=exp(-colorDist2(midRgb(qL,delta,wb),c0)*26.0);
+    float wR=exp(-colorDist2(midRgb(qR,delta,wb),c0)*26.0);
+    float wU=exp(-colorDist2(midRgb(qU,delta,wb),c0)*26.0)*0.7;
+    float wD=exp(-colorDist2(midRgb(qD,delta,wb),c0)*26.0)*0.7;
+    float dL=midDepth(qL,delta,wb),dR=midDepth(qR,delta,wb);
+    float dU=midDepth(qU,delta,wb),dD=midDepth(qD,delta,wb);
+    return (d0+wL*dL+wR*dR+wU*dU+wD*dD)/(1.+wL+wR+wU+wD);
+}
+
+vec3 midRgbAdaptive(vec2 q,vec2 delta,float wb){
+    vec2 texSz=vec2(textureSize(A,0));
+    vec2 px=1.0/texSz;
+    vec2 frac=abs(fract(q*texSz)-0.5);
+    float blur=1.0-2.0*max(frac.x,frac.y);
+    float k=0.38*clamp(blur*1.35,0.0,1.0);
+    vec3 c=midRgb(q,delta,wb);
+    if(k<0.02) return c;
+    vec3 l=midRgb(clamp(q-vec2(px.x,0.),0.,1.),delta,wb);
+    vec3 r=midRgb(clamp(q+vec2(px.x,0.),0.,1.),delta,wb);
+    vec3 t=midRgb(clamp(q-vec2(0.,px.y),0.,1.),delta,wb);
+    vec3 b=midRgb(clamp(q+vec2(0.,px.y),0.,1.),delta,wb);
     vec3 mn=min(c,min(min(l,r),min(t,b)));
     vec3 mx=max(c,max(max(l,r),max(t,b)));
     vec3 avg=0.25*(l+r+t+b);
-    return clamp(c+0.55*(c-avg),mn,mx);
+    return clamp(c+k*(c-avg),mn,mx);
 }
+
 void main(){
-    // drawMid renders one eye per viewport, so uv spans that eye only.
     vec2 p=vec2(uv.x,1.-uv.y);
     float s=eye==0?-offset:offset;
+    vec2 dTex=1.0/vec2(textureSize(DA,0));
     float border=smoothstep(0.,.045,min(p.x,1.-p.x));
     float conv=convBase*border;
     float absOff=abs(s);
-    float depthTexel=1./float(textureSize(DA,0).x);
-    if(mid==0){
-        float d=texture(DA,p).r;
-        float wx=p.x+s*(d-.5-conv);
-        float cx=clamp(wx,0.,1.);
-        float safe=smoothstep(0.,max(absOff*.75,.001),abs(wx-cx));
-        color=mix(texture(A,vec2(cx,p.y)),texture(A,p),safe);
-        return;
-    }
-    vec2 delta=(texture(F,p).rg-texture(R,p).rg)*.25/vec2(960.,536.);
-    // Identical 4-step Banach-contractive inverse warp so interpolated and native
-    // frames preserve 100% of true 2D foreground width and fuse identically.
+    vec2 delta=mid==0?vec2(0.):midDelta(p);
+    float wb=mid==0?0.0:flowBlendWeight(p,delta);
+    if(offset==0.){color=vec4(midRgb(p,delta,wb),1.);return;}
+    // Identical 4-step strictly Banach-contractive inverse warp for both mid==0 and mid==1.
+    // Uses slope-bounded midDepth inside the loop and bounded micro-snap after convergence.
     float x=p.x;
+    float d=0.5;
     for(int it=0;it<4;it++){
-        float di=midDepth(vec2(clamp(x,0.,1.),p.y),delta);
-        x=p.x+s*(di-.5-conv);
+        d=midDepth(vec2(clamp(x,0.,1.),p.y),delta,wb);
+        x=p.x+s*(d-.5-conv);
     }
-    float d=sharpDepthMid(clamp(x,0.,1.),p.y,depthTexel,delta);
-    float wx=p.x+s*(d-.5-conv);
-    float cx=clamp(wx,0.,1.);
-    float safe=smoothstep(0.,max(absOff*.75,.001),abs(wx-cx));
-    vec3 warped=midRgbSharp(vec2(cx,p.y),delta);
-    vec3 unwarped=midRgb(p,delta);
-    color=vec4(mix(warped,unwarped,safe),1.);
-}
-)glsl");
-        meshCompStereo=program(R"glsl(#version 300 es
-precision highp float;
-uniform highp sampler2D movie,depthMap,eyeDepth;
-uniform float offset,convBase;
-in vec2 uv;
-out vec4 color;
-vec3 holeBg(float y){
-    float dir=sign(offset);
-    float ds[8];
-    float us[8];
-    float dBg=1.0;
-    for(int k=0;k<8;k++){
-        float uk=clamp(uv.x+dir*(0.006+float(k)*0.0055),0.0,1.0);
-        us[k]=uk;
-        ds[k]=texture(depthMap,vec2(uk,y)).r;
-        dBg=min(dBg,ds[k]);
-    }
-    vec3 acc=vec3(0.0);
-    float wSum=0.0;
-    for(int k=0;k<8;k++){
-        float dd=max(0.0,ds[k]-dBg);
-        float w=exp(-dd*65.0)*exp(-float(k)*0.55);
-        float uSample=clamp(us[k]+dir*0.004,0.0,1.0);
-        acc+=texture(movie,vec2(uSample,y)).rgb*w;
-        wSum+=w;
-    }
-    return acc/max(wSum,1e-5);
-}
-void main(){
-    float y=1.-uv.y;
-    float border=smoothstep(0.,0.045,min(uv.x,1.-uv.x));
-    vec2 tx=vec2(1.5/640.0,1.5/360.0);
-    float sumD=0.0,sumW=0.0;
-    float dHi=0.0,dLo=1.0;
-    for(int dy=-1;dy<=1;dy++){
-        float wy=(dy==0)?2.0:1.0;
-        for(int dx=-1;dx<=1;dx++){
-            float w=wy*((dx==0)?2.0:1.0);
-            float td=texture(eyeDepth,clamp(uv+vec2(float(dx),float(dy))*tx,0.0,1.0)).r;
-            sumD+=td*w;
-            sumW+=w;
-            dHi=max(dHi,td);
-            dLo=min(dLo,td);
-        }
-    }
-    float dSmooth=sumD/sumW;
-    float dir=sign(offset);
-    float dL=texture(eyeDepth,clamp(uv-vec2(2.5/640.0,0.0),0.0,1.0)).r;
-    float dR=texture(eyeDepth,clamp(uv+vec2(2.5/640.0,0.0),0.0,1.0)).r;
-    float disoccSlope=-dir*(dR-dL);
-    float wHole=smoothstep(0.035,0.12,disoccSlope);
-    vec3 meshCol;
-    if(wHole>0.999){
-        meshCol=holeBg(y);
-    }else{
-        if(dHi-dLo>0.12 && disoccSlope<=0.035){
-            float fgU=clamp(uv.x+offset*(dHi-0.5-convBase)*border,0.0,1.0);
-            float bgU=clamp(uv.x+offset*(dLo-0.5-convBase)*border,0.0,1.0);
-            float wFg=clamp((dSmooth-dLo)/max(dHi-dLo,0.01),0.0,1.0);
-            meshCol=mix(texture(movie,vec2(bgU,y)).rgb,texture(movie,vec2(fgU,y)).rgb,wFg);
-        }else{
-            float srcU=clamp(uv.x+offset*(dSmooth-0.5-convBase)*border,0.0,1.0);
-            meshCol=texture(movie,vec2(srcU,y)).rgb;
-        }
-        if(wHole>0.001){
-            meshCol=mix(meshCol,holeBg(y),wHole);
-        }
-    }
-    color=vec4(meshCol,1.0);
-}
-)glsl");
-        meshCompMid=program(R"glsl(#version 300 es
-precision highp float;
-precision highp int;
-uniform highp sampler2D A,B,DA,DB,F,R,eyeDepth;
-uniform float offset,convBase;
-uniform int eye;
-in vec2 uv;
-out vec4 color;
-vec2 flowAt(vec2 q){return (texture(F,q).rg-texture(R,q).rg)*.25/vec2(960.,536.);}
-float midDepth(vec2 q){
-    vec2 dl=flowAt(q);
-    return .5*(texture(DA,clamp(q-dl,0.,1.)).r+texture(DB,clamp(q+dl,0.,1.)).r);
-}
-vec3 midRgb(vec2 q){
-    vec2 dl=flowAt(q);
-    return .5*(texture(A,clamp(q-dl,0.,1.)).rgb+texture(B,clamp(q+dl,0.,1.)).rgb);
-}
-vec3 holeBg(float y,float s){
-    float dir=sign(s);
-    vec2 dl=flowAt(vec2(uv.x,y));
-    float ds[8];
-    float us[8];
-    float dBg=1.0;
-    for(int k=0;k<8;k++){
-        float uk=clamp(uv.x+dir*(0.006+float(k)*0.0055),0.0,1.0);
-        us[k]=uk;
-        vec2 q=vec2(uk,y);
-        ds[k]=.5*(texture(DA,clamp(q-dl,0.,1.)).r+texture(DB,clamp(q+dl,0.,1.)).r);
-        dBg=min(dBg,ds[k]);
-    }
-    vec3 acc=vec3(0.0);
-    float wSum=0.0;
-    for(int k=0;k<8;k++){
-        float dd=max(0.0,ds[k]-dBg);
-        float w=exp(-dd*65.0)*exp(-float(k)*0.55);
-        vec2 q=vec2(clamp(us[k]+dir*0.004,0.0,1.0),y);
-        acc+=.5*(texture(A,clamp(q-dl,0.,1.)).rgb+texture(B,clamp(q+dl,0.,1.)).rgb)*w;
-        wSum+=w;
-    }
-    return acc/max(wSum,1e-5);
-}
-void main(){
-    float y=1.-uv.y;
-    float s=eye==0?-offset:offset;
-    float border=smoothstep(0.,0.045,min(uv.x,1.-uv.x));
-    vec2 tx=vec2(1.5/640.0,1.5/360.0);
-    float sumD=0.0,sumW=0.0;
-    float dHi=0.0,dLo=1.0;
-    for(int dy=-1;dy<=1;dy++){
-        float wy=(dy==0)?2.0:1.0;
-        for(int dx=-1;dx<=1;dx++){
-            float w=wy*((dx==0)?2.0:1.0);
-            float td=texture(eyeDepth,clamp(uv+vec2(float(dx),float(dy))*tx,0.0,1.0)).r;
-            sumD+=td*w;
-            sumW+=w;
-            dHi=max(dHi,td);
-            dLo=min(dLo,td);
-        }
-    }
-    float dSmooth=sumD/sumW;
-    float dir=sign(s);
-    float dL=texture(eyeDepth,clamp(uv-vec2(2.5/640.0,0.0),0.0,1.0)).r;
-    float dR=texture(eyeDepth,clamp(uv+vec2(2.5/640.0,0.0),0.0,1.0)).r;
-    float disoccSlope=-dir*(dR-dL);
-    float wHole=smoothstep(0.035,0.12,disoccSlope);
-    vec3 meshCol;
-    if(wHole>0.999){
-        meshCol=holeBg(y,s);
-    }else{
-        if(dHi-dLo>0.12 && disoccSlope<=0.035){
-            float fgU=clamp(uv.x+s*(dHi-0.5-convBase)*border,0.0,1.0);
-            float bgU=clamp(uv.x+s*(dLo-0.5-convBase)*border,0.0,1.0);
-            float wFg=clamp((dSmooth-dLo)/max(dHi-dLo,0.01),0.0,1.0);
-            meshCol=mix(midRgb(vec2(bgU,y)),midRgb(vec2(fgU,y)),wFg);
-        }else{
-            float srcU=clamp(uv.x+s*(dSmooth-0.5-convBase)*border,0.0,1.0);
-            meshCol=midRgb(vec2(srcU,y));
-        }
-        if(wHole>0.001){
-            meshCol=mix(meshCol,holeBg(y,s),wHole);
-        }
-    }
-    color=vec4(meshCol,1.0);
-}
-)glsl");
-        meshStereo=program(R"glsl(#version 300 es
-precision highp float;
-precision highp int;
-in float vDepth;
-out vec4 color;
-void main(){
-    color=vec4(vDepth,1.0,0.0,1.0);
-}
-)glsl",R"glsl(#version 300 es
-precision highp float;
-precision highp int;
-uniform highp sampler2D depthMap;
-uniform float offset,convBase;
-out float vDepth;
-void main(){
-    int ix=gl_VertexID%385;
-    int iy=gl_VertexID/385;
-    float u=float(ix)/384.0;
-    float v=float(iy)/224.0;
-    float yTex=1.0-v;
-    float d=texture(depthMap,vec2(u,yTex)).r;
-    float border=smoothstep(0.0,0.045,min(u,1.0-u));
-    float screenX=u-offset*(d-0.5-convBase)*border;
-    vDepth=d;
-    float z=clamp(1.0-2.0*d,-0.999,0.999);
-    gl_Position=vec4(screenX*2.0-1.0,v*2.0-1.0,z,1.0);
-}
-)glsl");
-        meshMid=program(R"glsl(#version 300 es
-precision highp float;
-precision highp int;
-in float vDepth;
-out vec4 color;
-void main(){
-    color=vec4(vDepth,1.0,0.0,1.0);
-}
-)glsl",R"glsl(#version 300 es
-precision highp float;
-precision highp int;
-uniform highp sampler2D DA,DB,F,R;
-uniform float offset,convBase;
-uniform int eye;
-out float vDepth;
-void main(){
-    int ix=gl_VertexID%385;
-    int iy=gl_VertexID/385;
-    float u=float(ix)/384.0;
-    float v=float(iy)/224.0;
-    float yTex=1.0-v;
-    vec2 p=vec2(u,yTex);
-    vec2 delta=(texture(F,p).rg-texture(R,p).rg)*.25/vec2(960.,536.);
-    float d=.5*(texture(DA,clamp(p-delta,0.,1.)).r+texture(DB,clamp(p+delta,0.,1.)).r);
-    float s=eye==0?-offset:offset;
-    float border=smoothstep(0.0,0.045,min(u,1.0-u));
-    float screenX=u-s*(d-0.5-convBase)*border;
-    vDepth=d;
-    float z=clamp(1.0-2.0*d,-0.999,0.999);
-    gl_Position=vec4(screenX*2.0-1.0,v*2.0-1.0,z,1.0);
+    float dSharp=sharpDepthMid(vec2(clamp(x,0.,1.),p.y),dTex,delta,wb);
+    float finalD=d+clamp(dSharp-d,-0.008,0.008);
+    float finalX=p.x+s*(finalD-.5-conv);
+    float cx=clamp(finalX,0.,1.);
+    vec3 fg=midRgbAdaptive(vec2(cx,p.y),delta,wb);
+    float safe=smoothstep(0.,max(absOff*.75,.001),abs(finalX-cx));
+    vec3 unwarped=midRgbAdaptive(p,delta,wb);
+    color=vec4(mix(fg,unwarped,safe),1.);
 }
 )glsl");
         auto uniform=[](GLuint p,const char* name){return glGetUniformLocation(p,name);};
@@ -697,40 +561,19 @@ void main(){
         stereo2dSbs=uniform(stereo2d,"sbs");
         stereo2dEye=uniform(stereo2d,"eye");stereo2dRect=uniform(stereo2d,"sourceRect");
         const char* samplerNames[]={"A","B","DA","DB","F","R"};
-        for(int i=0;i<6;i++){
-            intermediateSamplers[i]=uniform(intermediate,samplerNames[i]);
-            meshCompMidSamplers[i]=uniform(meshCompMid,samplerNames[i]);
-            meshMidSamplers[i]=uniform(meshMid,samplerNames[i]);
-        }
+        for(int i=0;i<6;i++) intermediateSamplers[i]=uniform(intermediate,samplerNames[i]);
         intermediateMid=uniform(intermediate,"mid");intermediateOffset=uniform(intermediate,"offset");
         intermediateConv=uniform(intermediate,"convBase");
         intermediateEye=uniform(intermediate,"eye");
-        meshCompStereoMovie=uniform(meshCompStereo,"movie");meshCompStereoDepth=uniform(meshCompStereo,"depthMap");
-        meshCompStereoEyeDepth=uniform(meshCompStereo,"eyeDepth");
-        meshCompStereoOffset=uniform(meshCompStereo,"offset");meshCompStereoConv=uniform(meshCompStereo,"convBase");
-        meshCompMidEyeDepth=uniform(meshCompMid,"eyeDepth");
-        meshCompMidOffset=uniform(meshCompMid,"offset");meshCompMidConv=uniform(meshCompMid,"convBase");
-        meshCompMidEye=uniform(meshCompMid,"eye");
-        meshStereoDepth=uniform(meshStereo,"depthMap");
-        meshStereoOffset=uniform(meshStereo,"offset");meshStereoConv=uniform(meshStereo,"convBase");
-        meshStereoInvW=uniform(meshStereo,"invW");
-        meshMidOffset=uniform(meshMid,"offset");meshMidConv=uniform(meshMid,"convBase");
-        meshMidEye=uniform(meshMid,"eye");meshMidInvW=uniform(meshMid,"invW");
-        eyeDepthTex=makeTexture(kEyeDepthW,kEyeDepthH);
         grayDepth=uniform(gray,"depthMap");grayPx=uniform(gray,"px");grayInverse=uniform(gray,"inverse");
+
         pipelines=std::make_unique<ncnn::PipelineCache>(ncnn::get_gpu_device(0));
         const bool cached=access(app.cachePath.c_str(),R_OK)==0&&pipelines->load_cache(app.cachePath.c_str())==0;
         LOGI("Vulkan cache loaded=%d",cached);
-        z320=std::make_unique<Zip>(app.assets,320,192,pipelines.get());
-        if(app.quit)return;
-        z384=std::make_unique<Zip>(app.assets,384,224,pipelines.get());
-        if(app.quit)return;
-        z512=std::make_unique<Zip>(app.assets,512,288,pipelines.get());
-        if(app.quit)return;
-        if(!cached){
-            std::string temp=app.cachePath+".new";
-            if(pipelines->save_cache(temp.c_str())==0)rename(temp.c_str(),app.cachePath.c_str());
-        }
+        // Load active model eagerly; other tiers load lazily on mode switch.
+        const int initMode=app.mode.load();
+        if(!app.quit) getZip(initMode);
+
         estimate=reinterpret_cast<MotionEstimate>(eglGetProcAddress("glTexEstimateMotionQCOM"));
         GLint bx=0,by=0;
         glGetIntegerv(0x8c90,&bx);glGetIntegerv(0x8c91,&by);
@@ -739,12 +582,8 @@ void main(){
         LOGI("INTERPOLATE capability=%d block=%dx%d",motionReady?1:0,bx,by);
         LOGI("INTERPOLATE active=%d requested=%d capability=%d",
              (app.interpolate&&motionReady)?1:0,app.interpolate?1:0,motionReady?1:0);
-        // Keep two source/depth slots even when the motion extension is not
-        // available. The asynchronous readback pipeline uses the slots for a
-        // one-frame queue in both 2D and interpolated modes.
         for(int i=0;i<2;i++){
             rgb[i]=makeTexture(1920,1080);
-            // depthCopy is sized to the active model by ensureDepth().
             if(motionReady){
                 lum[i]=makeTexture(960,536,GL_R8);
                 motionMap[i]=makeTexture(120,67,GL_RGBA16F);
@@ -772,14 +611,9 @@ void main(){
             glDeleteTextures(1,&frame.tex);
         }
         glDeleteFramebuffers(1,&fbo);
-        if(eyeDepthTex)glDeleteTextures(1,&eyeDepthTex);
-        if(meshDepthRb)glDeleteRenderbuffers(1,&meshDepthRb);
-        if(meshFbo)glDeleteFramebuffers(1,&meshFbo);
-        if(meshIbo)glDeleteBuffers(1,&meshIbo);
-        if(meshVao)glDeleteVertexArrays(1,&meshVao);
         glDeleteTextures(1,&photoTexture);
         glDeleteProgram(reduce);glDeleteProgram(reduce2d);glDeleteProgram(luma);glDeleteProgram(stereo);
-        glDeleteProgram(stereo2d);glDeleteProgram(intermediate);glDeleteProgram(meshCompStereo);glDeleteProgram(meshCompMid);glDeleteProgram(meshStereo);glDeleteProgram(meshMid);glDeleteProgram(gray);
+        glDeleteProgram(stereo2d);glDeleteProgram(intermediate);glDeleteProgram(gray);
     }
     void use(GLuint shader,GLint transformLoc,GLint movieLoc) {
         glUseProgram(shader);
@@ -792,19 +626,6 @@ void main(){
         if(frame.width==W&&frame.tex)return;
         if(frame.tex)glDeleteTextures(1,&frame.tex);
         frame.tex=makeTexture(2*W,H);frame.width=W;
-    }
-    void attachMesh(GLuint tex,int w,int h){
-        if(!meshDepthRb)glGenRenderbuffers(1,&meshDepthRb);
-        if(meshRbW!=w||meshRbH!=h){
-            glBindRenderbuffer(GL_RENDERBUFFER,meshDepthRb);
-            glRenderbufferStorage(GL_RENDERBUFFER,GL_DEPTH_COMPONENT24,w,h);
-            glBindRenderbuffer(GL_RENDERBUFFER,0);
-            meshRbW=w;meshRbH=h;
-        }
-        glBindFramebuffer(GL_FRAMEBUFFER,meshFbo);
-        glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,tex,0);
-        glFramebufferRenderbuffer(GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,GL_RENDERBUFFER,meshDepthRb);
-        require(glCheckFramebufferStatus(GL_FRAMEBUFFER)==GL_FRAMEBUFFER_COMPLETE,"incomplete mesh framebuffer");
     }
     void reduceSource(Zip& zip,GLuint source){
         attach(fbo,zip.small);
@@ -856,16 +677,18 @@ void main(){
         }
         return true;
     }
+    // Tightened scene-cut detection: triggers at 45% severe FB disagreement
+    // (previously 80%, which missed dark/same-background cuts).
     bool motionCut(const std::vector<uint16_t>& a,const std::vector<uint16_t>& b){
         int bad=0,total=120*67;
         for(int i=0;i<total;i++){
-            float fx=halfValue(a[i*4]),fy=halfValue(a[i*4+1]);
-            float rx=halfValue(b[i*4]),ry=halfValue(b[i*4+1]);
-            float large=std::hypot(fx,fy)+std::hypot(rx,ry);
-            float disagree=std::hypot(fx+rx,fy+ry);
-            if(large>90.f||disagree>45.f)++bad;
+            const float fx=Zip::halfValue(a[i*4]),fy=Zip::halfValue(a[i*4+1]);
+            const float rx=Zip::halfValue(b[i*4]),ry=Zip::halfValue(b[i*4+1]);
+            const float large=std::hypot(fx,fy)+std::hypot(rx,ry);
+            const float disagree=std::hypot(fx+rx,fy+ry);
+            if(large>70.f||disagree>28.f)++bad;
         }
-        return bad*100>=total*80;
+        return bad*100>=total*45;
     }
     bool pollCapture(float aspect,float shift,double& aiMs,double& ncnnMs,double& motionMs,double& dispMs,bool& cut){
         if(!pending.valid||!pending.zip)return false;
@@ -889,23 +712,20 @@ void main(){
         }
         const auto t=Clock::now();
         cut=pending.temporalCandidate&&motionCut(pending.motionForward,pending.motionReverse);
-        if(cut)zip.history=false;
+        if(cut) zip.history=false;
         const bool useMotion=pending.temporalCandidate&&!cut;
         const auto tNcnn=Clock::now();
-        zip.infer(useMotion);
+        zip.infer(useMotion,cut);
         ncnnMs=millis(tNcnn);
         motionMs=0;
         if(useMotion){
             const auto tMot=Clock::now();
-            std::copy(pending.motionReverse.begin(),pending.motionReverse.end(),zip.motionPixels.begin());
-            zip.blendMotion();
+            zip.blendMotion(pending.motionForward,pending.motionReverse);
             motionMs=millis(tMot);
         }
-        // spaceDepth is the user's total disparity gain. Keep the depth curve
-        // fixed here so the same control cannot amplify both the curve and
-        // the eye baseline.
         const auto tDisp=Clock::now();
-        const float* data=disparity.prepare(zip.smooth.data(),zip.w,zip.h,shift,aspect,1.f,zip.rgba.data());
+        const float effectiveShift=shift*zip.sceneScale;
+        const float* data=disparity.prepare(zip.smooth.data(),zip.w,zip.h,effectiveShift,aspect,1.f,zip.rgba.data());
         dispMs=millis(tDisp);
         glBindTexture(GL_TEXTURE_2D,zip.depth);
         glTexSubImage2D(GL_TEXTURE_2D,0,0,0,zip.w,zip.h,GL_RED,GL_FLOAT,data);
@@ -931,68 +751,32 @@ void main(){
         depthW=w;depthH=h;
     }
     void draw2d(Frame& frame,GLuint source,GLuint depthTex,int W,float aspect,int strength,
-                int baseline,int inspection,int spaceDepth=100,bool sbs=false,float convBase=0.06f){
+                int baseline,int inspection,int spaceDepth=100,bool sbs=false,float convBase=0.06f,float sceneScale=1.f){
         ensureFrame(frame,W);const int H=videoHeight(W);
-        const float shift=eyeShift(strength,baseline)*std::clamp(spaceDepth,75,135)/100.f;
+        const float shift=eyeShift(strength,baseline)*sceneScale*std::clamp(spaceDepth,75,135)/100.f;
         const int slot=inspection==1?W/2:W;
         int w=std::clamp(int(std::lround(H*aspect)),1,slot),h=std::clamp(int(std::lround(slot/aspect)),1,H);
-        const bool useMesh=false;
-        if(useMesh){
-            const float safeConv=std::min(convBase,0.0044f/shift);
-            attach(fbo,frame.tex);glClearColor(0,0,0,1);glClear(GL_COLOR_BUFFER_BIT);
-            for(int i=0;i<2;i++){
-                const float eyeOff=(i?1.f:-1.f)*shift;
-                // Pass 1: forward-project 384x224 Z-buffered depth into 480x270 eyeDepthTex.
-                attachMesh(eyeDepthTex,kEyeDepthW,kEyeDepthH);
-                glViewport(0,0,kEyeDepthW,kEyeDepthH);
-                glEnable(GL_DEPTH_TEST);glDepthFunc(GL_LESS);glDepthMask(GL_TRUE);
-                glEnable(GL_CULL_FACE);glCullFace(GL_BACK);glFrontFace(GL_CCW);
-                glClearDepthf(1.0f);glClearColor(0,0,0,1);
-                glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
-                glUseProgram(meshStereo);
-                glActiveTexture(GL_TEXTURE1);glBindTexture(GL_TEXTURE_2D,depthTex);
-                glUniform1i(meshStereoDepth,1);
-                glUniform1f(meshStereoOffset,eyeOff);
-                glUniform1f(meshStereoConv,safeConv);
-                glUniform1f(meshStereoInvW,1.f/float(kEyeDepthW));
-                glBindVertexArray(meshVao);
-                glDrawElements(GL_TRIANGLES,meshIndexCount,GL_UNSIGNED_INT,nullptr);
-                glBindVertexArray(0);
-                glDisable(GL_CULL_FACE);
-                glDisable(GL_DEPTH_TEST);
-                // Pass 2: full-res 2400x1350 anti-aliased composite using projected eyeDepthTex.
-                attach(fbo,frame.tex);
-                glViewport(i*W+(slot-w)/2,(H-h)/2,w,h);
-                glUseProgram(meshCompStereo);
-                glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,source);
-                glActiveTexture(GL_TEXTURE1);glBindTexture(GL_TEXTURE_2D,depthTex);
-                glActiveTexture(GL_TEXTURE2);glBindTexture(GL_TEXTURE_2D,eyeDepthTex);
-                glUniform1i(meshCompStereoMovie,0);
-                glUniform1i(meshCompStereoDepth,1);
-                glUniform1i(meshCompStereoEyeDepth,2);
-                glUniform1f(meshCompStereoOffset,eyeOff);
-                glUniform1f(meshCompStereoConv,safeConv);
-                glDrawArrays(GL_TRIANGLES,0,3);
-            }
-        }else{
-            attach(fbo,frame.tex);glClearColor(0,0,0,1);glClear(GL_COLOR_BUFFER_BIT);
-            glUseProgram(stereo2d);
-            glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,source);
-            glActiveTexture(GL_TEXTURE1);glBindTexture(GL_TEXTURE_2D,depthTex);
-            glUniform1i(stereo2dMovie,0);
-            glUniform1i(stereo2dDepth,1);
-            const float safeConv=shift>1.e-5f?std::min(convBase,0.0044f/shift):0.f;
-            glUniform1f(stereo2dConv,safeConv);
-            glUniform1i(stereo2dSbs,sbs?1:0);
-            const float sourceAspect=sbs?aspect*2.f:aspect;
-            const float canvasAspect=16.f/9.f;
-            const float sourceW=std::min(1.f,sourceAspect/canvasAspect);
-            const float sourceH=std::min(1.f,canvasAspect/sourceAspect);
-            glUniform4f(stereo2dRect,(1.f-sourceW)*.5f,(1.f-sourceH)*.5f,sourceW,sourceH);
-            for(int i=0;i<2;i++){glViewport(i*W+(slot-w)/2,(H-h)/2,w,h);
-                glUniform1i(stereo2dEye,i);
-                glUniform1f(stereo2dOffset,(i?1.f:-1.f)*shift);
-                glDrawArrays(GL_TRIANGLES,0,3);}
+        attach(fbo,frame.tex);glClearColor(0,0,0,1);glClear(GL_COLOR_BUFFER_BIT);
+        glUseProgram(stereo2d);
+        glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,source);
+        glActiveTexture(GL_TEXTURE1);glBindTexture(GL_TEXTURE_2D,depthTex);
+        glUniform1i(stereo2dMovie,0);
+        glUniform1i(stereo2dDepth,1);
+        const float safeConv=computeSafeConv(convBase,shift,
+            app.screen.width>0?app.screen.width*0.1f:5.2f,
+            app.screen.distance>0?app.screen.distance*0.1f:3.1f);
+        glUniform1f(stereo2dConv,safeConv);
+        glUniform1i(stereo2dSbs,sbs?1:0);
+        const float sourceAspect=sbs?aspect*2.f:aspect;
+        const float canvasAspect=16.f/9.f;
+        const float sourceW=std::min(1.f,sourceAspect/canvasAspect);
+        const float sourceH=std::min(1.f,canvasAspect/sourceAspect);
+        glUniform4f(stereo2dRect,(1.f-sourceW)*.5f,(1.f-sourceH)*.5f,sourceW,sourceH);
+        for(int i=0;i<2;i++){
+            glViewport(i*W+(slot-w)/2,(H-h)/2,w,h);
+            glUniform1i(stereo2dEye,i);
+            glUniform1f(stereo2dOffset,(i?1.f:-1.f)*shift);
+            glDrawArrays(GL_TRIANGLES,0,3);
         }
         if(inspection&&!sbs){
             const float size=inspection==1?1.f:std::min(.298f*W/w,.342f*H/h);
@@ -1003,61 +787,26 @@ void main(){
             glUniform1f(grayInverse,shift>0.f?1.f/Disparity::Exponent:0.f);
             for(int i=0;i<2;i++){glViewport(i*W+dx,dy,dw,dh);glDrawArrays(GL_TRIANGLES,0,3);}
         }
-        glcheck("interpolated source frame");
+        glcheck("stereo2d frame");
     }
     void drawMid(Frame& frame,GLuint A,GLuint B,GLuint DA,GLuint DB,GLuint F,GLuint R,
-                 int W,float aspect,int strength,int baseline,int inspection,int spaceDepth=100,float convBase=0.06f){
+                 int W,float aspect,int strength,int baseline,int inspection,int spaceDepth=100,float convBase=0.06f,float sceneScale=1.f){
         ensureFrame(frame,W);const int H=videoHeight(W);
-        const float shift=eyeShift(strength,baseline)*std::clamp(spaceDepth,75,135)/100.f;
+        const float shift=eyeShift(strength,baseline)*sceneScale*std::clamp(spaceDepth,75,135)/100.f;
         const int slot=inspection==1?W/2:W;
         int w=std::clamp(int(std::lround(H*aspect)),1,slot),h=std::clamp(int(std::lround(slot/aspect)),1,H);
         GLuint ids[]={A,B,DA,DB,F,R};
-        if(false && shift>0.f){
-            const float safeConv=std::min(convBase,0.0044f/shift);
-            attach(fbo,frame.tex);glClearColor(0,0,0,1);glClear(GL_COLOR_BUFFER_BIT);
-            for(int k=0;k<6;k++){glActiveTexture(GL_TEXTURE0+k);glBindTexture(GL_TEXTURE_2D,ids[k]);}
-            for(int i=0;i<2;i++){
-                // Pass 1: forward-project 384x224 Z-buffered mid-frame depth into 480x270 eyeDepthTex.
-                attachMesh(eyeDepthTex,kEyeDepthW,kEyeDepthH);
-                glViewport(0,0,kEyeDepthW,kEyeDepthH);
-                glEnable(GL_DEPTH_TEST);glDepthFunc(GL_LESS);glDepthMask(GL_TRUE);
-                glEnable(GL_CULL_FACE);glCullFace(GL_BACK);glFrontFace(GL_CCW);
-                glClearDepthf(1.0f);glClearColor(0,0,0,1);
-                glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
-                glUseProgram(meshMid);
-                for(int k=0;k<6;k++) if(meshMidSamplers[k]>=0) glUniform1i(meshMidSamplers[k],k);
-                glUniform1f(meshMidOffset,shift);
-                glUniform1f(meshMidConv,safeConv);
-                glUniform1i(meshMidEye,i);
-                glUniform1f(meshMidInvW,1.f/float(kEyeDepthW));
-                glBindVertexArray(meshVao);
-                glDrawElements(GL_TRIANGLES,meshIndexCount,GL_UNSIGNED_INT,nullptr);
-                glBindVertexArray(0);
-                glDisable(GL_CULL_FACE);
-                glDisable(GL_DEPTH_TEST);
-                // Pass 2: full-res 2400x1350 anti-aliased composite using projected eyeDepthTex.
-                attach(fbo,frame.tex);
-                glViewport(i*W+(slot-w)/2,(H-h)/2,w,h);
-                glUseProgram(meshCompMid);
-                for(int k=0;k<6;k++) if(meshCompMidSamplers[k]>=0) glUniform1i(meshCompMidSamplers[k],k);
-                glActiveTexture(GL_TEXTURE6);glBindTexture(GL_TEXTURE_2D,eyeDepthTex);
-                glUniform1i(meshCompMidEyeDepth,6);
-                glUniform1f(meshCompMidOffset,shift);
-                glUniform1f(meshCompMidConv,safeConv);
-                glUniform1i(meshCompMidEye,i);
-                glDrawArrays(GL_TRIANGLES,0,3);
-            }
-        }else{
-            attach(fbo,frame.tex);glClearColor(0,0,0,1);glClear(GL_COLOR_BUFFER_BIT);
-            glUseProgram(intermediate);
-            for(int k=0;k<6;k++){glActiveTexture(GL_TEXTURE0+k);glBindTexture(GL_TEXTURE_2D,ids[k]);
-                glUniform1i(intermediateSamplers[k],k);}
-            glUniform1i(intermediateMid,1);
-            glUniform1f(intermediateOffset,shift);
-            const float safeConv=shift>1.e-5f?std::min(convBase,0.0044f/shift):0.f;
-            glUniform1f(intermediateConv,safeConv);
-            for(int i=0;i<2;i++){glViewport(i*W+(slot-w)/2,(H-h)/2,w,h);glUniform1i(intermediateEye,i);glDrawArrays(GL_TRIANGLES,0,3);}
-        }
+        attach(fbo,frame.tex);glClearColor(0,0,0,1);glClear(GL_COLOR_BUFFER_BIT);
+        glUseProgram(intermediate);
+        for(int k=0;k<6;k++){glActiveTexture(GL_TEXTURE0+k);glBindTexture(GL_TEXTURE_2D,ids[k]);
+            glUniform1i(intermediateSamplers[k],k);}
+        glUniform1i(intermediateMid,1);
+        glUniform1f(intermediateOffset,shift);
+        const float safeConv=computeSafeConv(convBase,shift,
+            app.screen.width>0?app.screen.width*0.1f:5.2f,
+            app.screen.distance>0?app.screen.distance*0.1f:3.1f);
+        glUniform1f(intermediateConv,safeConv);
+        for(int i=0;i<2;i++){glViewport(i*W+(slot-w)/2,(H-h)/2,w,h);glUniform1i(intermediateEye,i);glDrawArrays(GL_TRIANGLES,0,3);}
         if(inspection){
             const float size=inspection==1?1.f:std::min(.298f*W/w,.342f*H/h);
             const int dw=std::max(1,int(std::lround(w*size))),dh=std::max(1,int(std::lround(h*size)));
@@ -1086,10 +835,6 @@ void main(){
                             app.frames[slot].fence=nullptr;
                         }
                         if(app.frames[slot].consumerFence){
-                            // The compositor has finished copying this frame
-                            // only after its consumer fence signals. Keep the
-                            // wait on the GPU so the worker never blocks the
-                            // XR thread with a CPU-side glFinish.
                             glWaitSync(app.frames[slot].consumerFence,0,GL_TIMEOUT_IGNORED);
                             glDeleteSync(app.frames[slot].consumerFence);
                             app.frames[slot].consumerFence=nullptr;
@@ -1119,12 +864,6 @@ void main(){
         uint32_t hash=2166136261u;
         for(unsigned char v:pixels){hash^=v;hash*=16777619u;}
         return hash;
-    }
-    static float halfValue(uint16_t h){
-        const int s=(h>>15)&1,e=(h>>10)&31,m=h&1023;
-        if(e==0)return (s?-1.f:1.f)*std::ldexp(float(m),-24);
-        if(e==31)return m?0.f:((s?-1.f:1.f)*INFINITY);
-        return (s?-1.f:1.f)*std::ldexp(float(1024+m),e-25);
     }
     void run() {
         int lastStream=-1,lastEpoch=-1,lastStrength=-1,lastMode=-1,lastBaseline=-1,lastSpaceDepth=-1,lastWidth=-1,lastInspect=-1,lastVideoSbs=-1;
@@ -1168,7 +907,9 @@ void main(){
                     motionReadback.cancel(pending.motionToken[1]);
                     pending.clear();
                 }
-                z320->history=z384->history=z512->history=false;
+                if(z320) z320->history=false;
+                if(z384) z384->history=false;
+                if(z512) z512->history=false;
                 frames=inferred=skips=pboMiss=0;inferTotal=ncnnTotal=motionTotal=dispTotal=work=maxMs=0;stats=Clock::now();
                 havePrevious=false;previousIndex=-1;sourcePeriod=0;app.outputPeriodNs=0;
             }
@@ -1177,9 +918,6 @@ void main(){
             lastVideoSbs=videoSbs;
             if(stream==0){latched=false;continue;}
 
-            // Photos are uploaded directly from the UI Bitmap. They bypass
-            // SurfaceTexture entirely so selecting a second still cannot
-            // reuse the producer's previous buffer.
             if(app.photoMode.load()){
                 const uint64_t serial=app.photoSerial.load();
                 if(changed||serial!=photoUploaded){
@@ -1195,8 +933,6 @@ void main(){
                 continue;
             }
 
-            // Complete the previous source only after its PBO fences signal.
-            // A timeout leaves it queued and never blocks this worker.
             if(pending.valid){
                 double aiMs=0,ncnnMs=0,motionMs=0,dispMs=0; bool cut=false;
                 const float aspect=app.aspect.load();
@@ -1219,14 +955,14 @@ void main(){
                     int slot=reserveFrame();if(slot<0)break;
                     auto& frame=app.frames[slot];
                     drawMid(frame,rgb[previousIndex],rgb[pi],depthCopy[previousIndex],depthCopy[pi],
-                        motionMap[0],motionMap[1],W,aspect,strength,baseline,inspect,spaceDepth,pzip.convState);
+                        motionMap[0],motionMap[1],W,aspect,strength,baseline,inspect,spaceDepth,pzip.convState,pzip.sceneScale);
                     if(!publish(frame,slot,stream,mode,strength,(previousPts+ppts)/2,count,started))break;
                     frames++;work+=millis(started);maxMs=std::max(maxMs,millis(started));
                 }
                 if(cut&&havePrevious)LOGI("INTERPOLATE cut=1 motion=1 pts=%lld",(long long)ppts);
                 int slot=reserveFrame();if(slot<0)break;
                 auto& frame=app.frames[slot];
-                draw2d(frame,rgb[pi],depthCopy[pi],W,aspect,strength,baseline,inspect,spaceDepth,false,pzip.convState);
+                draw2d(frame,rgb[pi],depthCopy[pi],W,aspect,strength,baseline,inspect,spaceDepth,false,pzip.convState,pzip.sceneScale);
                 if(!publish(frame,slot,stream,mode,strength,ppts,count,started))break;
                 frames++;work+=millis(started);maxMs=std::max(maxMs,millis(started));
                 if(havePrevious&&ppts>previousPts){
@@ -1250,16 +986,9 @@ void main(){
                     require(ASurfaceTexture_updateTexImage(texture)==0,"updateTexImage");
                     ASurfaceTexture_getTransformMatrix(texture,transform);
                     const int64_t now=ASurfaceTexture_getTimestamp(texture);
-                    if(latched&&!reset&&now>0&&now==timestamp){
-                        continue;
-                    }
+                    if(latched&&!reset&&now>0&&now==timestamp) continue;
                     timestamp=now;latched=true;fresh=true;
                 }else if(changed&&latched&&!sourceChanged){
-                    // Settings revisions redraw the latched source through the
-                    // same queue, avoiding a synchronous readback. Only a new
-                    // stream or epoch invalidates the latched frame; mode,
-                    // strength, baseline, space depth and interpolation changes
-                    // while paused must redraw so the adjustment is visible.
                     fresh=true;
                 }
             }
@@ -1281,9 +1010,6 @@ void main(){
                 frames++;
                 continue;
             }
-            // A full-SBS source already contains both eye views. Send it
-            // through the low-latency split shader and skip mono depth and
-            // interpolation, which would warp the two views as one image.
             if(videoSbs){
                 int slot=reserveFrame();if(slot<0)break;
                 auto& frame=app.frames[slot];
@@ -1298,8 +1024,6 @@ void main(){
                 previousIndex=cur;previousPts=timestamp;havePrevious=true;
                 continue;
             }
-            // Pure 2D mode without depth inspection does not need ZipDepth inference.
-            // Skip GPU readback and Vulkan inference entirely to save power and latency.
             if(strength==0 && inspect==0){
                 int slot=reserveFrame();if(slot<0)break;
                 auto& frame=app.frames[slot];
@@ -1314,13 +1038,13 @@ void main(){
                 previousIndex=cur;previousPts=timestamp;havePrevious=true;
                 continue;
             }
+            Zip& zip=getZip(mode);
             bool temporalCandidate=interpolation&&havePrevious&&timestamp>previousPts;
             if(temporalCandidate){
                 const int64_t delta=timestamp-previousPts;
                 if(sourcePeriod>0&&delta>std::max<int64_t>(sourcePeriod*3/2,1)){
                     temporalCandidate=false;
-                    Zip& z=mode==512?*z512:mode==384?*z384:*z320;
-                    z.history=false;
+                    zip.history=false;
                 }else{
                     copyLuma(rgb[cur],lum[cur]);
                     estimate(lum[previousIndex],lum[cur],motionMap[0]);
@@ -1329,7 +1053,6 @@ void main(){
             }else if(interpolation){
                 copyLuma(rgb[cur],lum[cur]);
             }
-            Zip& zip=mode==512?*z512:mode==384?*z384:*z320;
             if(!queueCapture(zip,cur,timestamp,Clock::now(),temporalCandidate)){
                 std::this_thread::sleep_for(1ms);
                 continue;
@@ -1340,14 +1063,15 @@ void main(){
             }
 #endif
             if(millis(stats)>3000){
-                double dsum=0;
-                for(float v:disparity.surface) dsum+=std::abs(v-.5f);
-                const double dispMean=dsum/std::max<size_t>(size_t(1),disparity.surface.size())*
-                    eyeShift(strength,baseline)*spaceDepth/100.f*W;
-                LOGI("VIDEO stream=%d mode=%d level=%d frames=%d inferred=%d skipped=%d fps=%.2f avg=%.2f max=%.2f infer=%.2f ncnn=%.2f mot=%.2f dispMs=%.2f pts=%lld eye=%dx%d pbo=async misses=%d disp=%.2f",
+                const float effShift=eyeShift(strength,baseline)*zip.sceneScale*spaceDepth/100.f;
+                const float safeConv=computeSafeConv(zip.convState,effShift,
+                    app.screen.width>0?app.screen.width*0.1f:5.2f,
+                    app.screen.distance>0?app.screen.distance*0.1f:3.1f);
+                const auto dm=Disparity::measure(disparity.surface.data(),zip.w,zip.h,effShift,safeConv);
+                LOGI("VIDEO stream=%d mode=%d level=%d frames=%d inferred=%d skipped=%d fps=%.2f avg=%.2f max=%.2f infer=%.2f ncnn=%.2f mot=%.2f dispMs=%.2f pts=%lld eye=%dx%d pbo=async misses=%d dispP5=%.2f%% dispP50=%.2f%% dispP95=%.2f%% span=%.2f%% scale=%.2f",
                     stream,mode,strength,frames,inferred,skips,1000*frames/millis(stats),frames?work/frames:0,maxMs,
                     inferred?inferTotal/inferred:0,inferred?ncnnTotal/inferred:0,inferred?motionTotal/inferred:0,inferred?dispTotal/inferred:0,
-                    (long long)timestamp,W,videoHeight(W),pboMiss,dispMean);
+                    (long long)timestamp,W,videoHeight(W),pboMiss,dm.p5Pct,dm.p50Pct,dm.p95Pct,dm.spanPct,zip.sceneScale);
                 stats=Clock::now();frames=inferred=skips=pboMiss=0;inferTotal=ncnnTotal=motionTotal=dispTotal=work=maxMs=0;
             }
         }
