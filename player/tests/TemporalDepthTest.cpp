@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -55,7 +56,13 @@ std::vector<std::vector<float>> runLegacyBlend(
 
 } // namespace
 
-int main() { std::setvbuf(stdout, nullptr, _IONBF, 0);
+int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    const bool e7 = argc == 2 && std::strcmp(argv[1], "--e7") == 0;
+    if (argc != 1 && !e7) return 2;
+    const auto preset = e7 ? pilivr::TemporalDepthConfig::forDa2E7()
+                           : pilivr::TemporalDepthConfig::forViTW8A8();
+    std::printf("DA2 filter: %s\n", e7 ? "E7" : "original");
     // 1. Static dark-scene W8A8/ViT flicker + spikes vs legacy EMA.
     {
         const int W = 128, H = 72, T = 40;
@@ -88,7 +95,7 @@ int main() { std::setvbuf(stdout, nullptr, _IONBF, 0);
         const auto legacyOut = runLegacyBlend(depths, lumas);
         const float legacyFlicker = computeFlicker(legacyOut);
 
-        pilivr::TemporalDepthStabilizer stab(W, H, pilivr::TemporalDepthConfig::forViTW8A8());
+        pilivr::TemporalDepthStabilizer stab(W, H, preset);
         std::vector<std::vector<float>> newOut;
         for (int t = 0; t < T; ++t) {
             std::vector<float> d = depths[t];
@@ -128,7 +135,7 @@ int main() { std::setvbuf(stdout, nullptr, _IONBF, 0);
 
         const float rawFlicker = computeFlicker(depths);
         const float legacyFlicker = computeFlicker(runLegacyBlend(depths, lumas));
-        pilivr::TemporalDepthStabilizer stab(W, H, pilivr::TemporalDepthConfig::forViTW8A8());
+        pilivr::TemporalDepthStabilizer stab(W, H, preset);
         std::vector<std::vector<float>> newOut;
         for (int t = 0; t < T; ++t) {
             std::vector<float> d = depths[t];
@@ -146,7 +153,7 @@ int main() { std::setvbuf(stdout, nullptr, _IONBF, 0);
         const int W = 64, H = 36;
         const size_t N = static_cast<size_t>(W * H);
         std::vector<float> d0(N, 0.2f), y0(N, 0.4f);
-        pilivr::TemporalDepthStabilizer stab(W, H, pilivr::TemporalDepthConfig::forViTW8A8());
+        pilivr::TemporalDepthStabilizer stab(W, H, preset);
         stab.process(d0.data(), y0.data(), false);
 
         std::vector<float> d1(N, 0.2f), y1(N, 0.4f);
@@ -168,7 +175,7 @@ int main() { std::setvbuf(stdout, nullptr, _IONBF, 0);
         const int W = 64, H = 36;
         const size_t N = static_cast<size_t>(W * H);
         std::vector<float> d0(N, 0.3f), y0(N, 0.5f);
-        pilivr::TemporalDepthStabilizer stab(W, H, pilivr::TemporalDepthConfig::forZipW8A16());
+        pilivr::TemporalDepthStabilizer stab(W, H, e7 ? preset : pilivr::TemporalDepthConfig::forZipW8A16());
         stab.process(d0.data(), y0.data(), false);
 
         std::vector<float> target(N, 0.3f);
@@ -195,7 +202,7 @@ int main() { std::setvbuf(stdout, nullptr, _IONBF, 0);
         for (size_t i = 0; i < N; ++i) {
             y0[i] = (i % 2 == 0) ? 0.1f : 0.8f;
         }
-        pilivr::TemporalDepthStabilizer stab(W, H, pilivr::TemporalDepthConfig::forViTW8A8());
+        pilivr::TemporalDepthStabilizer stab(W, H, preset);
         stab.process(d0.data(), y0.data(), false);
 
         std::vector<float> d1(N, 0.75f), y1(N, 0.1f);
@@ -213,7 +220,7 @@ int main() { std::setvbuf(stdout, nullptr, _IONBF, 0);
         const int W = 64, H = 36;
         const size_t N = static_cast<size_t>(W * H);
         std::vector<float> d0(N, 0.4f), y0(N, 0.3f);
-        pilivr::TemporalDepthStabilizer stab(W, H, pilivr::TemporalDepthConfig::forViTW8A8());
+        pilivr::TemporalDepthStabilizer stab(W, H, preset);
         stab.process(d0.data(), y0.data(), false);
 
         std::vector<float> d1(N, 0.42f), y1(N, 0.55f);
@@ -247,7 +254,7 @@ int main() { std::setvbuf(stdout, nullptr, _IONBF, 0);
                 d1[i] = 0.85f;
             }
         }
-        pilivr::TemporalDepthStabilizer stab(W, H, pilivr::TemporalDepthConfig::forViTW8A8());
+        pilivr::TemporalDepthStabilizer stab(W, H, preset);
         stab.processRGBA(d0.data(), rgba0.data(), false);
         stab.processRGBA(d1.data(), rgba1.data(), false);
 
@@ -270,7 +277,7 @@ int main() { std::setvbuf(stdout, nullptr, _IONBF, 0);
                 y0[static_cast<size_t>(y * W + x)] = 0.415f; // almost same luma as background!
             }
         }
-        pilivr::TemporalDepthStabilizer stab(W, H, pilivr::TemporalDepthConfig::forViTW8A8());
+        pilivr::TemporalDepthStabilizer stab(W, H, preset);
         stab.process(d0.data(), y0.data(), false);
 
         // Next frame: foreground edge retreats 1px right (x=16 is uncovered background, mild dY=0.015)
@@ -316,12 +323,12 @@ int main() { std::setvbuf(stdout, nullptr, _IONBF, 0);
         renderPanFrame(0, d0, rgba0);
         renderPanFrame(4, d1, rgba1); // 4px horizontal pan shifts pillar edges across ~50% of frame
 
-        pilivr::TemporalDepthStabilizer stab(W, H, pilivr::TemporalDepthConfig::forViTW8A8());
+        pilivr::TemporalDepthStabilizer stab(W, H, preset);
         stab.processRGBA(d0.data(), rgba0.data(), false);
         const auto st = stab.processRGBA(d1.data(), rgba1.data(), false);
 
         // Also check estimateParamsRGBA panScale on the same pan transition.
-        pilivr::TemporalDepthStabilizer stabGpu(W, H, pilivr::TemporalDepthConfig::forViTW8A8());
+        pilivr::TemporalDepthStabilizer stabGpu(W, H, preset);
         std::vector<float> g0, g1;
         std::vector<uint8_t> gr0, gr1;
         renderPanFrame(0, g0, gr0);
@@ -341,7 +348,7 @@ int main() { std::setvbuf(stdout, nullptr, _IONBF, 0);
     {
         const int W = 64, H = 36;
         const size_t N = static_cast<size_t>(W * H);
-        pilivr::TemporalDepthStabilizer stab(W, H, pilivr::TemporalDepthConfig::forViTW8A8());
+        pilivr::TemporalDepthStabilizer stab(W, H, preset);
         std::vector<float> baseD(N);
         for (int y = 0; y < H; ++y) {
             for (int x = 0; x < W; ++x) {
@@ -385,7 +392,7 @@ int main() { std::setvbuf(stdout, nullptr, _IONBF, 0);
                 rgba[i * 4 + 2] = v;
             }
         }
-        pilivr::TemporalDepthStabilizer stab(W, H, pilivr::TemporalDepthConfig::forViTW8A8());
+        pilivr::TemporalDepthStabilizer stab(W, H, preset);
         const auto p0 = stab.estimateParamsRGBA(d0.data(), rgba.data(), false);
         assert(p0.enabled && p0.reset);
         const auto p1 = stab.estimateParamsRGBA(d1.data(), rgba.data(), false);
@@ -397,9 +404,45 @@ int main() { std::setvbuf(stdout, nullptr, _IONBF, 0);
         assert(std::abs(p1.affineShift - 0.05f) < 0.03f);
     }
 
-    // 12. Throughput benchmark @ DA2 unified tiers (322x182, 518x294, 644x364):
+    // Repeated identical RGB with a sustained depth step must still converge.
+    // A seek must discard both full-resolution and subsampled history.
+    {
+        constexpr int W = 96, H = 54, N = W * H;
+        pilivr::TemporalDepthStabilizer cpu(W, H, preset), gpu(W, H, preset);
+        std::vector<uint8_t> rgba(N * 4, 110);
+        std::vector<float> d(N), source(N);
+        for (int i = 0; i < N; ++i) source[i] = 0.2f + 0.5f * (i % W) / W;
+        for (int t = 0; t <= 24; ++t) {
+            d = source;
+            if (t > 0) {
+                for (int y = 20; y < 34; ++y)
+                    for (int x = 40; x < 56; ++x) d[y * W + x] += 0.20f;
+            }
+            const auto params = gpu.estimateParamsRGBA(d.data(), rgba.data());
+            assert(params.reset == (t == 0));
+            assert(params.cfg.baseKeep == preset.baseKeep);
+            const auto stats = cpu.processRGBA(d.data(), rgba.data());
+            assert(!stats.sceneCut);
+        }
+        const float residual = std::abs(d[N/2 + W/2] - source[N/2 + W/2] - 0.2f);
+        std::printf("[Tracking] Persistent step error after 24 frames %.6f\n", residual);
+        assert(residual < 0.02f);
+        std::fill(d.begin(), d.end(), 0.19f);
+        assert(gpu.estimateParamsRGBA(d.data(), rgba.data(), true).reset);
+        assert(cpu.processRGBA(d.data(), rgba.data(), true).sceneCut);
+        assert(std::all_of(d.begin(), d.end(), [](float v) { return v == 0.19f; }));
+        gpu.reset();
+        cpu.reset();
+        assert(!cpu.hasHistory());
+        assert(gpu.estimateParamsRGBA(source.data(), rgba.data()).reset);
+        d = source;
+        cpu.processRGBA(d.data(), rgba.data());
+        assert(d == source);
+    }
+
+    // 12. Throughput benchmark @ DA2 unified tiers (322x182, 448x252, 518x294, 644x364):
     //     full CPU processRGBA vs GPU-offloaded estimateParamsRGBA (< 0.10 ms CPU).
-    for (auto res : {std::pair<int, int>{322, 182}, std::pair<int, int>{518, 294}, std::pair<int, int>{644, 364}}) {
+    for (auto res : {std::pair<int, int>{322, 182}, std::pair<int, int>{448, 252}, std::pair<int, int>{518, 294}, std::pair<int, int>{644, 364}}) {
         const int W = res.first, H = res.second;
         const size_t N = static_cast<size_t>(W * H);
         std::vector<float> d(N, 0.5f);
@@ -410,7 +453,7 @@ int main() { std::setvbuf(stdout, nullptr, _IONBF, 0);
             rgba[i * 4 + 1] = static_cast<uint8_t>((i * 5) & 255);
             rgba[i * 4 + 2] = static_cast<uint8_t>((i * 7) & 255);
         }
-        pilivr::TemporalDepthStabilizer stab(W, H, pilivr::TemporalDepthConfig::forViTW8A8());
+        pilivr::TemporalDepthStabilizer stab(W, H, preset);
         stab.processRGBA(d.data(), rgba.data(), false);
         const int iters = 60;
         const auto t0 = std::chrono::steady_clock::now();
@@ -420,7 +463,7 @@ int main() { std::setvbuf(stdout, nullptr, _IONBF, 0);
         const auto t1 = std::chrono::steady_clock::now();
         const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
 
-        pilivr::TemporalDepthStabilizer stabGpu(W, H, pilivr::TemporalDepthConfig::forViTW8A8());
+        pilivr::TemporalDepthStabilizer stabGpu(W, H, preset);
         stabGpu.estimateParamsRGBA(d.data(), rgba.data(), false);
         const auto g0 = std::chrono::steady_clock::now();
         for (int k = 0; k < iters * 5; ++k) {

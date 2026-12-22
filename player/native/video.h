@@ -1,9 +1,13 @@
 #pragma once
 #include "common.h"
 #include "qnn_depth.h"
+#include "caption_gl.h"
 #include "temporal_depth.h"
 #include "disparity.h"
 #include "disparity_gpu.h"
+#if PILI_TEST
+#include "video_diagnostics.h"
+#endif
 #include <net.h>
 #include <gpu.h>
 #include <cpu.h>
@@ -53,11 +57,12 @@ struct PixelReadback {
         glFlush();
         return i;
     }
-    // Poll a previously-issued token. Mapping only happens after a signaled
-    // fence, so this call never stalls the CPU for a GPU readback.
-    PollState poll(int token,void* dst,size_t bytes){
+    // One bounded wait budget shared by the RGB and both optional flow PBOs.
+    // A timeout returns to the worker so it can process seek/config/quit.
+    PollState poll(int token,void* dst,size_t bytes,Clock::time_point deadline){
         if(token<0||token>=2||!fence[token]||bytes>capacity)return PollState::Failed;
-        const GLenum status=glClientWaitSync(fence[token],0,0);
+        const auto left=std::chrono::duration_cast<std::chrono::nanoseconds>(deadline-Clock::now()).count();
+        const GLenum status=glClientWaitSync(fence[token],0,left>0 ? GLuint64(left) : 0);
         if(status==GL_TIMEOUT_EXPIRED)return PollState::Pending;
         if(status==GL_WAIT_FAILED){
             glDeleteSync(fence[token]);fence[token]=nullptr;
@@ -94,14 +99,23 @@ struct Zip {
     bool isDa2=false;
     pilivr::TemporalDepthStabilizer stabilizer;
     pilivr::TemporalFrameParams lastTempParams{};
-    GLuint small=0,depth=0;
+    GLuint small=0,depth=0,priorDepthTex=0;
     std::vector<uint8_t> rgba;
     std::vector<float> smooth,lastLuma,previousDepth,previousLuma,motFwdF,motRevF;
     bool history=false;
     float loState=0.f,hiState=0.f,convState=0.080f,sceneScale=1.f;
     Zip(AAssetManager* assets,int width,int height,ncnn::PipelineCache* cache):w(width),h(height),n(w*h),
-        rgba(n*4),smooth(n,.5f),lastLuma(n),previousDepth(n,.5f),previousLuma(n) {
+        rgba(n*4),smooth(n,.5f),lastLuma(n) {
         auto t=Clock::now();
+#ifdef PILI_DA2_VARIANT
+        require((w==448 && h==252) || (w==518 && h==294), "Unsupported Stage A resolution");
+        const std::string graph="da2_"+std::to_string(w)+"_" PILI_DA2_VARIANT;
+        qnn=std::make_unique<pilivr_qnn::QnnDepth>(
+            assets,w,h,"qnn/"+graph+"_htp_v69.bin",graph,false,true);
+        require(qnn->ok(),"Invalid DA2 context "+graph);
+        qnnOut.resize(n);
+        usingQnn=isDa2=true;
+#else
         if(w==644 || w==518 || w==322){
             const std::string suffix=(w==322)?"_w8a8":"_w8a8_v2";
             const std::string qAsset="qnn/da2_"+std::to_string(w)+suffix+"_htp_v69.bin";
@@ -124,9 +138,15 @@ struct Zip {
                 usingQnn=true;
             }
         }
-        stabilizer = pilivr::TemporalDepthStabilizer(
-            w, h, isDa2 ? pilivr::TemporalDepthConfig::forViTW8A8()
-                        : pilivr::TemporalDepthConfig::forZipW8A16());
+#endif
+#ifdef PILI_DA2_E7
+        const auto temporalConfig = pilivr::TemporalDepthConfig::forDa2E7();
+        LOGI("DA2 E7 temporal preset, E6 graph %dx%d", w, h);
+#else
+        const auto temporalConfig = isDa2 ? pilivr::TemporalDepthConfig::forViTW8A8()
+                                          : pilivr::TemporalDepthConfig::forZipW8A16();
+#endif
+        stabilizer = pilivr::TemporalDepthStabilizer(w, h, temporalConfig);
         if(!usingQnn){
             net.set_vulkan_device(0);
             net.opt.pipeline_cache=cache;
@@ -146,7 +166,21 @@ struct Zip {
         history=false;loState=hiState=0.f;sceneScale=1.f;stabilizer.reset();
         LOGI("ZipDepth %dx%d %s ready %.0f ms",w,h,usingQnn?"QNN-HTP-V69":"Vulkan",millis(t));
     }
-    ~Zip(){glDeleteTextures(1,&small);glDeleteTextures(1,&depth);}
+    ~Zip(){glDeleteTextures(1,&small);glDeleteTextures(1,&depth);glDeleteTextures(1,&priorDepthTex);}
+    void retainMotionPrior(){
+        // Normal stabilization owns its history. A valid midpoint also needs
+        // the previous maps while normalization overwrites both current maps.
+        previousDepth.resize(n);
+        previousLuma.resize(n);
+        previousDepth.swap(smooth);
+        previousLuma.swap(lastLuma);
+    }
+    void rotateDepthTexture(){
+        // Only a midpoint consumes two surfaces. The first frame and cuts
+        // seed depth directly, with no second texture until the first pair.
+        if(!priorDepthTex)priorDepthTex=makeTexture(w,h,GL_R16F);
+        std::swap(depth,priorDepthTex);
+    }
     static float luma709(const uint8_t* p){
         return (0.2126f*p[0]+0.7152f*p[1]+0.0722f*p[2])*(1.f/255.f);
     }
@@ -225,7 +259,6 @@ struct Zip {
         }
     }
     bool infer(bool useMotionPrior=false,bool externalCut=false,bool skipCpuTemporal=false) {
-        if(history){previousDepth=smooth;previousLuma=lastLuma;}
         ncnn::Mat output;
         const float* raw=nullptr;
         if(usingQnn){
@@ -308,6 +341,7 @@ struct Zip {
         const float norm45=std::clamp(((lo+b45/scale)-start)*inv,0.f,1.f);
         const float convTarget=std::clamp((Disparity::remap(norm45)-.5f)*.72f,0.080f,0.22f);
         convState=stepConvergence(convState,convTarget,history,sceneCut);
+        if(history && useMotionPrior && !sceneCut)retainMotionPrior();
         const bool hasBars=active.hasLetterbox||active.hasPillarbox;
         // When motion-compensated blending runs next, skip unaligned per-pixel blending
         // so moving foreground edges are not double-blended or smeared.
@@ -347,8 +381,8 @@ struct Movie {
     GLuint input=0,fbo=0;
     GLuint reduce=0,reduce2d=0,luma=0,stereo=0,stereo2d=0,intermediate=0,photoTexture=0;
     GLuint gray=0;
-    GLuint rgb[2]{},lum[2]{},depthCopy[2]{},motionMap[2]{};
-    int depthW=0,depthH=0,photoW=0,photoH=0;
+    GLuint rgb[2]{},lum[2]{},motionMap[2]{};
+    int photoW=0,photoH=0;
     uint64_t photoUploaded=0;
     int64_t photoTimestamp=0;
     GLint reduceTransform=-1,reduceMovie=-1,reduce2dSrc=-1,lumaSrc=-1;
@@ -362,10 +396,22 @@ struct Movie {
     bool motionReady=false;
     Disparity disparity;
     DisparityGpu disparityGpu;
+#if PILI_TEST
+    VideoDiagnostics diag;
+    bool gpuSurface=false;
+#endif
+    CaptionFilter captionFilter;
+    CaptionLayers captions;
+    CaptionBox captionBox;
+    ASurfaceTexture* subtitleTexture=nullptr;
+    GLuint subtitleInput=0;
+    uint64_t lastSubtitle=0;
+    bool hasSubtitle=false;
+    float subtitleTransform[16]{};
     ASurfaceTexture* texture=nullptr;
     float transform[16]{};
     std::unique_ptr<ncnn::PipelineCache> pipelines;
-    std::unique_ptr<Zip> z320,z384,z512,z640,z644,z768;
+    std::unique_ptr<Zip> z322,z448,z518,z644;
     PixelReadback rgbaReadback,motionReadback;
     struct PendingCapture {
         bool valid=false, rgbaReady=false, motionReady=false;
@@ -375,14 +421,14 @@ struct Movie {
         int64_t timestamp=0;
         Clock::time_point started{};
         int rgbaToken=-1, motionToken[2]{-1,-1};
-        bool temporalCandidate=false;
+        bool temporalCandidate=false, reproject=false;
         std::vector<uint16_t> motionForward, motionReverse;
         PendingCapture():motionForward(120*67*4),motionReverse(120*67*4){}
         void clear(){
             valid=false; rgbaReady=false; motionReady=false; zip=nullptr;
             sourceIndex=-1; timestamp=0; rgbaToken=-1;
             motionToken[0]=motionToken[1]=-1; motionTokenReady[0]=motionTokenReady[1]=false;
-            temporalCandidate=false;
+            temporalCandidate=false; reproject=false;
         }
     } pending;
 
@@ -393,16 +439,20 @@ struct Movie {
             std::string temp=app.cachePath+".new";
             if(pipelines->save_cache(temp.c_str())==0) rename(temp.c_str(),app.cachePath.c_str());
         };
+        if(mode==448){
+            if(!z448){ z448=std::make_unique<Zip>(app.assets,448,252,pipelines.get()); saveCache(); }
+            return *z448;
+        }
         if(mode==644){
             if(!z644){ z644=std::make_unique<Zip>(app.assets,644,364,pipelines.get()); saveCache(); }
             return *z644;
         }
         if(mode==322){
-            if(!z320){ z320=std::make_unique<Zip>(app.assets,322,182,pipelines.get()); saveCache(); }
-            return *z320;
+            if(!z322){ z322=std::make_unique<Zip>(app.assets,322,182,pipelines.get()); saveCache(); }
+            return *z322;
         }
-        if(!z512){ z512=std::make_unique<Zip>(app.assets,518,294,pipelines.get()); saveCache(); }
-        return *z512;
+        if(!z518){ z518=std::make_unique<Zip>(app.assets,518,294,pipelines.get()); saveCache(); }
+        return *z518;
     }
 
     Movie(App& app,JNIEnv* env):app(app),env(env){
@@ -1012,9 +1062,25 @@ void main(){
 
         estimate=reinterpret_cast<MotionEstimate>(eglGetProcAddress("glTexEstimateMotionQCOM"));
         GLint bx=0,by=0;
-        glGetIntegerv(0x8c90,&bx);glGetIntegerv(0x8c91,&by);
+        // A function pointer alone need not imply support. Query QCOM tokens
+        // only on devices advertising the extension to avoid GL_INVALID_ENUM.
+        GLint extensions=0;
+        glGetIntegerv(GL_NUM_EXTENSIONS,&extensions);
+        for(GLint i=0;estimate && i<extensions;++i){
+            const auto* ext=reinterpret_cast<const char*>(glGetStringi(GL_EXTENSIONS,i));
+            if(ext && !std::strcmp(ext,"GL_QCOM_motion_estimation")){
+                glGetIntegerv(0x8c90,&bx);glGetIntegerv(0x8c91,&by);
+                break;
+            }
+        }
         motionReady=estimate&&bx==8&&by==8;
         app.interpolationAvailable=motionReady;
+#if PILI_TEST
+        diag.init();
+#endif
+#ifdef PILI_DA2_E8
+        LOGI("DA2 E8 GPU reprojection available=%d (interpolation off)",int(motionReady));
+#endif
         LOGI("INTERPOLATE capability=%d block=%dx%d",motionReady?1:0,bx,by);
         LOGI("INTERPOLATE active=%d requested=%d capability=%d",
              (app.interpolate&&motionReady)?1:0,app.interpolate?1:0,motionReady?1:0);
@@ -1033,14 +1099,31 @@ void main(){
         texture=ASurfaceTexture_fromSurfaceTexture(env,st);
         env->DeleteLocalRef(st);
         require(texture,"ASurfaceTexture");
+        // The producer is attached only when an embedded track is requested.
+        // Create the external texture on its owning GL thread before onReady.
+        {
+            auto cls=env->GetObjectClass(app.activity);
+            auto make=env->GetMethodID(cls,"makeSubtitleTexture","(I)Landroid/graphics/SurfaceTexture;");
+            env->DeleteLocalRef(cls);
+            app.checkJNI(env);
+            subtitleInput=makeTexture(0,0,0,true);
+            auto layer=env->CallObjectMethod(app.activity,make,jint(subtitleInput));
+            app.checkJNI(env);
+            require(layer,"Subtitle SurfaceTexture creation");
+            subtitleTexture=ASurfaceTexture_fromSurfaceTexture(env,layer);
+            env->DeleteLocalRef(layer);
+            require(subtitleTexture,"Subtitle ASurfaceTexture");
+        }
         env->CallVoidMethod(app.activity,app.ready);
         app.checkJNI(env);
     }
     ~Movie(){
+        if(subtitleTexture)ASurfaceTexture_release(subtitleTexture);
+        if(subtitleInput)glDeleteTextures(1,&subtitleInput);
         if(texture)ASurfaceTexture_release(texture);
         glDeleteTextures(1,&input);
         for(int i=0;i<2;i++){glDeleteTextures(1,&rgb[i]);glDeleteTextures(1,&lum[i]);
-            glDeleteTextures(1,&depthCopy[i]);glDeleteTextures(1,&motionMap[i]);}
+            glDeleteTextures(1,&motionMap[i]);}
         for(auto& frame:app.frames){
             if(frame.fence)glDeleteSync(frame.fence);
             if(frame.consumerFence)glDeleteSync(frame.consumerFence);
@@ -1127,7 +1210,7 @@ void main(){
         }
         return bad*100>=total*45;
     }
-    bool pollCapture(float aspect,float shift,double& aiMs,double& ncnnMs,double& motionMs,double& dispMs,bool& cut){
+    bool pollCapture(float aspect,float shift,double& aiMs,double& ncnnMs,double& motionMs,double& dispHostMs,bool& cut){
         if(!pending.valid||!pending.zip)return false;
         Zip& zip=*pending.zip;
         auto failPending=[&](){
@@ -1137,8 +1220,9 @@ void main(){
             pending.clear();
             return false;
         };
+        const auto deadline=Clock::now()+1ms;
         if(!pending.rgbaReady){
-            const auto st=rgbaReadback.poll(pending.rgbaToken,zip.rgba.data(),zip.rgba.size());
+            const auto st=rgbaReadback.poll(pending.rgbaToken,zip.rgba.data(),zip.rgba.size(),deadline);
             if(st==PixelReadback::PollState::Pending)return false;
             if(st==PixelReadback::PollState::Failed)return failPending();
             pending.rgbaReady=true;
@@ -1146,25 +1230,40 @@ void main(){
         if(pending.temporalCandidate&&!pending.motionReady){
             if(!pending.motionTokenReady[0]){
                 const auto st=motionReadback.poll(pending.motionToken[0],pending.motionForward.data(),
-                                                  pending.motionForward.size()*sizeof(uint16_t));
+                                                  pending.motionForward.size()*sizeof(uint16_t),deadline);
                 if(st==PixelReadback::PollState::Pending)return false;
                 if(st==PixelReadback::PollState::Failed)return failPending();
                 pending.motionTokenReady[0]=true;
             }
             if(!pending.motionTokenReady[1]){
                 const auto st=motionReadback.poll(pending.motionToken[1],pending.motionReverse.data(),
-                                                  pending.motionReverse.size()*sizeof(uint16_t));
+                                                  pending.motionReverse.size()*sizeof(uint16_t),deadline);
                 if(st==PixelReadback::PollState::Pending)return false;
                 if(st==PixelReadback::PollState::Failed)return failPending();
                 pending.motionTokenReady[1]=true;
             }
             pending.motionReady=true;
         }
+#if PILI_TEST
+        diag.captureReady(disparityGpu);
+#endif
         const auto t=Clock::now();
-        cut=pending.temporalCandidate&&motionCut(pending.motionForward,pending.motionReverse);
+        // A flat/invalid frame discarded CPU history. Never blend stale maps.
+        cut=pending.temporalCandidate && (!zip.history || motionCut(pending.motionForward,pending.motionReverse));
         if(cut) zip.history=false;
         const bool useMotion=pending.temporalCandidate&&!cut;
         const bool gpuTemporal=!useMotion && disparityGpu.init();
+        captionBox={};
+        if(app.captionMode==1 && !app.interpolate && zip.isDa2){
+            captionBox=captionFilter.apply(zip.rgba.data(),zip.w,zip.h);
+            if(captionBox){
+                // QNN, temporal statistics and the GPU guide must all see the
+                // same cleaned input. The full-size movie texture stays intact.
+                glBindTexture(GL_TEXTURE_2D,zip.small);
+                glTexSubImage2D(GL_TEXTURE_2D,0,0,captionBox.top,zip.w,captionBox.bottom-captionBox.top,
+                                GL_RGBA,GL_UNSIGNED_BYTE,zip.rgba.data()+4*zip.w*captionBox.top);
+            }
+        }
         const auto tNcnn=Clock::now();
         const bool inferCut=zip.infer(useMotion,cut,gpuTemporal);
         if(inferCut) cut=true;
@@ -1175,12 +1274,22 @@ void main(){
             zip.blendMotion(pending.motionForward,pending.motionReverse);
             motionMs=millis(tMot);
         }
+        if(useMotion&&!cut) zip.rotateDepthTexture();
         const auto tDisp=Clock::now();
         const float effectiveShift=shift*zip.sceneScale;
         const bool runGpuTemp=gpuTemporal && zip.lastTempParams.enabled;
         if(!runGpuTemp) disparityGpu.resetTemporal();
-        if(!disparityGpu.run(zip.smooth.data(),zip.small,zip.depth,zip.w,zip.h,effectiveShift,aspect,
-                             runGpuTemp ? &zip.lastTempParams : nullptr)){
+#if PILI_TEST
+        diag.begin("disp",zip.w);
+#endif
+        const bool gpuOk=disparityGpu.run(zip.smooth.data(),zip.small,zip.depth,zip.w,zip.h,effectiveShift,aspect,
+                             runGpuTemp ? &zip.lastTempParams : nullptr,
+                             pending.reproject ? motionMap[0] : 0, pending.reproject ? motionMap[1] : 0);
+#if PILI_TEST
+        diag.end(gpuOk);
+        gpuSurface=gpuOk;
+#endif
+        if(!gpuOk){
             if(runGpuTemp){
                 zip.stabilizer.processRGBA(zip.smooth.data(),zip.rgba.data(),cut);
             }
@@ -1188,7 +1297,7 @@ void main(){
             glBindTexture(GL_TEXTURE_2D,zip.depth);
             glTexSubImage2D(GL_TEXTURE_2D,0,0,0,zip.w,zip.h,GL_RED,GL_FLOAT,data);
         }
-        dispMs=millis(tDisp);
+        dispHostMs=millis(tDisp);
         aiMs=millis(t);
         return true;
     }
@@ -1197,18 +1306,6 @@ void main(){
         glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,source);
         glUniform1i(lumaSrc,0);
         glViewport(0,0,960,536);glDrawArrays(GL_TRIANGLES,0,3);
-    }
-    void copyDepth(GLuint source,GLuint target,int w,int h){
-        attach(fbo,source);glBindTexture(GL_TEXTURE_2D,target);
-        glCopyTexSubImage2D(GL_TEXTURE_2D,0,0,0,0,0,w,h);
-    }
-    void ensureDepth(int w,int h){
-        if(depthW==w&&depthH==h)return;
-        for(int i=0;i<2;i++){
-            if(depthCopy[i])glDeleteTextures(1,&depthCopy[i]);
-            depthCopy[i]=makeTexture(w,h,GL_R16F);
-        }
-        depthW=w;depthH=h;
     }
     static float effectiveShift(int strength,int baseline,float sceneScale,int spaceDepth){
         return eyeShift(strength,baseline)*sceneScale*float(std::clamp(spaceDepth,75,135))/100.f;
@@ -1240,6 +1337,13 @@ void main(){
             glUniform1f(stereo2dOffset,shift);
             glDrawArrays(GL_TRIANGLES,0,3);
         }
+        if(!inspection && !app.photoMode){
+            if(!sbs && depthTex && captionBox && pending.zip){
+                auto& zip=*pending.zip;
+                captions.protect(source,captionBox,zip.w,zip.h,shift,W,H,w,h);
+            }
+            drawSubtitle(W,H,w,h);
+        }
         if(inspection&&!sbs&&depthTex!=0){
             const float size=inspection==1?1.f:std::min(.298f*W/w,.342f*H/h);
             const int dw=std::max(1,int(std::lround(w*size))),dh=std::max(1,int(std::lround(h*size)));
@@ -1253,6 +1357,17 @@ void main(){
             for(int i=0;i<2;i++){glViewport(i*W+dx,dy,dw,dh);glDrawArrays(GL_TRIANGLES,0,3);}
         }
         glcheck("stereo2d frame");
+    }
+    void drawSubtitle(int W,int H,int w,int h){
+        if(!subtitleTexture||app.captionMode!=2)return;
+        const auto version=app.subtitleSerial.load();
+        if(version!=lastSubtitle){
+            lastSubtitle=version;
+            glActiveTexture(GL_TEXTURE0);
+            hasSubtitle=ASurfaceTexture_updateTexImage(subtitleTexture)==0;
+            if(hasSubtitle)ASurfaceTexture_getTransformMatrix(subtitleTexture,subtitleTransform);
+        }
+        if(hasSubtitle)captions.overlay(subtitleInput,subtitleTransform,W,H,w,h);
     }
     void drawMid(Frame& frame,GLuint A,GLuint B,GLuint DA,GLuint DB,GLuint F,GLuint R,
                  int W,float aspect,int strength,int baseline,int inspection,int spaceDepth=100,float convBase=0.06f,float sceneScale=1.f){
@@ -1284,6 +1399,7 @@ void main(){
             glUniform1i(grayInterpOn,app.interpActive.load()?1:0);
             for(int i=0;i<2;i++){glViewport(i*W+dx,dy,dw,dh);glDrawArrays(GL_TRIANGLES,0,3);}
         }
+        if(!inspection)drawSubtitle(W,H,w,h);
         glcheck("interpolated midpoint");
     }
     int reserveFrame(){
@@ -1344,6 +1460,7 @@ void main(){
         uint64_t count=0,got=0,serial=0;
         int64_t timestamp=0,previousPts=0,sourcePeriod=0;
         bool latched=false,havePrevious=false,lastInterpolation=false;
+        int lastCaptionMode=-1;
         int previousIndex=-1;
         auto stats=Clock::now(), fpsWin=Clock::now();
         int fpsRealCnt=0, fpsOutCnt=0;
@@ -1360,24 +1477,26 @@ void main(){
         double inferTotal=0,ncnnTotal=0,motionTotal=0,dispTotal=0,work=0,maxMs=0;
         int frames=0,inferred=0,skips=0,pboMiss=0;
         while(!app.quit){
-            std::unique_lock lock(app.workMutex);
-            const auto wakePeriod=pending.valid?1ms:100ms;
-            const bool woke=app.cv.wait_for(lock,wakePeriod,[&]{
-                return app.quit||app.signaled.load()!=got||app.revision.load()!=serial;
-            });
-            lock.unlock();
+            // While a capture is in flight its fence is the only wait point.
+            // A fresh SurfaceTexture signal is consumed after that capture.
+            if(!pending.valid){
+                std::unique_lock lock(app.workMutex);
+                if(!app.cv.wait_for(lock,100ms,[&]{
+                    return app.quit||app.signaled.load()!=got||app.revision.load()!=serial;
+                }))continue;
+            }
             if(app.quit)break;
             const auto rev=app.revision.load(), signal=app.signaled.load();
             bool changed=rev!=serial;
             bool signalFresh=signal!=got;
-            if(!woke&&!pending.valid)continue;
             serial=rev;
             int stream=app.stream,mode=app.mode,strength=app.strength,epoch=app.epoch;
             int baseline=app.baseline,spaceDepth=app.spaceDepth,W=app.renderWidth;
             bool interpolation=app.interpolate&&motionReady;
             bool videoSbs=app.videoSbs.load();
             bool sourceChanged=stream!=lastStream||epoch!=lastEpoch;
-            bool reset=sourceChanged||mode!=lastMode||strength!=lastStrength||
+            const int captionsNow=app.captionMode.load();
+            bool reset=sourceChanged||captionsNow!=lastCaptionMode||mode!=lastMode||strength!=lastStrength||
                 baseline!=lastBaseline||spaceDepth!=lastSpaceDepth||W!=lastWidth||
                 interpolation!=lastInterpolation||int(videoSbs)!=lastVideoSbs;
             if(interpolation!=lastInterpolation)
@@ -1386,19 +1505,28 @@ void main(){
             bool inspectionChanged=lastInspect!=inspect;
             lastInspect=inspect;
             if(reset){
+                captionBox={};
+                if(sourceChanged){
+                    hasSubtitle=false;
+                    lastSubtitle=app.subtitleResetSerial.load();
+                }
                 if(pending.valid){
                     rgbaReadback.cancel(pending.rgbaToken);
                     motionReadback.cancel(pending.motionToken[0]);
                     motionReadback.cancel(pending.motionToken[1]);
                     pending.clear();
                 }
+#if PILI_TEST
+                diag.reset();
+#endif
                 auto resetZip=[](std::unique_ptr<Zip>& z){ if(z){ z->history=false; z->stabilizer.reset(); z->lastTempParams=pilivr::TemporalFrameParams{}; } };
-                resetZip(z320); resetZip(z384); resetZip(z512); resetZip(z640); resetZip(z644); resetZip(z768);
+                resetZip(z322); resetZip(z448); resetZip(z518); resetZip(z644);
                 disparityGpu.resetTemporal();
                 frames=inferred=skips=pboMiss=0;inferTotal=ncnnTotal=motionTotal=dispTotal=work=maxMs=0;stats=Clock::now();
                 fpsRealCnt=fpsOutCnt=0;fpsWin=Clock::now();
                 havePrevious=false;previousIndex=-1;sourcePeriod=0;app.outputPeriodNs=0;
             }
+            lastCaptionMode=captionsNow;
             lastStream=stream;lastEpoch=epoch;lastMode=mode;lastStrength=strength;
             lastBaseline=baseline;lastSpaceDepth=spaceDepth;lastWidth=W;lastInterpolation=interpolation;
             lastVideoSbs=videoSbs;
@@ -1420,27 +1548,23 @@ void main(){
             }
 
             if(pending.valid){
-                double aiMs=0,ncnnMs=0,motionMs=0,dispMs=0; bool cut=false;
+                double aiMs=0,ncnnMs=0,motionMs=0,dispHostMs=0; bool cut=false;
                 const float aspect=app.aspect.load();
                 const float shift=effectiveShift(strength,baseline,1.f,spaceDepth);
-                if(!pollCapture(aspect,shift,aiMs,ncnnMs,motionMs,dispMs,cut)){
+                if(!pollCapture(aspect,shift,aiMs,ncnnMs,motionMs,dispHostMs,cut)){
                     ++pboMiss;
-                    std::this_thread::sleep_for(1ms);
                     continue;
                 }
                 Zip& pzip=*pending.zip;
                 const int pi=pending.sourceIndex;
                 const int64_t ppts=pending.timestamp;
                 const bool temporal=interpolation&&pending.temporalCandidate&&!cut;
-                ensureDepth(pzip.w,pzip.h);
-                glBindTexture(GL_TEXTURE_2D,pzip.depth);
-                copyDepth(pzip.depth,depthCopy[pi],pzip.w,pzip.h);
                 auto started=pending.started;
-                ++inferred;++fpsRealCnt;inferTotal+=aiMs;ncnnTotal+=ncnnMs;motionTotal+=motionMs;dispTotal+=dispMs;
+                ++inferred;++fpsRealCnt;inferTotal+=aiMs;ncnnTotal+=ncnnMs;motionTotal+=motionMs;dispTotal+=dispHostMs;
                 if(temporal&&havePrevious&&ppts>previousPts){
                     int slot=reserveFrame();if(slot<0)break;
                     auto& frame=app.frames[slot];
-                    drawMid(frame,rgb[previousIndex],rgb[pi],depthCopy[previousIndex],depthCopy[pi],
+                    drawMid(frame,rgb[previousIndex],rgb[pi],pzip.priorDepthTex,pzip.depth,
                         motionMap[0],motionMap[1],W,aspect,strength,baseline,inspect,spaceDepth,pzip.convState,pzip.sceneScale);
                     if(!publish(frame,slot,stream,mode,strength,(previousPts+ppts)/2,count,started))break;
                     frames++;fpsOutCnt++;work+=millis(started);maxMs=std::max(maxMs,millis(started));
@@ -1448,9 +1572,19 @@ void main(){
                 if(cut&&havePrevious)LOGI("INTERPOLATE cut=1 motion=1 pts=%lld",(long long)ppts);
                 int slot=reserveFrame();if(slot<0)break;
                 auto& frame=app.frames[slot];
-                draw2d(frame,rgb[pi],depthCopy[pi],W,aspect,strength,baseline,inspect,spaceDepth,false,pzip.convState,pzip.sceneScale);
+                draw2d(frame,rgb[pi],pzip.depth,W,aspect,strength,baseline,inspect,spaceDepth,false,pzip.convState,pzip.sceneScale);
                 if(!publish(frame,slot,stream,mode,strength,ppts,count,started))break;
                 frames++;fpsOutCnt++;work+=millis(started);maxMs=std::max(maxMs,millis(started));
+#if PILI_TEST
+                LOGI("PIPE_TIMING width=%d processMs=%.4f dispHostMs=%.4f",pzip.w,millis(started),dispHostMs);
+                if(gpuSurface&&millis(stats)>3000){
+                    const float effShift=shift*pzip.sceneScale;
+                    const float conv=computeSafeConv(pzip.convState,effShift,
+                        app.screen.width>0?app.screen.width*0.1f:5.2f,
+                        app.screen.distance>0?app.screen.distance*0.1f:3.1f);
+                    diag.schedule(disparityGpu.bOutLast,pzip.w,pzip.h,effShift,conv);
+                }
+#endif
                 if(havePrevious&&ppts>previousPts){
                     const int64_t delta=ppts-previousPts;
                     if(delta>=1000000LL&&delta<=200000000LL)
@@ -1484,6 +1618,7 @@ void main(){
             if(!app.playing&&!changed&&!preview)continue;
             if(!latched)continue;
 
+            const auto started=Clock::now();
             const int cur=previousIndex<0?0:(previousIndex+1)&1;
             attach(fbo,rgb[cur]);
             use(reduce,reduceTransform,reduceMovie);
@@ -1526,26 +1661,41 @@ void main(){
                 continue;
             }
             Zip& zip=getZip(mode);
-            bool temporalCandidate=interpolation&&havePrevious&&timestamp>previousPts;
-            if(temporalCandidate){
-                const int64_t delta=timestamp-previousPts;
-                if(sourcePeriod>0&&delta>std::max<int64_t>(sourcePeriod*3/2,1)){
-                    temporalCandidate=false;
+            // Independent from frame interpolation. The new depth path keeps
+            // both flow maps on GPU and never queues motion PBO readbacks.
+            bool reproject=false;
+#ifdef PILI_DA2_E8
+            reproject=!interpolation && motionReady && strength>0 && disparityGpu.init();
+#endif
+            const bool needFlow=interpolation||reproject;
+            const int64_t delta=timestamp-previousPts;
+            bool pair=needFlow && havePrevious && delta>0;
+            if(needFlow){
+                // Always seed the next pair even when this pair has a PTS gap.
+#if PILI_TEST
+                diag.begin(pair?"flow":"luma",zip.w);
+#endif
+                copyLuma(rgb[cur],lum[cur]);
+                if(havePrevious && (delta<=0 || delta>200000000LL ||
+                                    (sourcePeriod>0 && delta>sourcePeriod*3/2))){
+                    pair=false;
                     zip.history=false;
                     zip.stabilizer.reset();
                     disparityGpu.resetTemporal();
-                }else{
-                    copyLuma(rgb[cur],lum[cur]);
+                }
+                if(pair){
                     estimate(lum[previousIndex],lum[cur],motionMap[0]);
                     estimate(lum[cur],lum[previousIndex],motionMap[1]);
                 }
-            }else if(interpolation){
-                copyLuma(rgb[cur],lum[cur]);
+#if PILI_TEST
+                diag.end();
+#endif
             }
-            if(!queueCapture(zip,cur,timestamp,Clock::now(),temporalCandidate)){
-                std::this_thread::sleep_for(1ms);
+            if(!queueCapture(zip,cur,timestamp,started,interpolation&&pair)){
+                ++pboMiss;
                 continue;
             }
+            pending.reproject=reproject&&pair;
 #if PILI_TEST
             if(changed&&!app.playing){
                 LOGI("PAUSED_SAMPLE queued mode=%d level=%d pts=%lld",mode,strength,(long long)timestamp);
@@ -1553,18 +1703,10 @@ void main(){
 #endif
             flushFps(interpolation);
             if(millis(stats)>3000){
-                const float effShift=effectiveShift(strength,baseline,zip.sceneScale,spaceDepth);
-                const float safeConv=computeSafeConv(zip.convState,effShift,
-                    app.screen.width>0?app.screen.width*0.1f:5.2f,
-                    app.screen.distance>0?app.screen.distance*0.1f:3.1f);
-                if(disparityGpu.ok) disparityGpu.readback(disparity.surface,zip.w,zip.h);
-                const auto dm=(disparity.surface.size()==size_t(zip.w)*size_t(zip.h))
-                    ?Disparity::measure(disparity.surface.data(),zip.w,zip.h,effShift,safeConv,disparity.surface.size())
-                    :Disparity::DisparityMetrics{};
-                LOGI("VIDEO stream=%d mode=%d level=%d frames=%d inferred=%d skipped=%d fps=%.2f avg=%.2f max=%.2f infer=%.2f ncnn=%.2f mot=%.2f dispMs=%.2f pts=%lld eye=%dx%d pbo=async misses=%d dispP5=%.2f%% dispP50=%.2f%% dispP95=%.2f%% span=%.2f%% scale=%.2f",
+                LOGI("VIDEO stream=%d mode=%d level=%d frames=%d inferred=%d skipped=%d fps=%.2f avg=%.2f max=%.2f infer=%.2f ncnn=%.2f mot=%.2f dispHostMs=%.2f pts=%lld eye=%dx%d pbo=async misses=%d scale=%.2f",
                     stream,mode,strength,frames,inferred,skips,1000*frames/millis(stats),frames?work/frames:0,maxMs,
                     inferred?inferTotal/inferred:0,inferred?ncnnTotal/inferred:0,inferred?motionTotal/inferred:0,inferred?dispTotal/inferred:0,
-                    (long long)timestamp,W,videoHeight(W),pboMiss,dm.p5Pct,dm.p50Pct,dm.p95Pct,dm.spanPct,zip.sceneScale);
+                    (long long)timestamp,W,videoHeight(W),pboMiss,zip.sceneScale);
                 stats=Clock::now();frames=inferred=skips=pboMiss=0;inferTotal=ncnnTotal=motionTotal=dispTotal=work=maxMs=0;
             }
         }

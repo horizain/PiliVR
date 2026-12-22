@@ -11,7 +11,7 @@ data class NowPlaying(val title:String, val elapsed:Long, val duration:Long, val
                       val strength:Int, val inspection:Int, val screen:Int, val hz:Int,
                       val sourceW:Int,val sourceH:Int, val expanded:Boolean,val focus:Int=0,
                       val screenWidth:Int=52,val screenDistance:Int=31,val spaceDepth:Int=100,
-                      val interpolate:Boolean=true)
+                      val interpolate:Boolean=true,val captions:Int=0)
 
 object Cinema {
     const val PLAY=5
@@ -27,6 +27,7 @@ object Cinema {
     const val MAP=140
     const val SPACE_DEPTH=150
     const val INTERPOLATE=160
+    const val CAPTIONS=170
     const val REWIND=141
     const val FORWARD=142
     const val L=285
@@ -34,12 +35,19 @@ object Cinema {
     val levels=listOf("2D","轻微","标准","增强")
     val inspection=listOf("关闭","并排","画中画")
     val interpLabels=listOf("关闭","开启")
-    val depths=listOf(322,518,644)
+    var depths=listOf(322,518,644)
+        private set
+    @JvmStatic fun configureDepths(stageA:Boolean) {
+        depths=if(stageA) listOf(448,518) else listOf(322,518,644)
+    }
+    @JvmStatic fun supportsDepth(w:Int)=w in depths
+    @JvmStatic fun nextDepth(w:Int)=depths[(depths.indexOf(w)+1)%depths.size]
+    @JvmStatic fun depthHeight(w:Int)=when(w){322->182;448->252;518->294;644->364;else->error("Unknown depth tier $w")}
     fun draw(c:Surface2D,state:NowPlaying):IntArray = PlayPanel(c,state).render()
     /** Directional navigation moves focus only. A/X activates the focused action. */
     @JvmStatic fun navigate(open:Boolean,current:Int,key:Int,strength:Int):Int {
         val rows=if(open)listOf(listOf(OPTIONS,HIDE),List(4){STRENGTH+it},depths,
-            List(3){INSPECT+it},listOf(INTERPOLATE,INTERPOLATE+1),listOf(SCREEN,CALIBRATE))
+            List(3){INSPECT+it},listOf(INTERPOLATE,INTERPOLATE+1),List(3){CAPTIONS+it},listOf(SCREEN,CALIBRATE))
             else listOf(listOf(MENU,REWIND,PLAY,FORWARD,FLAT,MAP,OPTIONS))
         val i=rows.indexOfFirst {current in it}
         if(i<0)return if(open) STRENGTH+strength.coerceIn(0,3) else PLAY
@@ -172,14 +180,16 @@ private class PlayPanel(val c:Surface2D,val s:NowPlaying) {
         c.text("播放设置",361f,118f,41,white,true)
         c.text("单眼 ${s.screen}    ·    ${s.hz} Hz",857f,113f,25,label,false)
         pict(Cinema.HIDE,Icon.CLOSE,1230,104,36,label,74)
-        for(yy in listOf(148,230,312,394))c.fill(Box(284,yy,968,1),0,0x22e7edf2)
-        row(189,"立体强度",Icon.EYE,Cinema.levels,s.strength,List(4){Cinema.STRENGTH+it})
-        row(271,"估深分辨率",Icon.LAYERS,Cinema.depths.map{when(it){322->"322×182";518->"518×294";else->"644×364"}},Cinema.depths.indexOf(s.depth),Cinema.depths)
-        row(353,"深度图",Icon.DEPTH,Cinema.inspection,s.inspection,List(3){Cinema.INSPECT+it})
-        row(435,"运动插帧",Icon.LAYERS,Cinema.interpLabels,if(s.interpolate)1 else 0,listOf(Cinema.INTERPOLATE,Cinema.INTERPOLATE+1))
-        c.fill(Box(284,476,968,1),0,0x22e7edf2)
+        for(yy in listOf(148,220,292,364,436,508))c.fill(Box(284,yy,968,1),0,0x22e7edf2)
+        row(184,"立体强度",Icon.EYE,Cinema.levels,s.strength,List(4){Cinema.STRENGTH+it})
+        row(256,"估深分辨率",Icon.LAYERS,Cinema.depths.map{"$it×${Cinema.depthHeight(it)}"},Cinema.depths.indexOf(s.depth),Cinema.depths)
+        row(328,"深度图",Icon.DEPTH,Cinema.inspection,s.inspection,List(3){Cinema.INSPECT+it})
+        row(400,"运动插帧",Icon.LAYERS,Cinema.interpLabels,if(s.interpolate)1 else 0,listOf(Cinema.INTERPOLATE,Cinema.INTERPOLATE+1))
+        row(472,"字幕处理",Icon.LAYERS,
+            listOf("关闭",if(s.interpolate)"需关插帧" else "硬字幕保护","内封首轨"),
+            s.captions,List(3){Cinema.CAPTIONS+it})
         for(i in 0..1){
-            val b=Box(278+i*504,505,475,83)
+            val b=Box(278+i*504,519,475,76)
             c.veil(b.inset(3))
             val icon=if(i==0)Icon.SCREEN else Icon.AIM
             c.icon(icon,b.x+37,b.cy,34,label)

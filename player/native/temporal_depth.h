@@ -120,6 +120,21 @@ struct TemporalDepthConfig {
         c.persistMinMag = 0.014f;
         return c;
     }
+
+    // E6 graph with E7 postprocessing. Reject small depth fluctuations while
+    // keeping the same scene-cut, chroma and disocclusion paths on CPU and GLES.
+    static TemporalDepthConfig forDa2E7() {
+        auto c = forViTW8A8();
+        c.baseKeep = 0.86f;
+        c.flatKeep = 0.94f;
+        c.deadband = 0.018f;
+        c.flatDeadband = 0.032f;
+        c.lumaStaticTol = 0.025f;
+        c.lumaMotionTol = 0.102f;
+        c.panMaxSoften = 0.48f;
+        c.persistGain = 0.26f;
+        return c;
+    }
 };
 
 struct TemporalDepthStats {
@@ -266,8 +281,7 @@ public:
         // Subsampled current RGB -> Y/Cb/Cr and mean exposure shift.
         if (subCurY_.size() != subN) {
             subCurY_.resize(subN);
-            subCurCb_.resize(subN);
-            subCurCr_.resize(subN);
+            subPhotoDiff_.resize(subN);
             subCurD_.resize(subN);
         }
         double sumCurY = 0.0, sumPrevY = 0.0;
@@ -282,8 +296,13 @@ public:
                 const float b = static_cast<float>(p[2]) * kInv255;
                 const float ly = 0.2126f * r + 0.7152f * g + 0.0722f * b;
                 subCurY_[idx] = ly;
-                subCurCb_[idx] = b - ly;
-                subCurCr_[idx] = r - ly;
+                // Chroma needs no exposure correction. Save its difference
+                // once, then advance history before the two alignment passes.
+                const float cb = b - ly, cr = r - ly;
+                subPhotoDiff_[idx] = cfg_.chromaWeight * std::max(
+                    std::abs(cb - subPrevCb_[idx]), std::abs(cr - subPrevCr_[idx]));
+                subPrevCb_[idx] = cb;
+                subPrevCr_[idx] = cr;
                 subCurD_[idx] = std::clamp(rawDepth[i], 0.f, 1.f);
                 sumCurY += ly;
                 sumPrevY += subPrevY_[idx];
@@ -298,8 +317,8 @@ public:
         int motChanged = 0;
         for (size_t k = 0; k < idx; ++k) {
             const float ady = std::abs((subCurY_[k] - subPrevY_[k]) - expShift);
-            const float dc = std::max(std::abs(subCurCb_[k] - subPrevCb_[k]), std::abs(subCurCr_[k] - subPrevCr_[k]));
-            const float pd = std::max(ady, cfg_.chromaWeight * dc);
+            const float pd = std::max(ady, subPhotoDiff_[k]);
+            subPhotoDiff_[k] = pd;
             sumCenteredAbsDP += pd;
             if (pd > cfg_.cutPixelDelta) ++cutChanged;
             if (pd > cfg_.alignLumaTol) ++motChanged;
@@ -315,13 +334,9 @@ public:
         out.sceneCut = sceneCut;
         out.reset = sceneCut;
 
+        subPrevY_.swap(subCurY_);
         if (sceneCut) {
-            for (size_t k = 0; k < idx; ++k) {
-                subPrevDepth_[k] = subCurD_[k];
-                subPrevY_[k] = subCurY_[k];
-                subPrevCb_[k] = subCurCb_[k];
-                subPrevCr_[k] = subCurCr_[k];
-            }
+            subPrevDepth_.swap(subCurD_);
             return out;
         }
 
@@ -334,10 +349,7 @@ public:
                 double sw = 0.0, sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
                 int inliers = 0, totalStatic = 0;
                 for (size_t k = 0; k < idx; ++k) {
-                    const float ady = std::abs((subCurY_[k] - subPrevY_[k]) - expShift);
-                    const float dc = std::max(std::abs(subCurCb_[k] - subPrevCb_[k]), std::abs(subCurCr_[k] - subPrevCr_[k]));
-                    const float pd = std::max(ady, cfg_.chromaWeight * dc);
-                    if (pd > cfg_.alignLumaTol) continue;
+                    if (subPhotoDiff_[k] > cfg_.alignLumaTol) continue;
                     ++totalStatic;
                     const float dCur = subCurD_[k];
                     const float dPrev = subPrevDepth_[k];
@@ -381,17 +393,12 @@ public:
         // IRLS stays anchored without any GPU->CPU readback.
         const float invRange = 1.f / std::max(1e-4f, cfg_.lumaMotionTol - cfg_.lumaStaticTol);
         for (size_t k = 0; k < idx; ++k) {
-            const float ady = std::abs((subCurY_[k] - subPrevY_[k]) - expShift);
-            const float dc = std::max(std::abs(subCurCb_[k] - subPrevCb_[k]), std::abs(subCurCr_[k] - subPrevCr_[k]));
-            const float pd = std::max(ady, cfg_.chromaWeight * dc);
+            const float pd = subPhotoDiff_[k];
             const float tMot = std::clamp((pd - cfg_.lumaStaticTol) * invRange, 0.f, 1.f);
             const float photoConf = 1.f - tMot * tMot * (3.f - 2.f * tMot);
             const float dAligned = std::clamp(a * subCurD_[k] + b, 0.f, 1.f);
             const float keep = cfg_.baseKeep * photoConf * out.panScale;
             subPrevDepth_[k] = std::clamp(subPrevDepth_[k] + (1.f - keep) * (dAligned - subPrevDepth_[k]), 0.f, 1.f);
-            subPrevY_[k] = subCurY_[k];
-            subPrevCb_[k] = subCurCb_[k];
-            subPrevCr_[k] = subCurCr_[k];
         }
         return out;
     }
@@ -738,8 +745,7 @@ private:
     std::vector<float> subPrevCr_;
     std::vector<float> subCurD_;
     std::vector<float> subCurY_;
-    std::vector<float> subCurCb_;
-    std::vector<float> subCurCr_;
+    std::vector<float> subPhotoDiff_;
     bool history_ = false;
     bool subHistory_ = false;
     bool hasChroma_ = false;

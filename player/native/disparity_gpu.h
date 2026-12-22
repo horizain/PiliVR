@@ -35,6 +35,7 @@ struct DisparityGpu {
     ProgLoc lChromaDist, lChromaBlend, lChromaBilat, lBox7H, lBox7V, lReliefRemap, lLipH, lLipV;
     struct TempLoc {
         GLint uW=-1, uH=-1, uGuide=-1, uReset=-1;
+        GLint uFlow=-1, uFwd=-1, uRev=-1;
         GLint uAffine=-1, uPhoto=-1, uStiff=-1, uDisocc=-1, uPersist=-1;
     } lTemp;
 
@@ -58,6 +59,12 @@ struct DisparityGpu {
 
     static GLuint compileCompute(const char* src,const char* name){
         GLuint s=glCreateShader(GL_COMPUTE_SHADER);
+#ifdef PILI_DA2_E8
+        if(std::strcmp(name,"temporal")==0){
+            const char* parts[]={"#version 310 es\n#define DA2_FLOW 1\n",std::strchr(src,'\n')+1};
+            glShaderSource(s,2,parts,nullptr);
+        }else
+#endif
         glShaderSource(s,1,&src,nullptr);
         glCompileShader(s);
         GLint compiled=0;
@@ -485,6 +492,42 @@ layout(std430,binding=3) buffer PersistBuf { float persistBuf[]; };
 layout(std430,binding=4) writeonly buffer OutStab { float stabD[]; };
 uniform sampler2D uGuide;
 uniform int uW, uH, uReset;
+#ifdef DA2_FLOW
+uniform highp sampler2D uFwd, uRev;
+uniform int uFlow;
+
+// QCOM stores ref -> target vectors in luma pixels (8x8 blocks).
+// Only use correspondence that improves photometric agreement. History
+// is immutable during this dispatch. Never sample the in-place persistBuf
+// across pixels, since other invocations may already have updated it.
+float photoError(vec3 a, vec3 b, float exposure, float chroma){
+    vec3 diff=abs(a-b-vec3(exposure,0.,0.));
+    return max(diff.x,chroma*max(diff.y,diff.z));
+}
+bool reproject(ivec2 xy, vec3 guide, float aligned, float exposure, float chroma, inout vec4 hist){
+    vec2 size=vec2(uW,uH);
+    vec2 uv=(vec2(xy)+0.5)/size;
+    vec2 refSize=vec2(textureSize(uRev,0))*8.;
+    vec2 back=textureLod(uRev,uv,0.).rg;
+    vec2 delta=back*size/refSize;
+    if(!(dot(delta,delta)>=0.36 && dot(back,back)<4096.)) return false;
+    vec2 p=vec2(xy)+delta;
+    if(any(lessThan(p,vec2(0.))) || any(greaterThan(p,size-1.))) return false;
+    vec2 err=back+textureLod(uFwd,(p+0.5)/size,0.).rg;
+    if(!(dot(err,err)<4.0)) return false;
+    ivec2 a=ivec2(floor(p)), b=min(a+1,ivec2(uW-1,uH-1));
+    vec2 t=fract(p);
+    vec4 top=mix(prevState[a.y*uW+a.x],prevState[a.y*uW+b.x],t.x);
+    vec4 bot=mix(prevState[b.y*uW+a.x],prevState[b.y*uW+b.x],t.x);
+    vec4 prev=mix(top,bot,t.y);
+    // Reject depth discontinuities, changed captions, and weak matches.
+    float cost=photoError(guide,prev.yzw,exposure,chroma);
+    if(abs(aligned-prev.x)>0.065 || cost>0.045 ||
+       cost+0.012>=photoError(guide,hist.yzw,exposure,chroma)) return false;
+    hist=prev;
+    return true;
+}
+#endif
 // uAffine:  (affineScale, affineShift, expShift, panScale)
 // uPhoto:   (lumaStaticTol, invLumaRange, chromaWeight, invDarkRef)
 // uStiff:   (baseKeep, flatKeep, deadband, flatDeadband)
@@ -512,6 +555,11 @@ void main(){
     }
 
     vec4 ps=prevState[i];
+#ifdef DA2_FLOW
+    bool warped=false;
+    if(uFlow!=0) warped=reproject(ivec2(x,y),vec3(cy,cb,cr),
+        clamp(uAffine.x*dRaw+uAffine.y,0.,1.),uAffine.z,uPhoto.z,ps);
+#endif
     float dPrev=ps.x;
     float py=ps.y;
     float pcb=ps.z;
@@ -553,6 +601,9 @@ void main(){
     }
 
     float pState=persistBuf[i];
+#ifdef DA2_FLOW
+    if(warped) pState=0.;
+#endif
     if(isDisocc){
         pState=-1.0;
     }else if(absDelta > 0.014){
@@ -624,6 +675,11 @@ void main(){
             lTemp.uW=glGetUniformLocation(pTemporal,"uW");
             lTemp.uH=glGetUniformLocation(pTemporal,"uH");
             lTemp.uGuide=glGetUniformLocation(pTemporal,"uGuide");
+#ifdef PILI_DA2_E8
+            lTemp.uFlow=glGetUniformLocation(pTemporal,"uFlow");
+            lTemp.uFwd=glGetUniformLocation(pTemporal,"uFwd");
+            lTemp.uRev=glGetUniformLocation(pTemporal,"uRev");
+#endif
             lTemp.uReset=glGetUniformLocation(pTemporal,"uReset");
             lTemp.uAffine=glGetUniformLocation(pTemporal,"uAffine");
             lTemp.uPhoto=glGetUniformLocation(pTemporal,"uPhoto");
@@ -662,7 +718,8 @@ void main(){
     void resetTemporal(){ tempHasHistory=false; }
 
     bool run(const float* rawDepth,GLuint guideTex,GLuint outDepthTex,int w,int h,float shift,float aspect,
-             const pilivr::TemporalFrameParams* temporal=nullptr){
+             const pilivr::TemporalFrameParams* temporal=nullptr,
+             [[maybe_unused]] GLuint forward=0, [[maybe_unused]] GLuint reverse=0){
         if(!init()||!rawDepth||w<=0||h<=0||shift<=0.f) return false;
         if(!std::isfinite(aspect)||aspect<=0.f) aspect=float(w)/float(std::max(1,h));
         ensureSize(w,h);
@@ -707,6 +764,17 @@ void main(){
             glUniform1i(lTemp.uH, h);
             glUniform1i(lTemp.uGuide, 0);
             glUniform1i(lTemp.uReset, doReset);
+#ifdef PILI_DA2_E8
+            const bool flow=!doReset && forward && reverse;
+            glUniform1i(lTemp.uFlow,flow);
+            glUniform1i(lTemp.uFwd,flow ? 1 : 0);
+            glUniform1i(lTemp.uRev,flow ? 2 : 0);
+            if(flow){
+                glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D,forward);
+                glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D,reverse);
+                glActiveTexture(GL_TEXTURE0);
+            }
+#endif
             glUniform4f(lTemp.uAffine, temporal->affineScale, temporal->affineShift, temporal->expShift, temporal->panScale);
             glUniform4f(lTemp.uPhoto, c.lumaStaticTol, invLumaRange, c.chromaWeight, invDarkRef);
             glUniform4f(lTemp.uStiff, c.baseKeep, c.flatKeep, c.deadband, c.flatDeadband);

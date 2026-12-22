@@ -179,7 +179,7 @@ int main(int argc,char** argv){
         vector<Target> boxes;
         Target b{};
         while(ss>>b.id>>b.left>>b.top>>b.right>>b.bottom)boxes.push_back(b);
-        assert(boxes.size()==(kind==BAR?8:14));
+        assert(boxes.size()==(kind==BAR?8:19)); // 3 legacy depth tiers + 3 subtitle targets
         simulate(kind,boxes);
     }
     for(int kind:{BAR,LIST,CALIBRATION,DISPLAY,TOOLS}){

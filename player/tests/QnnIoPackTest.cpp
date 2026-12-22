@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "../native/qnn_io_pack.h"
+#include "../native/qnn_rgb.h"
 
 using namespace pilivr_qnn;
 
@@ -103,14 +104,31 @@ static void testElemCountValidationAndDequant() {
     CHECK(std::abs(out[2] - 2.45f) < 1e-5f, "dequantU8[2] mismatch");
 }
 
+static void testFusedLayouts() {
+    for (auto w : {448u, 518u, 17u}) {
+        const unsigned h = w == 448 ? 252 : w == 518 ? 294 : 1;
+        const size_t n = w * h;
+        std::vector<uint8_t> rgba(4*n), expected(3*n), actual(3*n);
+        for (size_t i=0; i<rgba.size(); ++i) rgba[i]=uint8_t(i*13+7);
+        packRgbaToRawRgbU8(rgba.data(),expected.data(),n);
+        packRgb(rgba.data(),actual.data(),n,rgbLayout({1,h,w,3},w,h));
+        CHECK(actual == expected, "Fused NHWC mismatch at %u", w);
+        packRgb(rgba.data(),actual.data(),n,rgbLayout({1,3,h,w},w,h));
+        for (size_t i=0; i<n; ++i) for (size_t c=0; c<3; ++c)
+            CHECK(actual[n*c+i]==expected[i*3+c],"Fused planar mismatch at %zu",i);
+        CHECK(rgbLayout({1,w,h,3},w,h)==RgbLayout::Invalid,"Reject swapped axes");
+    }
+}
+
 int main() {
+    testFusedLayouts();
     testRawByteDetectionForStageADa2Mp();
     testRawBytePackingDoesNotCollapseTo012();
     testLegacyImageNetQuantizedU8Preserved();
     testU16AndF32ImageNetNormConsistency();
     testElemCountValidationAndDequant();
     if (gFails == 0) {
-        std::printf("QnnIoPackTest: ALL 5 TESTS PASSED\n");
+        std::printf("QnnIoPackTest: ALL 6 TESTS PASSED\n");
         return 0;
     }
     std::fprintf(stderr, "QnnIoPackTest: %d failure(s)\n", gFails);

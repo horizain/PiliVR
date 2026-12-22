@@ -40,27 +40,31 @@ def main() -> int:
                 src = m.group(1)
                 if "#version" not in src:
                     continue
-                total += 1
-                line_no = text.count("\n", 0, m.start()) + 1
-                stage = infer_stage(src)
-                out_file = Path(tmpdir) / f"{path.stem}_{idx}_L{line_no}.{stage}"
-                out_file.write_text(src, encoding="utf-8")
+                variants = [("", src)]
+                if "#ifdef DA2_FLOW" in src:
+                    variants.append(("_flow", src.replace("#version 310 es", "#version 310 es\n#define DA2_FLOW 1", 1)))
+                for variant, src in variants:
+                    total += 1
+                    line_no = text.count("\n", 0, m.start()) + 1
+                    stage = infer_stage(src)
+                    out_file = Path(tmpdir) / f"{path.stem}_{idx}_L{line_no}{variant}.{stage}"
+                    out_file.write_text(src, encoding="utf-8")
 
-                # Pure OpenGL ES front-end validation (no SPIR-V flags).
-                proc = subprocess.run(
-                    [validator, str(out_file)],
-                    capture_output=True,
-                    text=True,
-                )
-                if proc.returncode != 0:
-                    failed += 1
-                    print(f"FAIL {path.name}:L{line_no} ({stage}):")
-                    if proc.stdout.strip():
-                        print(proc.stdout.strip())
-                    if proc.stderr.strip():
-                        print(proc.stderr.strip())
-                else:
-                    print(f"PASS {path.name}:L{line_no} ({stage}, {len(src)} bytes)")
+                    # Pure OpenGL ES front-end validation (no SPIR-V flags).
+                    proc = subprocess.run(
+                        [validator, str(out_file)],
+                        capture_output=True,
+                        text=True,
+                    )
+                    if proc.returncode != 0:
+                        failed += 1
+                        print(f"FAIL {path.name}:L{line_no}{variant} ({stage}):")
+                        if proc.stdout.strip():
+                            print(proc.stdout.strip())
+                        if proc.stderr.strip():
+                            print(proc.stderr.strip())
+                    else:
+                        print(f"PASS {path.name}:L{line_no}{variant} ({stage}, {len(src)} bytes)")
 
     print(f"\nGLSL Validation Summary: {total - failed}/{total} passed, {failed} failed")
     return 1 if failed else 0

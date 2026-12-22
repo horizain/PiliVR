@@ -91,7 +91,7 @@ object PortalTest {
         check(u.drag(depthTrack.id,depthTrack.box.r,1) && h.option.spaceDepth==135)
         check(u.drag(depthTrack.id,depthTrack.box.x,2) && h.option.spaceDepth==75)
         h.redraw()
-        for(n in listOf(320,384,512)) {tap("depth:$n");check(h.option.depth==n)}
+        for(n in Cinema.depths) {tap("depth:$n");check(h.option.depth==n)}
         for(n in 0..3) {tap("level:$n");check(h.option.level==n)}
         tap("display");check(h.action==Action.DISPLAY)
         tap("ipd");check(h.action==Action.IPD)
@@ -205,13 +205,13 @@ object PortalTest {
     }
     private fun cinema(){
         val a=AwtSurface({null},640)
-        val state=NowPlaying("片名",2000,80000,false,false,false,"",384,2,0,2880,90,1920,1080,false)
+        val state=NowPlaying("片名",2000,80000,false,false,false,"",518,2,0,2880,90,1920,1080,false)
         val file=java.io.File("build/cinema-targets-v050.txt")
         val lines=mutableListOf<String>()
         for(open in listOf(false,true)){
             val view=state.copy(expanded=open)
             val boxes=Cinema.draw(a,view).toList().chunked(5)
-            check(boxes.size==if(open)14 else 8)
+            check(boxes.size==if(open)16+Cinema.depths.size else 8)
             lines+=boxes.flatten().joinToString(" ")
             val ids=boxes.map{it[0]}.toSet()
             val visited=mutableSetOf(Cinema.navigate(open,0,0,2))
@@ -222,16 +222,17 @@ object PortalTest {
                 }
             }
             check(visited==ids-Cinema.SEEK)
-            for(d in Cinema.depths)for(s in 0..3)for(i in 0..2) {
-                val current=view.copy(depth=d,strength=s,inspection=i)
+            for(d in Cinema.depths)for(s in 0..3)for(i in 0..2) for(caption in 0..2){
+                val current=view.copy(depth=d,strength=s,inspection=i,captions=caption,interpolate=caption==0)
                 val selected=mutableListOf<Pair<Box,Int>>()
                 val spy=object:Surface2D by a{
                     override fun lens(b:Box,track:Int):Boolean{selected.add(b to track);return true}
                 }
                 check(Cinema.draw(spy,current).toList().chunked(5)==boxes)
                 if(open){
-                    check(selected.size==3&&selected.map{it.second}.distinct().size==3)
-                    for((index,id)in listOf(Cinema.STRENGTH+s,d,Cinema.INSPECT+i).withIndex()){
+                    check(selected.size==5&&selected.map{it.second}.distinct().size==5)
+                    for((index,id)in listOf(Cinema.STRENGTH+s,d,Cinema.INSPECT+i,
+                        Cinema.INTERPOLATE+(if(current.interpolate)1 else 0),Cinema.CAPTIONS+caption).withIndex()){
                         val v=boxes.single{it[0]==id}
                         val b=selected[index].first
                         check(b.x>=v[1]&&b.y>=v[2]&&b.r<=v[3]&&b.b<=v[4])
@@ -241,7 +242,7 @@ object PortalTest {
         }
         file.writeText(lines.joinToString("\n"))
         a.close()
-        println("PASS cinema navigation and 36 settings combinations, exactly one lens per row")
+        println("PASS cinema navigation including subtitle modes, exactly one lens per row")
     }
 
     private fun login(){

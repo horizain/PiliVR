@@ -1,8 +1,29 @@
-"""Pinned ncnn bundles. All supported variants use the same three input graphs."""
+"""Pinned DA2 E4 V69 contexts and legacy ncnn bundles."""
 import hashlib
 from pathlib import Path
 
 BENCH=Path(__file__).resolve().parent.parent/"bench"
+E4_DIR=Path(__file__).resolve().parent/"assets"/"qnn"/"e4"
+E4_HASHES={
+    448:"b59f8c128a546f12ad5e969ed8207997bd7d53e83a3d2493a3b3a276dae9d0f0",
+    518:"74da88dde1e9a131c48303852b6dea7377bd37f3031c09e993200b823f2166d7",
+}
+def e4_context(width):
+    path=E4_DIR/f"da2_{width}_a16_htp_v69.bin"
+    if hashlib.sha256(path.read_bytes()).hexdigest()!=E4_HASHES[width]:
+        raise ValueError(f"Unexpected E4 context for {width}: {path}")
+    return path
+
+
+def validate_e4(z):
+    expected={f"assets/qnn/da2_{w}_a16_htp_v69.bin":sha for w,sha in E4_HASHES.items()}
+    if sorted(n for n in z.namelist() if n.startswith("assets/qnn/"))!=sorted(expected):
+        raise ValueError("Expected only the 448 and 518 E4 contexts")
+    for name,sha in expected.items():
+        if z.getinfo(name).compress_type!=0 or hashlib.sha256(z.read(name)).hexdigest()!=sha:
+            raise ValueError(f"Compressed or incorrect context: {name}")
+    return "da2-a16"
+
 SIZES={320:192,384:224,512:288}
 ROOTS={"edge01":BENCH/"experiments/edge01/assets","stock":BENCH/".cache",
        "final_temporal":BENCH/"experiments/pilivr_final_temporal_v1/assets"}

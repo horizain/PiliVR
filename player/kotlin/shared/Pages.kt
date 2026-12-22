@@ -655,10 +655,11 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
         line("Depth Anything V2",440,207,26,300,MINT,true)
         c.fill(Box(87,240,674,2),1,LINE)
         line("估深分辨率",88,296,28,396,INK,true)
-        listOf(322,518,644).forEachIndexed { i,n ->
+        val depthStep=684/Cinema.depths.size
+        Cinema.depths.forEachIndexed { i,n ->
             val active=o.depth==n
-            val h=when (n) {322->182;518->294;else->364}
-            button("depth:$n",Box(86+i*228,324,214,78),"DA2 $n×$h",on=active,primary=active,size=23,filled=active){ui.host.act(Action.QUALITY,n)}
+            val h=Cinema.depthHeight(n)
+            button("depth:$n",Box(86+i*depthStep,324,depthStep-14,78),"DA2 $n×$h",on=active,primary=active,size=23,filled=active){ui.host.act(Action.QUALITY,n)}
         }
         line("立体强度",88,465,28,348,INK,true)
         levels.forEachIndexed { i,name ->

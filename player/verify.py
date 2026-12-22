@@ -10,7 +10,7 @@ import zipfile
 
 from build import APK, BT, JAVA, ROOT, BUILD, WIDTHS
 from install import adb, PACKAGE
-from model_assets import validate_zip
+from model_assets import validate_zip, validate_e4
 
 RESULTS=ROOT/"checks"/"v051"
 RUN=BUILD/"v051"
@@ -35,12 +35,17 @@ def package(path=None):
     subprocess.run([BT/"zipalign.exe","-c","-P","16","4",path],check=True)
     with zipfile.ZipFile(path) as z:
         need(not z.testzip(),"corrupt ZIP entry")
-        for entry in ("assets/demo.mp4","assets/dusk-lake.png","assets/zip.bin",*(f"assets/zip_{w}.param" for w in WIDTHS),
+        for entry in ("assets/demo.mp4","assets/dusk-lake.png",
                       "lib/arm64-v8a/libpilivr.so","lib/arm64-v8a/libopenxr_loader.so",
                       "lib/arm64-v8a/libncnn.so","lib/arm64-v8a/libvlc.so","classes.dex","AndroidManifest.xml"):
             need(z.getinfo(entry).file_size>0,entry)
         need(z.getinfo("assets/demo.mp4").compress_type==zipfile.ZIP_STORED,"asset must support openFd")
-        need(len({z.read(f"assets/zip_{w}.param") for w in WIDTHS})==len(WIDTHS),"duplicate input graphs")
+        legacy="assets/zip.bin" in z.namelist()
+        if legacy:
+            need(len({z.read(f"assets/zip_{w}.param") for w in WIDTHS})==len(WIDTHS),"duplicate input graphs")
+        else:
+            for lib in ("libQnnHtp","libQnnHtpV69Stub","libQnnHtpV69Skel","libQnnSystem"):
+                need(z.getinfo(f"lib/arm64-v8a/{lib}.so").file_size>0,lib)
         native=z.read("lib/arm64-v8a/libpilivr.so")
         dex=z.read("classes.dex")
         need(b"PAUSED_SAMPLE" not in native and b"MainActivity_testAim" not in native,"diagnostic build")
@@ -58,7 +63,7 @@ def package(path=None):
             b"dev/pilivr/zipplayer/NetworkTest;",b"dev/pilivr/zipplayer/LoginFlowTest;",
             b"PILI_TEST=fictional",b"example.invalid/test-main")),"desktop fixtures present in APK")
         need("assets/notices/Apache-2.0.txt" in z.namelist(),"missing dependency notices")
-        model=validate_zip(z)
+        model=validate_zip(z) if legacy else validate_e4(z)
         need(b"/input/aim/pose" in native and b"/input/squeeze/click" in native,"missing pointing controls")
         need(all(s in native for s in (b"MainActivity_inspectDepth", b"DEPTH rendered=",b"LAKE format=",
             b"lensAt", b"lightPoint", b"SOURCES confirm=",b"/input/thumbstick/click",b"left/input/menu/click",
@@ -80,7 +85,7 @@ def package(path=None):
     older=BUILD/"before-v051"/APK.name
     if older.is_file():need(signed==certificate(older),"signing certificate has changed")
     with path.open("rb") as f: sha=hashlib.file_digest(f,"sha256").hexdigest()
-    return {"version":"0.5.1","bytes":path.stat().st_size,"sha256":sha,"signer_sha256":signed,"zip_model":model}
+    return {"version":"0.5.1","bytes":path.stat().st_size,"sha256":sha,"signer_sha256":signed,("zip_model" if legacy else "da2_model"):model}
 
 def device(sha):
     path=adb("shell","pm","path",PACKAGE).removeprefix("package:")
@@ -138,6 +143,13 @@ def rate_seen(text,require90=False):
     if require90:need(abs(active[-1]-90)<.25,"runtime below 90 Hz")
     return active[-1]
 
+def video_windows(text,width,eye):
+    # Keep pre-interpolation traces and both versions of the host timing label.
+    return re.findall(fr"VIDEO stream=1 mode={width} level=2 frames=(\d+) (?:inferred=\d+ )?"
+                      r"skipped=(\d+) fps=([\d.]+) avg=([\d.]+) max=([\d.]+) infer=([\d.]+) "
+                      r"(?:ncnn=[\d.]+ mot=[\d.]+ disp(?:Host)?Ms=[\d.]+ )?"
+                      fr"pts=\d+ eye={eye}x{eye*9//16}",text)
+
 def playback(slot,eye,width,require90=False):
     m=MOVIES[slot]
     key=sample_key(m,eye,width)
@@ -151,8 +163,7 @@ def playback(slot,eye,width,require90=False):
     for count,ui in ((4+sky,1),(3+sky,0)):
         need(f"LAYERS count={count} film=2 ui={ui} projection=1" in h,f"{key}: OpenXR layer count {count}")
         if not sky:need(f"LayerCnt={count}" in h,f"{key}: compositor layer count {count}")
-    rows=re.findall(fr"VIDEO stream=1 mode={width} level=2 frames=(\d+) skipped=(\d+) fps=([\d.]+) "
-                    fr"avg=([\d.]+) max=([\d.]+) infer=([\d.]+) pts=\d+ eye={eye}x{eye*9//16}",h)
+    rows=video_windows(h,width,eye)
     # First video window contains file opening and initial seek. First XR window
     # includes model warmup. The two clocks are independent.
     stable=rows[1:]

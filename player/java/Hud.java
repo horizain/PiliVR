@@ -30,7 +30,7 @@ final class Hud {
     }
     int[] targets(){return browseTargets!=null?browseTargets:Arrays.copyOf(rects,used);}
     static float seekRatio(int x){return Math.max(0,Math.min(1,(x-(float)Cinema.L)/(Cinema.R-Cinema.L)));}
-    static String resolution(int w){return w==322?"DA2 322 × 182":w==644?"DA2 644 × 364":"DA2 518 × 294";}
+    static String resolution(int w){return "DA2 "+w+" × "+Cinema.depthHeight(w);}
     void box(float x,float y,float r,float b,float rad,int col){
         p.setColor(col);c.drawRoundRect(x,y,r,b,rad,rad,p);
     }
@@ -222,7 +222,7 @@ final class Hud {
         browseTargets=a.browser.transport(c,new NowPlaying(title,t,v.duration(),a.paused,a.ended,
             a.seekPreview>=0,status,a.mode,a.strength,a.inspection,a.actualEye>0?a.actualEye:a.display.eye,
             Math.round(a.rateTenths/10f),v.width,v.height,a.quickSettings,a.playFocus,
-            a.display.width,a.display.distance,a.spaceDepth,a.interpolationEnabled));
+            a.display.width,a.display.distance,a.spaceDepth,a.interpolationEnabled,a.captionMode));
     }
 }
 

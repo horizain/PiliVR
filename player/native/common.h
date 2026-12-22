@@ -169,6 +169,8 @@ struct App {
     AAssetManager* assets=nullptr;
     jmethodID command=nullptr,focus=nullptr,makeSurface=nullptr,ready=nullptr,failed=nullptr,pointer=nullptr,eyes=nullptr,display=nullptr;
     std::atomic<bool> quit{false},playing{false},preview{false},photoMode{false},photoSbs{false},videoSbs{false},interpolate{false},interpolationAvailable{false};
+    std::atomic<int> captionMode{0};
+    std::atomic<uint64_t> subtitleSerial{0},subtitleResetSerial{0};
     std::string cachePath;
     std::atomic<int> center{1}, mode{518}, strength{2}, spaceDepth{100}, stream{0}, epoch{0}, baseline{10000};
     std::atomic<int> renderWidth{2400};

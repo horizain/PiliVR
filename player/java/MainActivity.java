@@ -36,11 +36,13 @@ public final class MainActivity extends Activity {
         System.loadLibrary("pilivr");
     }
     private native void boot(AssetManager am,String cachePath,int eye,int width,int distance,int windowMm,int windowWidthMm);
+    private native void subtitles(int mode);
     private native void screen(int eye,int width,int distance);
     private native void activeVideo(boolean enabled);
     private native void shutdown();
     private native void recenter();
     native void newFrame();
+    private native void newSubtitle();
     private native void config(int width,int strength,int baseline,int spaceDepth);
     private native void inspectDepth(int presentation);
     private native void interpolation(boolean enabled);
@@ -59,12 +61,14 @@ public final class MainActivity extends Activity {
     Playback video;
     Hud hud;
     Surface surface;
-    volatile SurfaceTexture texture;
+    volatile SurfaceTexture texture,subtitleTexture;
+    Surface subtitleSurface;
     volatile boolean dead;
     boolean booted,resumed,focused,ready,paused,menu,hidden,picking,ended,muted;
     boolean calibration,returnToList;
     boolean interpolationEnabled,interpolationAvailable;
     boolean quickSettings;
+    int captionMode;
     int inspection=0,playFocus=0;
     ScreenSettings display=new ScreenSettings(),beforeScreen;
     int screenIndex,rateTenths,actualEye,projection;
@@ -118,8 +122,9 @@ public final class MainActivity extends Activity {
         display=new ScreenSettings(library.prefs.getInt("eye",2400),library.prefs.getInt("screenWidth",52),
             library.prefs.getInt("screenDistance",31));
         hud=new Hud();
+        Cinema.configureDepths(Flags.STAGE_A);
         mode=library.prefs.getInt("mode",518);
-        if(mode!=322&&mode!=518&&mode!=644)mode=518;
+        if(!Cinema.supportsDepth(mode))mode=518;
         strength=savedStrength=Math.min(3,Math.max(1,library.prefs.getInt("level",2)));
         virtualTenths=library.prefs.getInt("virtualTenths",0);
         // Default motion interpolation OFF so 384/512 depth budgets go to real
@@ -132,9 +137,12 @@ public final class MainActivity extends Activity {
         spaceDepth=Math.max(75,Math.min(135,library.prefs.getInt("spaceDepth",100)));
         if(getIntent().hasExtra("interpolation"))
             interpolationEnabled=getIntent().getBooleanExtra("interpolation",interpolationEnabled);
+        // Explicit per-session opt-in. Avoid carrying caption guesses to another launch.
+        captionMode=getIntent().getBooleanExtra("embeddedSubtitles",false)?2:
+            getIntent().getBooleanExtra("protectCaptions",false)&&!interpolationEnabled?1:0;
         if(getIntent().hasExtra("depth")){
             int requested=getIntent().getIntExtra("depth",mode);
-            if(requested==322||requested==518||requested==644)mode=requested;
+            if(Cinema.supportsDepth(requested))mode=requested;
         }
         if(virtualTenths<580||virtualTenths>720)virtualTenths=0;
         readIntent(getIntent());
@@ -153,6 +161,7 @@ public final class MainActivity extends Activity {
                     booted=true;
                     boot(getAssets(),getCacheDir().getPath(),display.eye,display.width,display.distance,
                         library.prefs.getInt("windowMm",2050),library.prefs.getInt("windowWidthMm",2895));
+                    subtitles(captionMode);
                     applyConfig();
                     applyInterpolation();
                     reveal(8500);
@@ -179,7 +188,7 @@ public final class MainActivity extends Activity {
             int slot=intent.getIntExtra("testSlot",-1);
             if(slot>=0&&slot<library.files.size())key=library.files.get(slot);
             int width=intent.getIntExtra("testWidth",0);
-            if(width==322||width==518||width==644){
+            if(Cinema.supportsDepth(width)){
                 mode=width;strength=savedStrength=2;virtualTenths=0;
                 if(booted)applyConfig();
             }
@@ -216,10 +225,13 @@ public final class MainActivity extends Activity {
         if(video!=null)video.release();
         browser.close();
         if(texture!=null)texture.setOnFrameAvailableListener(null);
+        if(subtitleTexture!=null)subtitleTexture.setOnFrameAvailableListener(null);
         frames.quitSafely();
         shutdown();
         if(surface!=null)surface.release();
         if(texture!=null)texture.release();
+        if(subtitleSurface!=null)subtitleSurface.release();
+        if(subtitleTexture!=null)subtitleTexture.release();
         super.onDestroy();
     }
     // Called synchronously with the video EGL context current, never from the UI thread.
@@ -230,6 +242,13 @@ public final class MainActivity extends Activity {
         // Replacing the listener can strand a buffer and suppress future frame notifications.
         st.setOnFrameAvailableListener(t->{if(!dead)newFrame();},new Handler(frames.getLooper()));
         texture=st;return st;
+    }
+    @SuppressWarnings("unused") private SurfaceTexture makeSubtitleTexture(int id){
+        SurfaceTexture st=new SurfaceTexture(id);
+        st.setDefaultBufferSize(1920,1080);
+        st.setOnFrameAvailableListener(t->{if(!dead)newSubtitle();},new Handler(frames.getLooper()));
+        subtitleTexture=st;
+        return st;
     }
     @SuppressWarnings("unused") private Bitmap lakeTexture(){
         try(java.io.InputStream stream=getAssets().open("dusk-lake.png")){
@@ -247,6 +266,7 @@ public final class MainActivity extends Activity {
             applyInterpolation();
             Log.i(TAG,"INTERPOLATE available="+interpolationAvailable+" enabled="+interpolationEnabled);
             surface=new Surface(texture);
+            if(subtitleTexture!=null)subtitleSurface=new Surface(subtitleTexture);
             try{
                 video=new Playback(this,surface,library);
                 video.muted=muted;
@@ -345,6 +365,22 @@ public final class MainActivity extends Activity {
                 }
                 if(action==Cinema.MAP){setInspection((inspection+1)%3);return;}
                 if(action>=Cinema.INSPECT && action<Cinema.INSPECT+3){setInspection(action-Cinema.INSPECT);return;}
+                if(action>=Cinema.CAPTIONS && action<Cinema.CAPTIONS+3){
+                    int next=action-Cinema.CAPTIONS;
+                    if(next==1&&interpolationEnabled){message("硬字幕保护需要关闭插帧");return;}
+                    if(next!=captionMode){
+                        boolean reopen=next==2||captionMode==2;
+                        captionMode=next;
+                        subtitles(next);
+                        // VLC binds its subtitle surface at attachViews time.
+                        if(reopen&&video!=null&&video.player!=null&&!ended){
+                            long at=video.started?video.time():video.startAt;
+                            video.open(video.key,false,video.item,video.network,at);
+                        }
+                        Log.i(TAG,"SUBTITLE mode="+next);
+                    }
+                    reveal(5500);return;
+                }
                 if(action==Cinema.INTERPOLATE || action==Cinema.INTERPOLATE+1){
                     if(!interpolationAvailable){message("当前设备不支持插帧");reveal(5500);return;}
                     interpolationEnabled=(action==Cinema.INTERPOLATE+1);
@@ -417,7 +453,7 @@ public final class MainActivity extends Activity {
             }else if(action==SCREEN)startScreen();
             else if(action==OPTICS)startCalibration();
             else if(calibration)calAction(action);
-            else if(action==322||action==518||action==644)setQuality(action);
+            else if(Cinema.supportsDepth(action))setQuality(action);
             else command(action);
         });
     }
@@ -432,7 +468,10 @@ public final class MainActivity extends Activity {
         return Math.max(8000,Math.min(12500,Math.round(tenths*10000f/systemTenths)));
     }
     private void applyConfig(){config(mode,strength,baseline(virtualTenths),spaceDepth);}
-    private void applyInterpolation(){interpolation(interpolationEnabled&&(!ready||interpolationAvailable));}
+    private void applyInterpolation(){
+        if(interpolationEnabled&&captionMode==1){captionMode=0;subtitles(0);}
+        interpolation(interpolationEnabled&&(!ready||interpolationAvailable));
+    }
     private void setQuality(int next){
         mode=next;
         if(strength==0)strength=savedStrength;
@@ -478,7 +517,7 @@ public final class MainActivity extends Activity {
             if(screenIndex>=3){screenIndex=screenIndex==3?4:3;repaint();}
             else{display.adjust(screenIndex,key==LEFT?-1:1);applyScreen();}
         }else if(key==OK)screenAction(screenIndex==3?DEFAULTS:SAVE);
-        else if(key==QUALITY)setQuality(mode==322?518:mode==518?644:322);
+        else if(key==QUALITY)setQuality(Cinema.nextDepth(mode));
     }
     private void startCalibration(){
         returnToList=menu;
@@ -806,7 +845,7 @@ public final class MainActivity extends Activity {
                 searchInput.show();return;
             case DISPLAY:startScreen();return;
             case IPD:startCalibration();return;
-            case QUALITY:if(value==322||value==518||value==644)setQuality(value);return;
+            case QUALITY:if(Cinema.supportsDepth(value))setQuality(value);return;
             case LEVEL:
                 strength=Math.min(3,Math.max(0,value));
                 if(strength>0){
@@ -923,7 +962,7 @@ public final class MainActivity extends Activity {
         if(key==CENTER){recenter();message("银幕已居中");return;}
         if(browsing()){
             if(browser.getUi().getPage().getRoute()==Route.SETTINGS){
-                if(key==QUALITY){setQuality(mode==322?518:mode==518?644:322);return;}
+                if(key==QUALITY){setQuality(Cinema.nextDepth(mode));return;}
                 if(key==FLAT){portalAction(Action.LEVEL,strength==0?savedStrength:0);return;}
             }
             browser.getUi().key(key);return;
@@ -952,7 +991,7 @@ public final class MainActivity extends Activity {
             repaint();return;
         }
         if(key==QUALITY){
-            setQuality(mode==322?518:mode==518?644:322);
+            setQuality(Cinema.nextDepth(mode));
         }else if(key==FLAT){
             strength=strength==0?savedStrength:0;applyConfig();
             message(strength==0?"2D 原画":"实时 3D 已开启");

@@ -85,6 +85,15 @@ JNI_FN(recenter)(JNIEnv* env,jobject self){
 JNI_FN(newFrame)(JNIEnv* env,jobject self){
     if(auto app=get(env,self)) {app->signaled++;app->cv.notify_one();}
 }
+JNI_FN(subtitles)(JNIEnv* env,jobject self,jint mode){
+    if(auto app=get(env,self)){
+        app->captionMode=std::clamp(int(mode),0,2);
+        app->refresh();
+    }
+}
+JNI_FN(newSubtitle)(JNIEnv* env,jobject self){
+    if(auto app=get(env,self))app->subtitleSerial++;
+}
 JNI_FN(activeVideo)(JNIEnv* env,jobject self,jboolean active){
     if(auto app=get(env,self)) app->playing=active;
 }
@@ -107,7 +116,11 @@ JNI_FN(proof)(JNIEnv* env,jobject self,jstring directory){
 #endif
 JNI_FN(config)(JNIEnv* env,jobject self,jint mode,jint strength,jint baseline,jint spaceDepth){
     if(auto app=get(env,self)){
+#ifdef PILI_DA2_VARIANT
+        app->mode=mode==448?448:518;
+#else
         app->mode=(mode==644||mode==322)?mode:518;
+#endif
         app->strength=std::clamp(int(strength),0,3);
         app->baseline=std::clamp(int(baseline),8000,12500);
         app->spaceDepth=std::clamp(int(spaceDepth),75,135);
@@ -136,6 +149,7 @@ JNI_FN(movie)(JNIEnv* env,jobject self,jint stream,jfloat aspect,jboolean reset)
     if(auto app=get(env,self)){
         app->photoMode=false;app->photoSbs=false;
         app->aspect=(aspect>.05f&&aspect<20.f?aspect:16.f/9);
+        if(reset)app->subtitleResetSerial=app->subtitleSerial.load();
         app->stream=stream;
         if(reset){app->epoch++;app->preview=stream!=0;}
         app->refresh();

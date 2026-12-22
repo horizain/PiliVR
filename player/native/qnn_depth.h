@@ -4,6 +4,8 @@
 #include <dlfcn.h>
 #include <algorithm>
 #include <cmath>
+#include <chrono>
+#include "qnn_rgb.h"
 #include <cstdlib>
 #include <cstdint>
 #include <cstring>
@@ -56,7 +58,7 @@ class QnnDepth {
 public:
     QnnDepth(AAssetManager* assets, int width, int height,
              const std::string& assetPath, const std::string& graphName,
-             bool imageNetNorm = false)
+             bool imageNetNorm = false, bool fusedRgb = false)
         : w_(width), h_(height), imageNetNorm_(imageNetNorm) {
         Dl_info info{};
         if (dladdr((void*)&qnnLogCb, &info) && info.dli_fname) {
@@ -89,6 +91,25 @@ public:
         if (!extractBinaryMeta(binBuf.data(), binBuf.size(), graphName)) {
             PILIVR_QNN_LOGE("QNN extractBinaryMeta failed for %s", assetPath.c_str());
             return;
+        }
+
+        if (fusedRgb) {
+            layout_ = rgbLayout(inMeta_.dims, w_, h_);
+            const auto& q = inMeta_.quant;
+            const bool identity = inMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_8 &&
+                q.quantizationEncoding == QNN_QUANTIZATION_ENCODING_SCALE_OFFSET &&
+                q.scaleOffsetEncoding.scale == 1.f && q.scaleOffsetEncoding.offset == 0;
+            const uint32_t w = w_, h = h_;
+            if (layout_ == RgbLayout::Invalid || imageNetNorm_ ||
+                (inMeta_.dataType != QNN_DATATYPE_UINT_8 && !identity) ||
+                inMeta_.name != "image_rgb_u8" || outMeta_.name != "depth_map" ||
+                outMeta_.dataType != QNN_DATATYPE_FLOAT_32 ||
+                (outMeta_.dims != std::vector<uint32_t>{1,h,w,1} &&
+                 outMeta_.dims != std::vector<uint32_t>{1,1,h,w})) {
+                PILIVR_QNN_LOGE("Invalid fused RGB/depth tensor contract: %s", graphName.c_str());
+                return;
+            }
+            PILIVR_QNN_LOGI("DA2 input RGB uint8 %s", layout_ == RgbLayout::NHWC ? "NHWC" : "NCHW");
         }
 
         htpLib_ = dlopen("libQnnHtp.so", RTLD_NOW | RTLD_LOCAL);
@@ -202,10 +223,17 @@ public:
         if (!ok_) return false;
         const size_t n = size_t(w_) * h_;
 
+#if PILI_TEST
+        using Timer = std::chrono::steady_clock;
+        const auto start = Timer::now();
+#endif
         Qnn_Tensor_t inT = QNN_TENSOR_INIT;
         fillTensorDesc(inT, inMeta_);
         if (inPackMode_ == InputPackMode::RawByteU8) {
-            packRgbaToRawRgbU8(rgba, inU8_.data(), n);
+            if (layout_ != RgbLayout::Invalid)
+                packRgb(rgba, inU8_.data(), n, layout_);
+            else
+                packRgbaToRawRgbU8(rgba, inU8_.data(), n);
             if (inT.version == QNN_TENSOR_VERSION_2) { inT.v2.clientBuf.data = inU8_.data(); inT.v2.clientBuf.dataSize = (uint32_t)inU8_.size(); }
             else { inT.v1.clientBuf.data = inU8_.data(); inT.v1.clientBuf.dataSize = (uint32_t)inU8_.size(); }
         } else if (inPackMode_ == InputPackMode::QuantizedU8) {
@@ -238,7 +266,17 @@ public:
             else { outT.v1.clientBuf.data = outDepth; outT.v1.clientBuf.dataSize = (uint32_t)(n * sizeof(float)); }
         }
 
+#if PILI_TEST
+        const auto packed = Timer::now();
+#endif
         auto err = api_->graphExecute(graph_, &inT, 1, &outT, 1, nullptr, nullptr);
+#if PILI_TEST
+        const auto end = Timer::now();
+        using Ms = std::chrono::duration<double, std::milli>;
+        if (err == QNN_SUCCESS)
+            PILIVR_QNN_LOGI("QNN_TIMING width=%d packMs=%.4f executeMs=%.4f totalMs=%.4f",
+                            w_, Ms(packed-start).count(), Ms(end-packed).count(), Ms(end-start).count());
+#endif
         if (err != QNN_SUCCESS) {
             PILIVR_QNN_LOGE("QNN graphExecute failed: %lu", (unsigned long)err);
             return false;
@@ -357,7 +395,7 @@ private:
                     ins = g.graphInfoV3.graphInputs; nIn = g.graphInfoV3.numGraphInputs;
                     outs = g.graphInfoV3.graphOutputs; nOut = g.graphInfoV3.numGraphOutputs;
                 }
-                if (gName && graphName == gName && nIn >= 1 && nOut >= 1) {
+                if (gName && graphName == gName && nIn == 1 && nOut == 1) {
                     inMeta_ = readTensorMeta(ins[0]);
                     outMeta_ = readTensorMeta(outs[0]);
                     found = true;
@@ -405,6 +443,7 @@ private:
 
     int w_ = 0, h_ = 0;
     bool imageNetNorm_ = false;
+    RgbLayout layout_ = RgbLayout::Invalid;
     InputPackMode inPackMode_ = InputPackMode::Unsupported;
     uint8_t inU8Lut_[3][256]{};
     uint16_t inU16Lut_[3][256]{};

@@ -1,4 +1,4 @@
-"""Reproducible local debug APK. Uses the same NDK, ncnn and ZipDepth weights as bench."""
+"""Reproducible local debug APK. DA2 E4 by default. Use --model for the legacy build."""
 import argparse
 import hashlib
 from pathlib import Path
@@ -6,7 +6,9 @@ import subprocess
 import tempfile
 import zipfile
 import os
+import shutil
 from prepare import MODULES,module_path
+from model_assets import e4_context
 
 ROOT=Path(__file__).resolve().parent
 BENCH=ROOT.parent/"bench"
@@ -24,6 +26,11 @@ VLC=T/"vlc"
 BUILD=ROOT/"build"
 APK=ROOT/"PiliVR-3D.apk"
 TEST=False
+# E4 uses the original compiled graph names, including the a16 suffix.
+DA2="a16"
+E7=False
+E8=False
+DA2_DIR=BENCH/".cache"/"da2"
 WIDTHS=(320,384,512)
 KLIB={dep.split(":")[1]:module_path(dep) for dep,_ in MODULES}
 APP_LIBS=[KLIB["kotlin-stdlib"],KLIB["core"],KLIB["annotations"]]
@@ -47,6 +54,9 @@ def native():
     out=BUILD/"libpilivr.so"
     run(NDK/"clang++.exe","--target=aarch64-linux-android29","-std=c++17","-O3",
         "-DPILI_TEST="+str(int(TEST)),
+        *(["-DPILI_DA2_E8=1"] if E8 else []),
+        *(["-DPILI_DA2_E7=1"] if E7 else []),
+        *(['-DPILI_DA2_VARIANT="'+DA2+'"'] if DA2 else []),
         "-Wall","-Wextra","-Wno-missing-field-initializers","-fvisibility=hidden",
         "-fPIC","-shared","-static-libstdc++","-Wl,--exclude-libs,ALL",
         "-ffunction-sections","-fdata-sections","-Wl,--gc-sections","-Wl,--no-undefined",
@@ -61,7 +71,7 @@ def javac(tmp):
     classes=tmp/"classes"
     classes.mkdir()
     flags=tmp/"Flags.java"
-    flags.write_text("package dev.pilivr.zipplayer; final class Flags { static final boolean TEST="+str(TEST).lower()+"; }")
+    flags.write_text("package dev.pilivr.zipplayer; final class Flags { static final boolean TEST="+str(TEST).lower()+"; static final boolean STAGE_A="+str(bool(DA2)).lower()+"; }")
     # Kotlin sees Java source signatures. The Java compiler then consumes the generated classes.
     kotlin(classes,[*sorted((ROOT/"kotlin").rglob("*.kt")),*sorted((ROOT/"java").glob("*.java")),flags])
     run(JAVA/"javac.exe","-J-Duser.language=en","-encoding","UTF-8","-source","8","-target","8",
@@ -116,17 +126,6 @@ def build(tmp):
     unsigned=tmp/"app.apk"
     run(BT/"aapt2.exe","compile","--dir",ROOT/"res","-o",resources)
     run(BT/"aapt2.exe","link","-I",JAR,"--manifest",ROOT/"AndroidManifest.xml",resources,"-o",unsigned)
-    weights=[CACHE/f"zip_{w}.ncnn.bin" for w in WIDTHS]
-    expected = {
-        "stock":"1a1c48efa6a4f19523fa7ac395ef2c2b6c40483fe1f069ea812af77bdc6d3237",
-        "edge01":"2987bc2943f08e6c786eebbcf4c2ae675ffcbb25bba9474bf894e8f18abfa393",
-        "dance160":"fcfca803d6b3eaad1501e81a7d2555523fdefed2acd55c94c80163b1d8cf3f86",
-        "final_temporal":"42a572651b6a3c3f3466c36760471728fcf7223999796b0a5222b6e4a87942d9",
-    }[MODEL_VARIANT]
-    if any(hashlib.sha256(f.read_bytes()).hexdigest()!=expected for f in weights):
-        raise ValueError(f"Unexpected {MODEL_VARIANT} ZipDepth weights")
-    if len({hashlib.sha256(f.read_bytes()).digest() for f in weights})!=1:
-        raise ValueError("All ZipDepth input graphs must share identical weights")
     with zipfile.ZipFile(unsigned,"a",zipfile.ZIP_DEFLATED,compresslevel=2) as z:
         z.write(dex,"classes.dex")
         qnn_libs=[
@@ -139,14 +138,31 @@ def build(tmp):
         ]
         for lib in [so,NCNN/"lib/libncnn.so",XR/"jni/arm64-v8a/libopenxr_loader.so",*sorted((VLC/"jni/arm64-v8a").glob("*.so")),*qnn_libs]:
             z.write(lib,"lib/arm64-v8a/"+lib.name)
-        z.write(weights[0],"assets/zip.bin",zipfile.ZIP_STORED)
-        z.writestr("assets/zip_model.txt",MODEL_VARIANT+"\n")
-        for w in WIDTHS:
-            z.write(CACHE/f"zip_{w}.ncnn.param",f"assets/zip_{w}.param",zipfile.ZIP_STORED)
+        if DA2:
+            for w in (448,518):
+                graph=f"da2_{w}_{DA2}"
+                binary=e4_context(w) if DA2=="a16" else DA2_DIR/graph/f"{graph}_htp_v69.bin"
+                z.write(binary,"assets/qnn/"+binary.name,zipfile.ZIP_STORED)
+        else:
+            weights=[CACHE/f"zip_{w}.ncnn.bin" for w in WIDTHS]
+            expected = {
+                "stock":"1a1c48efa6a4f19523fa7ac395ef2c2b6c40483fe1f069ea812af77bdc6d3237",
+                "edge01":"2987bc2943f08e6c786eebbcf4c2ae675ffcbb25bba9474bf894e8f18abfa393",
+                "dance160":"fcfca803d6b3eaad1501e81a7d2555523fdefed2acd55c94c80163b1d8cf3f86",
+                "final_temporal":"42a572651b6a3c3f3466c36760471728fcf7223999796b0a5222b6e4a87942d9",
+            }[MODEL_VARIANT]
+            if any(hashlib.sha256(f.read_bytes()).hexdigest()!=expected for f in weights):
+                raise ValueError(f"Unexpected {MODEL_VARIANT} ZipDepth weights")
+            if len({hashlib.sha256(f.read_bytes()).digest() for f in weights})!=1:
+                raise ValueError("All ZipDepth input graphs must share identical weights")
+            z.write(weights[0],"assets/zip.bin",zipfile.ZIP_STORED)
+            z.writestr("assets/zip_model.txt",MODEL_VARIANT+"\n")
+            for w in WIDTHS:
+                z.write(CACHE/f"zip_{w}.ncnn.param",f"assets/zip_{w}.param",zipfile.ZIP_STORED)
+            for qf in sorted((ROOT/"assets/qnn").glob("*.bin")):
+                z.write(qf,"assets/qnn/"+qf.name,zipfile.ZIP_STORED)
         z.write(demo(),"assets/demo.mp4",zipfile.ZIP_STORED)
         z.write(ROOT/"assets/dusk-lake.png","assets/dusk-lake.png",zipfile.ZIP_STORED)
-        for qf in sorted((ROOT/"assets/qnn").glob("*.bin")):
-            z.write(qf,"assets/qnn/"+qf.name,zipfile.ZIP_STORED)
         for f in sorted((ROOT/"assets/samples").glob("*.jpg")):
             z.write(f,"assets/samples/"+f.name,zipfile.ZIP_STORED)
         for f in (ROOT/"notices").glob("*.txt"):
@@ -159,12 +175,20 @@ if __name__=="__main__":
     args.add_argument("--native",action="store_true")
     args.add_argument("--java",action="store_true")
     args.add_argument("--test",action="store_true",help="separate build for on-headset playback checks")
-    args.add_argument("--model",choices=["stock","edge01","dance160","final_temporal"],default="stock")
+    variants=args.add_mutually_exclusive_group()
+    variants.add_argument("--da2", choices=["e4","u8","mp","qat","a16","e5","e6","e7","e8"], help="Default E4 (a16) 448/518 QNN contexts (e7 uses E6 weights, e8 adds motion to E4)")
+    variants.add_argument("--model",choices=["stock","edge01","dance160","final_temporal"],help="Opt into the legacy model set")
     opts=args.parse_args()
     if opts.test:
         TEST=True
         APK=BUILD/"test.apk"
-    MODEL_VARIANT=opts.model
+    E8=opts.da2=="e8"
+    E7=opts.da2=="e7"
+    if opts.model:
+        DA2=None
+        MODEL_VARIANT=opts.model
+    elif opts.da2:
+        DA2={"e4":"a16","e7":"e6","e8":"a16"}.get(opts.da2,opts.da2)
     if MODEL_VARIANT=="edge01":
         CACHE=BENCH/"experiments/edge01/assets"
     elif MODEL_VARIANT=="dance160":
@@ -174,5 +198,9 @@ if __name__=="__main__":
     with tempfile.TemporaryDirectory(dir=BUILD) as d:
         if opts.native: native()
         elif opts.java: javac(Path(d))
-        else: build(Path(d))
+        else:
+            build(Path(d))
+            if TEST and DA2:
+                label="e8" if E8 else "e7" if E7 else "e4" if DA2=="a16" else DA2
+                shutil.copyfile(APK,BUILD/f"DA2-{label}-stageB.apk")
 

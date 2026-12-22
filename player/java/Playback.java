@@ -91,13 +91,16 @@ final class Playback {
             app.stereoVideo(fullSbs);
             if(startAt>1000)film.addOption(":start-time="+(startAt/1000.0));
             film.addOption(":no-sub-autodetect-file");
-            film.addOption(":no-spu");
+            // Keep SPU off the movie surface even when an embedded track is requested.
+            boolean separate=app.captionMode==2 && app.subtitleSurface!=null;
+            film.addOption(!separate?":no-spu":":sub-track=0");
             // Prefer direct MediaCodec surfaces for video. Decode the AC-3 track to PCM for the headset.
             film.addOption(":codec=mediacodec_ndk,avcodec,all");
             MediaPlayer p=player=new MediaPlayer(engine);
             p.setAudioOutputDevice("stereo");
             IVLCVout out=p.getVLCVout();
             out.setVideoSurface(surface,null);
+            if(separate)out.setSubtitlesSurface(app.subtitleSurface,null);
             out.setWindowSize(1920,1080);
             out.attachViews((vout,w,h,vw,vh,sn,sd)->{
                 if(player!=p||seq!=stream)return;

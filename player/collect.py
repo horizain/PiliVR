@@ -6,20 +6,27 @@ For all other cases run without the headset on. Keep USB connected until finishe
 """
 from argparse import ArgumentParser
 import hashlib
+import json
+import math
 import re
+import zipfile
 import time
 from install import adb, PACKAGE, MAIN, ROOT
-from verify import APK, BUILD, EYES, MOVIES, RUN, WIDTHS, device, need, sample_key
+from verify import APK, BUILD, EYES, MOVIES, RUN, device, need, sample_key
 
 TEST_APK=BUILD/"test.apk"
+
+def packaged_widths(apk):
+    with zipfile.ZipFile(apk) as z:
+        return (322,518,644) if "assets/zip.bin" in z.namelist() else (448,518)
+
 PLANS=("demo","display","files","preview","eyeorder","ipd","picker","resume","installed")
 
 def asleep():
     return "mWakefulness=Asleep" in adb("shell","dumpsys power | grep mWakefulness=")
 
-def checked_apk(production):
+def checked_apk(apk):
     need(adb("shell","getprop","ro.product.model")=="A9210","Expected one A9210 on USB")
-    apk=APK if production else TEST_APK
     with apk.open("rb") as f:sha=hashlib.file_digest(f,"sha256").hexdigest()
     device(sha)
     RUN.mkdir(exist_ok=True,parents=True)
@@ -67,8 +74,50 @@ def status():
         if value:counters[label]=t+" "+label+" "+value
     for line in auth[-12:]+list(counters.values()):print(line)
 
-def run(name,plan,slot=-1,eye=2400,width=320):
+def timing_summary(text,width):
+    """Exclude startup before the first complete video window. Keep GPU submission
+    times separate from QNN CPU-side calls and real video frame cadence."""
+    calls=[]
+    windows=[]
+    stages={name:[] for name in ("processMs","dispHostMs","dispGpuMs","flowGpuMs")}
+    for line in text.splitlines():
+        sample=re.search(r"QNN_TIMING width=(\d+) packMs=([\d.]+) executeMs=([\d.]+) totalMs=([\d.]+)",line)
+        if sample and windows and int(sample[1])==width:
+            calls.append(tuple(map(float,sample.groups()[1:])))
+        if windows and "GPU_TIMING " in line:
+            gpu=re.search(r"GPU_TIMING width=(\d+) stage=(disp|flow) gpuMs=([\d.]+)",line)
+            if gpu and int(gpu[1])==width:
+                stages[gpu[2]+"GpuMs"].append(float(gpu[3]))
+        if windows and "PIPE_TIMING " in line:
+            host=re.search(r"PIPE_TIMING width=(\d+) processMs=([\d.]+) dispHostMs=([\d.]+)",line)
+            if host and int(host[1])==width:
+                stages["processMs"].append(float(host[2]))
+                stages["dispHostMs"].append(float(host[3]))
+        if "VIDEO stream=" in line:
+            fields=dict(re.findall(r"(\w+)=([\d.]+)",line))
+            if int(fields.get("mode",-1))==width:
+                windows.append(fields)
+    if len(windows)<2:
+        raise ValueError("Missing steady-state video windows at requested resolution")
+    result={"width":width,"windows":len(windows)-1,"qnn_samples":len(calls)}
+    result["stage_samples"]={name:len(series) for name,series in stages.items()}
+    stages.update(zip(("packMs","executeMs","totalMs"),zip(*calls)))
+    for name,series in stages.items():
+        if not series:continue
+        ordered=sorted(series)
+        result[name]={f"p{q}":ordered[math.ceil(len(ordered)*q/100)-1] for q in (50,95)}
+    stable=windows[1:]
+    if any(int(row["inferred"])!=int(row["frames"]) for row in stable):
+        raise ValueError("Expected one inference per frame with interpolation off")
+    result["window_fps"]=[float(row["fps"]) for row in stable]
+    result["skipped"]=sum(int(row["skipped"]) for row in stable)
+    return result
+
+def run(name,plan,slot=-1,eye=2400,width=518,variant=None):
     production=plan=="installed"
+    resume=name=="resume"
+    if variant:
+        name=f"{variant}-{name}-{width}" if slot<0 or resume else f"{variant}-{name}"
     need(asleep(),"Headset in use. Leaving the running activity alone.")
     if not production:adb("shell","am","force-stop",PACKAGE)
     since=adb("shell","date '+%m-%d %H:%M:%S.%3N'")
@@ -79,9 +128,10 @@ def run(name,plan,slot=-1,eye=2400,width=320):
         cmd+=["-a","android.intent.action.MAIN","-c","android.intent.category.LAUNCHER"]
     else:
         cmd+=["--ez","testMuted","true","--es","testPlan",plan,"--ei","testWidth",str(width),"--ei","testEye",str(eye)]
+        if variant:cmd+=["--ez","interpolation","false"]
         if slot>=0:cmd+=["--ei","testSlot",str(slot)]
         else:cmd+=["--ez","demo","true"]
-    for cycle in range(2 if name=="resume" else 1):
+    for cycle in range(2 if resume else 1):
         if cycle:need(asleep(),"Headset did not return to sleep between resume checks")
         adb("shell","input keyevent KEYCODE_WAKEUP")
         if not cycle:adb(*cmd)
@@ -100,29 +150,46 @@ def run(name,plan,slot=-1,eye=2400,width=320):
         if latest:print(latest[-1],flush=True)
     if not production and asleep():
         adb("shell","am","force-stop",PACKAGE)
+    if variant and plan=="sustain" and not resume:
+        summary=timing_summary(text,width)
+        need(summary["qnn_samples"]>0,"No QNN timings for this tier")
+        summary["variant"]=variant
+        (RUN/(name+".json")).write_text(json.dumps(summary,indent=2)+"\n",encoding="utf8")
+        print(summary)
 
 def main():
     parser=ArgumentParser(description=__doc__)
     group=parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--status",action="store_true",help="read current anonymized player counters once")
     group.add_argument("--case",choices=PLANS)
-    group.add_argument("--matrix",action="store_true",help="18 samples on the first two pinned films")
+    group.add_argument("--matrix",action="store_true",help="All packaged tiers on the first two pinned films")
     group.add_argument("--film",choices=MOVIES,help="one sample using --eye and --zip")
     parser.add_argument("--eye",choices=EYES,type=int,default=2400)
-    parser.add_argument("--zip",choices=WIDTHS,type=int,default=512)
+    parser.add_argument("--depth","--zip",type=int,default=518)
+    parser.add_argument("--variant",choices=["mp","e4","e7","e8"],
+                        help="Check installed DA2-<variant>-stageB.apk and disable interpolation during the test")
     args=parser.parse_args()
     if args.status:
         status()
         return
-    checked_apk(args.case=="installed")
+    production=args.case=="installed"
+    if args.variant and production:
+        parser.error("--variant is only for diagnostic APKs")
+    apk=APK if production else TEST_APK
+    if args.variant:
+        apk=BUILD/f"DA2-{args.variant}-stageB.apk"
+    widths=packaged_widths(apk)
+    if args.depth not in widths:
+        parser.error(f"Choose a depth tier packaged in this APK: {widths}")
+    checked_apk(apk)
     if args.case:
         name=args.case
         plan={"eyeorder":"guide","resume":"sustain"}.get(name,name)
         run(name,plan,slot=0 if name in ("files","resume") else -1,
-            eye=2880 if name in ("preview","resume") else 2400,width=384 if name=="display" else 320)
+            eye=2880 if name in ("preview","resume") else 2400,width=args.depth,variant=args.variant)
         return
-    profiles=[(m,e,w) for m in MOVIES for e in EYES for w in WIDTHS] if args.matrix else [(args.film,args.eye,args.zip)]
+    profiles=[(m,e,w) for m in MOVIES for e in EYES for w in widths] if args.matrix else [(args.film,args.eye,args.depth)]
     for m,e,w in profiles:
-        run(sample_key(m,e,w),"sustain",slot=MOVIES.index(m),eye=e,width=w)
+        run(sample_key(m,e,w),"sustain",slot=MOVIES.index(m),eye=e,width=w,variant=args.variant)
 
 if __name__=="__main__":main()

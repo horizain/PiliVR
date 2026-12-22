@@ -12,9 +12,10 @@ object CinemaGallery {
         val out=File(args.first()).apply{mkdirs()}
         val lake=ImageIO.read(File("assets/dusk-lake.png"))
         val demo=ImageIO.read(File("build/demo-thumbnail.png"))
+        Cinema.configureDepths(true)
         for(settings in listOf(false,true)){
             val a=AwtSurface({null},1920)
-            val state=NowPlaying("向阳而生",504000,1440000,false,false,false,"",512,2,0,2880,90,1920,1080,settings)
+            val state=NowPlaying("向阳而生",504000,1440000,false,false,false,"",518,2,0,2400,90,1920,1080,settings,interpolate=false,captions=1)
             val regions=Cinema.draw(a,state).toList().chunked(5)
             a.close()
             check(regions.map{it[0]}.distinct().size==regions.size)

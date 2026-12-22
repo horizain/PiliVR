@@ -1,0 +1,11 @@
+Depth Anything V2 Small
+https://github.com/DepthAnything/Depth-Anything-V2
+https://huggingface.co/depth-anything/Depth-Anything-V2-Small-hf
+
+This player uses a modified Small model. The E4 deployment variants fold
+input normalization into the patch projection, bake position embeddings for
+fixed input sizes, and compile W8A16 graphs with a native RGB8 input for
+Qualcomm HTP V69. The two model sizes are 448x252 and 518x294.
+
+The Small model is distributed under Apache License 2.0.
+See Apache-2.0.txt for the license text.
