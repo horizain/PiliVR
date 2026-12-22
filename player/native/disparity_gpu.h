@@ -26,9 +26,17 @@ struct DisparityGpu {
     GLuint pReliefRemap=0;
     GLuint pLipH=0,pLipV=0;
 
-    // SSBOs (allocated for allocW*allocH)
-    GLuint bRaw=0,bClean=0,bVec4=0,bVec4Tmp=0,bAB=0,bABTmp=0;
-    GLuint bDRD=0,bV=0,bBoxTmp=0,bUpper=0,bOut=0;
+    // Ring-buffered staging SSBOs prevent implicit GLES CPU stalls while Adreno
+    // finishes the previous frame's compute & PBO texture upload.
+    static constexpr int kRawSlots = 3;
+    static constexpr int kOutSlots = 2;
+    GLuint bRawRing[kRawSlots]{}, bOutRing[kOutSlots]{};
+    int rawSlot = 0, outSlot = 0;
+    GLuint bOutLast = 0;
+
+    // Intermediate SSBOs (allocated for allocW*allocH)
+    GLuint bClean=0,bVec4=0,bVec4Tmp=0,bAB=0,bABTmp=0;
+    GLuint bDRD=0,bV=0,bBoxTmp=0,bUpper=0;
 
     static GLuint compileCompute(const char* src,const char* name){
         GLuint s=glCreateShader(GL_COMPUTE_SHADER);
@@ -59,10 +67,10 @@ struct DisparityGpu {
         return p;
     }
 
-    static void allocBuf(GLuint& b,size_t bytes){
+    static void allocBuf(GLuint& b,size_t bytes,GLenum usage=GL_DYNAMIC_COPY){
         if(!b) glGenBuffers(1,&b);
         glBindBuffer(GL_SHADER_STORAGE_BUFFER,b);
-        glBufferData(GL_SHADER_STORAGE_BUFFER,GLsizeiptr(bytes),nullptr,GL_DYNAMIC_COPY);
+        glBufferData(GL_SHADER_STORAGE_BUFFER,GLsizeiptr(bytes),nullptr,usage);
     }
 
     bool init(){
@@ -460,7 +468,9 @@ void main(){
         if(w==allocW&&h==allocH) return;
         allocW=w; allocH=h;
         const size_t n=size_t(w)*size_t(h);
-        allocBuf(bRaw,n*sizeof(float));
+        for(int i=0;i<kRawSlots;++i) allocBuf(bRawRing[i],n*sizeof(float),GL_STREAM_DRAW);
+        for(int i=0;i<kOutSlots;++i) allocBuf(bOutRing[i],n*sizeof(float),GL_DYNAMIC_COPY);
+        rawSlot=0; outSlot=0; bOutLast=bOutRing[0];
         allocBuf(bClean,n*sizeof(float));
         allocBuf(bVec4,n*4*sizeof(float));
         allocBuf(bVec4Tmp,n*4*sizeof(float));
@@ -470,7 +480,6 @@ void main(){
         allocBuf(bV,n*sizeof(float));
         allocBuf(bBoxTmp,n*sizeof(float));
         allocBuf(bUpper,n*sizeof(float));
-        allocBuf(bOut,n*sizeof(float));
         glBindBuffer(GL_SHADER_STORAGE_BUFFER,0);
     }
 
@@ -483,9 +492,15 @@ void main(){
         const GLuint gh=(GLuint(h)+63u)/64u;
         const GLuint gw=(GLuint(w)+63u)/64u;
 
-        // Upload raw depth (single small transfer; guide & output stay on GPU!)
+        // Ring-buffered orphan upload: avoids stalling CPU on in-flight GPU compute.
+        const GLuint bRaw = bRawRing[rawSlot];
+        rawSlot = (rawSlot + 1) % kRawSlots;
+        const GLuint bOut = bOutRing[outSlot];
+        outSlot = (outSlot + 1) % kOutSlots;
+        bOutLast = bOut;
+        const GLsizeiptr rawBytes = GLsizeiptr(size_t(w)*size_t(h)*sizeof(float));
         glBindBuffer(GL_SHADER_STORAGE_BUFFER,bRaw);
-        glBufferSubData(GL_SHADER_STORAGE_BUFFER,0,GLsizeiptr(size_t(w)*size_t(h)*sizeof(float)),rawDepth);
+        glBufferData(GL_SHADER_STORAGE_BUFFER,rawBytes,rawDepth,GL_STREAM_DRAW);
 
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D,guideTex);
@@ -623,10 +638,10 @@ void main(){
 
     // Optional low-frequency telemetry readback (called once every 3s for stats log).
     bool readback(std::vector<float>& dst,int w,int h){
-        if(!ok||!bOut||w!=allocW||h!=allocH) return false;
+        if(!ok||!bOutLast||w!=allocW||h!=allocH) return false;
         const size_t n=size_t(w)*size_t(h);
         dst.resize(n);
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER,bOut);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER,bOutLast);
         void* ptr=glMapBufferRange(GL_SHADER_STORAGE_BUFFER,0,GLsizeiptr(n*sizeof(float)),GL_MAP_READ_BIT);
         if(!ptr){ glBindBuffer(GL_SHADER_STORAGE_BUFFER,0); return false; }
         std::memcpy(dst.data(),ptr,n*sizeof(float));
@@ -639,7 +654,9 @@ void main(){
         GLuint progs[]={pDespike,pGuidedInit,pBoxR2H4,pBoxR2V4,pGuidedAB,pBoxR2H2,pBoxR2V2,
                         pChromaDist,pChromaBlend,pChromaBilat,pBox7H,pBox7V,pReliefRemap,pLipH,pLipV};
         for(GLuint p:progs) if(p) glDeleteProgram(p);
-        GLuint bufs[]={bRaw,bClean,bVec4,bVec4Tmp,bAB,bABTmp,bDRD,bV,bBoxTmp,bUpper,bOut};
+        for(GLuint b:bRawRing) if(b) glDeleteBuffers(1,&b);
+        for(GLuint b:bOutRing) if(b) glDeleteBuffers(1,&b);
+        GLuint bufs[]={bClean,bVec4,bVec4Tmp,bAB,bABTmp,bDRD,bV,bBoxTmp,bUpper};
         for(GLuint b:bufs) if(b) glDeleteBuffers(1,&b);
     }
 };

@@ -652,13 +652,13 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
         val area=Box(48,139,753,672)
         glass(area,32)
         line("实时 3D",87,209,36,366,INK,true)
-        line("ZipDepth",539,207,28,198,MINT,true)
+        line("Depth Anything V2",440,207,26,300,MINT,true)
         c.fill(Box(87,240,674,2),1,LINE)
         line("估深分辨率",88,296,28,396,INK,true)
-        listOf(320,384,512,640,768).forEachIndexed { i,n ->
+        listOf(322,518,644).forEachIndexed { i,n ->
             val active=o.depth==n
-            val h=when (n) {320->192;384->224;512->288;640->352;else->448}
-            button("depth:$n",Box(86+i*137,324,126,78),"$n×$h",on=active,primary=active,size=21,filled=active){ui.host.act(Action.QUALITY,n)}
+            val h=when (n) {322->182;518->294;else->364}
+            button("depth:$n",Box(86+i*228,324,214,78),"DA2 $n×$h",on=active,primary=active,size=23,filled=active){ui.host.act(Action.QUALITY,n)}
         }
         line("立体强度",88,465,28,348,INK,true)
         levels.forEachIndexed { i,name ->

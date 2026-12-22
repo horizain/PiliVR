@@ -118,8 +118,8 @@ public final class MainActivity extends Activity {
         display=new ScreenSettings(library.prefs.getInt("eye",2400),library.prefs.getInt("screenWidth",52),
             library.prefs.getInt("screenDistance",31));
         hud=new Hud();
-        mode=library.prefs.getInt("mode",320);
-        if(mode!=384&&mode!=512&&mode!=640&&mode!=768)mode=320;
+        mode=library.prefs.getInt("mode",518);
+        if(mode!=322&&mode!=518&&mode!=644)mode=518;
         strength=savedStrength=Math.min(3,Math.max(1,library.prefs.getInt("level",2)));
         virtualTenths=library.prefs.getInt("virtualTenths",0);
         // Default motion interpolation OFF so 384/512 depth budgets go to real
@@ -134,12 +134,12 @@ public final class MainActivity extends Activity {
             interpolationEnabled=getIntent().getBooleanExtra("interpolation",interpolationEnabled);
         if(getIntent().hasExtra("depth")){
             int requested=getIntent().getIntExtra("depth",mode);
-            if(requested==320||requested==384||requested==512||requested==640||requested==768)mode=requested;
+            if(requested==322||requested==518||requested==644)mode=requested;
         }
         if(virtualTenths<580||virtualTenths>720)virtualTenths=0;
         readIntent(getIntent());
         if(Flags.TEST&&muted){
-            if(!getIntent().hasExtra("testWidth"))mode=320;
+            if(!getIntent().hasExtra("testWidth"))mode=518;
             strength=savedStrength=2;virtualTenths=0;
         }
         SurfaceView view=new SurfaceView(this);
@@ -179,7 +179,7 @@ public final class MainActivity extends Activity {
             int slot=intent.getIntExtra("testSlot",-1);
             if(slot>=0&&slot<library.files.size())key=library.files.get(slot);
             int width=intent.getIntExtra("testWidth",0);
-            if(width==320||width==384||width==512||width==640||width==768){
+            if(width==322||width==518||width==644){
                 mode=width;strength=savedStrength=2;virtualTenths=0;
                 if(booted)applyConfig();
             }
@@ -417,7 +417,7 @@ public final class MainActivity extends Activity {
             }else if(action==SCREEN)startScreen();
             else if(action==OPTICS)startCalibration();
             else if(calibration)calAction(action);
-            else if(action==320||action==384||action==512||action==640||action==768)setQuality(action);
+            else if(action==322||action==518||action==644)setQuality(action);
             else command(action);
         });
     }
@@ -478,7 +478,7 @@ public final class MainActivity extends Activity {
             if(screenIndex>=3){screenIndex=screenIndex==3?4:3;repaint();}
             else{display.adjust(screenIndex,key==LEFT?-1:1);applyScreen();}
         }else if(key==OK)screenAction(screenIndex==3?DEFAULTS:SAVE);
-        else if(key==QUALITY)setQuality(mode==320?384:mode==384?512:mode==512?640:mode==640?768:320);
+        else if(key==QUALITY)setQuality(mode==322?518:mode==518?644:322);
     }
     private void startCalibration(){
         returnToList=menu;
@@ -806,7 +806,7 @@ public final class MainActivity extends Activity {
                 searchInput.show();return;
             case DISPLAY:startScreen();return;
             case IPD:startCalibration();return;
-            case QUALITY:if(value==320||value==384||value==512||value==640||value==768)setQuality(value);return;
+            case QUALITY:if(value==322||value==518||value==644)setQuality(value);return;
             case LEVEL:
                 strength=Math.min(3,Math.max(0,value));
                 if(strength>0){
@@ -923,7 +923,7 @@ public final class MainActivity extends Activity {
         if(key==CENTER){recenter();message("银幕已居中");return;}
         if(browsing()){
             if(browser.getUi().getPage().getRoute()==Route.SETTINGS){
-                if(key==QUALITY){setQuality(mode==320?384:mode==384?512:mode==512?640:mode==640?768:320);return;}
+                if(key==QUALITY){setQuality(mode==322?518:mode==518?644:322);return;}
                 if(key==FLAT){portalAction(Action.LEVEL,strength==0?savedStrength:0);return;}
             }
             browser.getUi().key(key);return;
@@ -952,7 +952,7 @@ public final class MainActivity extends Activity {
             repaint();return;
         }
         if(key==QUALITY){
-            setQuality(mode==320?384:mode==384?512:mode==512?640:mode==640?768:320);
+            setQuality(mode==322?518:mode==518?644:322);
         }else if(key==FLAT){
             strength=strength==0?savedStrength:0;applyConfig();
             message(strength==0?"2D 原画":"实时 3D 已开启");

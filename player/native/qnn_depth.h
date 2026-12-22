@@ -54,8 +54,9 @@ struct TensorMeta {
 class QnnDepth {
 public:
     QnnDepth(AAssetManager* assets, int width, int height,
-             const std::string& assetPath, const std::string& graphName)
-        : w_(width), h_(height) {
+             const std::string& assetPath, const std::string& graphName,
+             bool imageNetNorm = false)
+        : w_(width), h_(height), imageNetNorm_(imageNetNorm) {
         Dl_info info{};
         if (dladdr((void*)&qnnLogCb, &info) && info.dli_fname) {
             std::string path(info.dli_fname);
@@ -146,6 +147,27 @@ public:
             outU16_.resize(outElems);
         }
 
+        if (inMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_8) {
+            const float scale = inMeta_.quant.scaleOffsetEncoding.scale;
+            const int32_t offset = inMeta_.quant.scaleOffsetEncoding.offset;
+            const float invScale = (scale > 0.f) ? (1.f / scale) : 255.f;
+            const float bias = -float(offset) + 0.5f;
+            if (imageNetNorm_) {
+                static constexpr float kMean[3] = {0.485f, 0.456f, 0.406f};
+                static constexpr float kStd[3]  = {0.229f, 0.224f, 0.225f};
+                for (int c = 0; c < 3; ++c) {
+                    for (int v = 0; v < 256; ++v) {
+                        const float f = (float(v) * (1.f / 255.f) - kMean[c]) / kStd[c];
+                        inU8Lut_[c][v] = (uint8_t)std::clamp(int(std::floor(f * invScale + bias)), 0, 255);
+                    }
+                }
+            } else {
+                for (int v = 0; v < 256; ++v) {
+                    const uint8_t q = (uint8_t)std::clamp(int((float(v) * (1.f / 255.f)) * invScale + bias), 0, 255);
+                    inU8Lut_[0][v] = inU8Lut_[1][v] = inU8Lut_[2][v] = q;
+                }
+            }
+        }
         ok_ = true;
         PILIVR_QNN_LOGI("QNN HTP V69 ready: %dx%d graph=%s in(id=%u,dt=0x%x) out(id=%u,dt=0x%x) (%.2f MB)",
                         w_, h_, graphName.c_str(),
@@ -176,16 +198,12 @@ public:
         Qnn_Tensor_t inT = QNN_TENSOR_INIT;
         fillTensorDesc(inT, inMeta_);
         if (inMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_8) {
-            const float scale = inMeta_.quant.scaleOffsetEncoding.scale;
-            const int32_t offset = inMeta_.quant.scaleOffsetEncoding.offset;
-            const float mul = (scale > 0.f) ? ((1.f / 255.f) / scale) : 1.f;
-            const float bias = -float(offset) + 0.5f;
             uint8_t* dst = inU8_.data();
             for (size_t i = 0; i < n; ++i) {
                 const uint8_t* p = rgba + i * 4;
-                dst[i * 3 + 0] = (uint8_t)std::clamp(int(p[0] * mul + bias), 0, 255);
-                dst[i * 3 + 1] = (uint8_t)std::clamp(int(p[1] * mul + bias), 0, 255);
-                dst[i * 3 + 2] = (uint8_t)std::clamp(int(p[2] * mul + bias), 0, 255);
+                dst[i * 3 + 0] = inU8Lut_[0][p[0]];
+                dst[i * 3 + 1] = inU8Lut_[1][p[1]];
+                dst[i * 3 + 2] = inU8Lut_[2][p[2]];
             }
             if (inT.version == QNN_TENSOR_VERSION_2) { inT.v2.clientBuf.data = inU8_.data(); inT.v2.clientBuf.dataSize = (uint32_t)inU8_.size(); }
             else { inT.v1.clientBuf.data = inU8_.data(); inT.v1.clientBuf.dataSize = (uint32_t)inU8_.size(); }
@@ -403,6 +421,8 @@ private:
     }
 
     int w_ = 0, h_ = 0;
+    bool imageNetNorm_ = false;
+    uint8_t inU8Lut_[3][256]{};
     TensorMeta inMeta_, outMeta_;
     std::vector<uint8_t> inU8_, outU8_;
     std::vector<uint16_t> inU16_, outU16_;

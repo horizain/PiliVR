@@ -34,7 +34,7 @@ object Cinema {
     val levels=listOf("2D","轻微","标准","增强")
     val inspection=listOf("关闭","并排","画中画")
     val interpLabels=listOf("关闭","开启")
-    val depths=listOf(320,384,512,640,768)
+    val depths=listOf(322,518,644)
     fun draw(c:Surface2D,state:NowPlaying):IntArray = PlayPanel(c,state).render()
     /** Directional navigation moves focus only. A/X activates the focused action. */
     @JvmStatic fun navigate(open:Boolean,current:Int,key:Int,strength:Int):Int {
@@ -174,7 +174,7 @@ private class PlayPanel(val c:Surface2D,val s:NowPlaying) {
         pict(Cinema.HIDE,Icon.CLOSE,1230,104,36,label,74)
         for(yy in listOf(148,230,312,394))c.fill(Box(284,yy,968,1),0,0x22e7edf2)
         row(189,"立体强度",Icon.EYE,Cinema.levels,s.strength,List(4){Cinema.STRENGTH+it})
-        row(271,"估深分辨率",Icon.LAYERS,Cinema.depths.map{it.toString()},Cinema.depths.indexOf(s.depth),Cinema.depths)
+        row(271,"估深分辨率",Icon.LAYERS,Cinema.depths.map{when(it){322->"322×182";518->"518×294";else->"644×364"}},Cinema.depths.indexOf(s.depth),Cinema.depths)
         row(353,"深度图",Icon.DEPTH,Cinema.inspection,s.inspection,List(3){Cinema.INSPECT+it})
         row(435,"运动插帧",Icon.LAYERS,Cinema.interpLabels,if(s.interpolate)1 else 0,listOf(Cinema.INTERPOLATE,Cinema.INTERPOLATE+1))
         c.fill(Box(284,476,968,1),0,0x22e7edf2)

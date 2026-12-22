@@ -1,6 +1,7 @@
 #pragma once
 #include "common.h"
 #include "qnn_depth.h"
+#include "temporal_depth.h"
 #include "disparity.h"
 #include "disparity_gpu.h"
 #include <net.h>
@@ -90,6 +91,8 @@ struct Zip {
     std::unique_ptr<pilivr_qnn::QnnDepth> qnn;
     std::vector<float> qnnOut;
     bool usingQnn=false;
+    bool isDa2=false;
+    pilivr::TemporalDepthStabilizer stabilizer;
     GLuint small=0,depth=0;
     std::vector<uint8_t> rgba;
     std::vector<float> smooth,lastLuma,previousDepth,previousLuma,motFwdF,motRevF;
@@ -98,16 +101,31 @@ struct Zip {
     Zip(AAssetManager* assets,int width,int height,ncnn::PipelineCache* cache):w(width),h(height),n(w*h),
         rgba(n*4),smooth(n,.5f),lastLuma(n),previousDepth(n,.5f),previousLuma(n) {
         auto t=Clock::now();
-        if(w==384 || w==512 || w==640 || w==768){
+        if(w==644 || w==518 || w==322){
+            const std::string suffix=(w==322)?"_w8a8":"_w8a8_v2";
+            const std::string qAsset="qnn/da2_"+std::to_string(w)+suffix+"_htp_v69.bin";
+            const std::string qGraph="da2_"+std::to_string(w)+suffix;
+            auto cand=std::make_unique<pilivr_qnn::QnnDepth>(assets,w,h,qAsset,qGraph,true);
+            if(cand->ok()){
+                qnn=std::move(cand);
+                qnnOut.resize(n);
+                usingQnn=true;
+                isDa2=true;
+            }
+        }
+        if(!usingQnn && (w==384 || w==512 || w==640 || w==768)){
             const std::string qAsset="qnn/zip"+std::to_string(w)+"_w8a16_v2_htp_v69.bin";
             const std::string qGraph="zip"+std::to_string(w)+"_w8a16_v2";
-            auto cand=std::make_unique<pilivr_qnn::QnnDepth>(assets,w,h,qAsset,qGraph);
+            auto cand=std::make_unique<pilivr_qnn::QnnDepth>(assets,w,h,qAsset,qGraph,false);
             if(cand->ok()){
                 qnn=std::move(cand);
                 qnnOut.resize(n);
                 usingQnn=true;
             }
         }
+        stabilizer = pilivr::TemporalDepthStabilizer(
+            w, h, isDa2 ? pilivr::TemporalDepthConfig::forViTW8A8()
+                        : pilivr::TemporalDepthConfig::forZipW8A16());
         if(!usingQnn){
             net.set_vulkan_device(0);
             net.opt.pipeline_cache=cache;
@@ -124,7 +142,7 @@ struct Zip {
         small=makeTexture(w,h);
         depth=makeTexture(w,h,GL_R16F);
         infer();
-        history=false;loState=hiState=0.f;sceneScale=1.f;
+        history=false;loState=hiState=0.f;sceneScale=1.f;stabilizer.reset();
         LOGI("ZipDepth %dx%d %s ready %.0f ms",w,h,usingQnn?"QNN-HTP-V69":"Vulkan",millis(t));
     }
     ~Zip(){glDeleteTextures(1,&small);glDeleteTextures(1,&depth);}
@@ -275,21 +293,19 @@ struct Zip {
         convState=(history && !sceneCut)?(.92f*convState+.08f*convTarget):convTarget;
         // When motion-compensated blending runs next, skip unaligned per-pixel blending
         // so moving foreground edges are not double-blended or smeared.
-        const bool blend=history && !sceneCut && !useMotionPrior;
         for(int i=0;i<n;i++){
-            float d=std::clamp((raw[i]-start)*inv,0.f,1.f);
-            const float ly=luma709(&rgba[i*4]);
-            if(blend) {
-                const float prev=smooth[i];
-                const float keep=.78f*std::max(0.f,1.f-7.5f*std::abs(ly-lastLuma[i]))*std::max(0.f,1.f-6.f*std::abs(d-prev));
-                d+=keep*(prev-d);
-            }
-            smooth[i]=d; lastLuma[i]=ly;
+            smooth[i]=std::clamp((raw[i]-start)*inv,0.f,1.f);
+            lastLuma[i]=luma709(&rgba[i*4]);
+        }
+        bool finalCut=sceneCut;
+        if(!useMotionPrior){
+            const auto tst=stabilizer.processRGBA(smooth.data(),rgba.data(),sceneCut);
+            finalCut=tst.sceneCut;
         }
         history=true;
-        return sceneCut;
+        return finalCut;
     }
-    void flat(){std::fill(smooth.begin(),smooth.end(),.5f);history=false;loState=hiState=0.f;convState=0.080f;sceneScale=1.f;}
+    void flat(){std::fill(smooth.begin(),smooth.end(),.5f);history=false;loState=hiState=0.f;convState=0.080f;sceneScale=1.f;stabilizer.reset();}
 };
 
 struct Movie {
@@ -316,7 +332,7 @@ struct Movie {
     ASurfaceTexture* texture=nullptr;
     float transform[16]{};
     std::unique_ptr<ncnn::PipelineCache> pipelines;
-    std::unique_ptr<Zip> z320,z384,z512,z640,z768;
+    std::unique_ptr<Zip> z320,z384,z512,z640,z644,z768;
     PixelReadback rgbaReadback,motionReadback;
     struct PendingCapture {
         bool valid=false, rgbaReady=false, motionReady=false;
@@ -344,24 +360,16 @@ struct Movie {
             std::string temp=app.cachePath+".new";
             if(pipelines->save_cache(temp.c_str())==0) rename(temp.c_str(),app.cachePath.c_str());
         };
-        if(mode==768){
-            if(!z768){ z768=std::make_unique<Zip>(app.assets,768,448,pipelines.get()); saveCache(); }
-            return *z768;
+        if(mode==644){
+            if(!z644){ z644=std::make_unique<Zip>(app.assets,644,364,pipelines.get()); saveCache(); }
+            return *z644;
         }
-        if(mode==640){
-            if(!z640){ z640=std::make_unique<Zip>(app.assets,640,352,pipelines.get()); saveCache(); }
-            return *z640;
+        if(mode==322){
+            if(!z320){ z320=std::make_unique<Zip>(app.assets,322,182,pipelines.get()); saveCache(); }
+            return *z320;
         }
-        if(mode==512){
-            if(!z512){ z512=std::make_unique<Zip>(app.assets,512,288,pipelines.get()); saveCache(); }
-            return *z512;
-        }
-        if(mode==384){
-            if(!z384){ z384=std::make_unique<Zip>(app.assets,384,224,pipelines.get()); saveCache(); }
-            return *z384;
-        }
-        if(!z320){ z320=std::make_unique<Zip>(app.assets,320,192,pipelines.get()); saveCache(); }
-        return *z320;
+        if(!z512){ z512=std::make_unique<Zip>(app.assets,518,294,pipelines.get()); saveCache(); }
+        return *z512;
     }
 
     Movie(App& app,JNIEnv* env):app(app),env(env){

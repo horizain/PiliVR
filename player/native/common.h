@@ -170,7 +170,7 @@ struct App {
     jmethodID command=nullptr,focus=nullptr,makeSurface=nullptr,ready=nullptr,failed=nullptr,pointer=nullptr,eyes=nullptr,display=nullptr;
     std::atomic<bool> quit{false},playing{false},preview{false},photoMode{false},photoSbs{false},videoSbs{false},interpolate{false},interpolationAvailable{false};
     std::string cachePath;
-    std::atomic<int> center{1}, mode{320}, strength{2}, spaceDepth{100}, stream{0}, epoch{0}, baseline{10000};
+    std::atomic<int> center{1}, mode{518}, strength{2}, spaceDepth{100}, stream{0}, epoch{0}, baseline{10000};
     std::atomic<int> renderWidth{2400};
     std::atomic<int> inspection{0};
     int windowMm=2050,windowWidthMm=2895;
