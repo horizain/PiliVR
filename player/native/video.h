@@ -578,7 +578,9 @@ float comfortableDisp(float rawOffset,float absOff){
 }
 
 // 5-tap cross (H+V) joint-bilateral depth alignment to 1080p RGB edges.
-float sharpDepth(vec2 q,vec2 dTex){
+// Returns vec2(alignedDepth, horizRgbEdgeConf) so sharp vertical silhouettes snap
+// horizontally without bloating flat/dark areas (zero extra texture taps).
+vec2 sharpDepth(vec2 q,vec2 dTex){
     vec2 cq=clamp(q,0.,1.);
     vec3 c0=texture(movie,cq).rgb;
     float d0=texture(depthMap,cq).r;
@@ -590,7 +592,8 @@ float sharpDepth(vec2 q,vec2 dTex){
     float wD=exp(-colorDist2(texture(movie,qD).rgb,c0)*26.0)*0.7;
     float dL=texture(depthMap,qL).r,dR=texture(depthMap,qR).r;
     float dU=texture(depthMap,qU).r,dD=texture(depthMap,qD).r;
-    return (d0+wL*dL+wR*dR+wU*dU+wD*dD)/(1.+wL+wR+wU+wD);
+    float dAvg=(d0+wL*dL+wR*dR+wU*dU+wD*dD)/(1.+wL+wR+wU+wD);
+    return vec2(dAvg,abs(wL-wR));
 }
 
 // Constant mild ringing-free CAS sharpening eliminates sub-pixel fract() shimmer.
@@ -650,11 +653,15 @@ void main(){
         sumW+=w;
     }
     float bestX=sumX/sumW, bestD=sumD/sumW;
-    float dSharp=sharpDepth(vec2(clamp(bestX,0.,1.),y),dTex);
-    float finalD=bestD+clamp(dSharp-bestD,-0.014,0.014);
+    vec2 sharpInfo=sharpDepth(vec2(clamp(bestX,0.,1.),y),dTex);
+    float snapLimit=mix(0.014,0.032,sharpInfo.y);
+    float finalD=bestD+clamp(sharpInfo.x-bestD,-snapLimit,snapLimit);
     float finalDisp=comfortableDisp(finalD-.5-convBase,absOff);
     float finalX=uv.x+effOff*finalDisp;
     float clampedX=clamp(finalX,0.,1.);
+    // GAPW Jacobian stretch detector (zero extra texture taps, computed on unclamped finalX).
+    float jac=dFdx(finalX)/max(dFdx(uv.x),1e-6);
+    float stretchW=smoothstep(0.84,0.42,jac);
     vec3 fg=sampleAdaptive(vec2(clampedX,y));
 
     // Continuous 2-layer background-only disocclusion reconstruction & halo decontamination.
@@ -669,42 +676,53 @@ void main(){
     float disoccSlope=dFgSide-dBgSide;
     float lipSpan=2.0*probeStep*0.28/max(absOff,0.005);
     float normSlope=disoccSlope/max(lipSpan,0.02);
-    float disoccW=smoothstep(0.30,0.65,normSlope);
+    float disoccW=max(smoothstep(0.30,0.65,normSlope),stretchW*smoothstep(0.12,0.32,normSlope));
     float rampPos=clamp((dFgSide-finalD)/max(disoccSlope,0.001),0.0,1.0);
     float bgRoom=(bgDir<0.0)?clampedX:(1.0-clampedX);
     float borderSafe=smoothstep(probeStep*1.5,probeStep*3.5,bgRoom);
     float fillAlpha=disoccW*smoothstep(0.15,0.55,rampPos)*borderSafe;
     if(fillAlpha>0.002){
-        vec3 bgSum=vec3(0.0);
-        float bgW=0.0;
-        float bgStep=max(dTex.x*2.2,absOff*0.16);
+        // Priority-cascade equidistant background donor (preserves crisp high-frequency texture
+        // instead of multi-offset horizontal blur; exits early on clean background).
+        vec3 bgPatch=vec3(0.0);
+        float remaining=1.0;
+        float bestXDonor=clampedX;
+        float bestConf=0.0;
+        float bgStep=max(dTex.x*2.4,absOff*0.20);
         for(int k=1;k<=3;k++){
-            float xkRaw=clampedX+bgDir*(probeStep*0.85+float(k)*bgStep);
+            float xkRaw=clampedX+bgDir*(probeStep*0.90+float(k)*bgStep);
             if(xkRaw<0.0||xkRaw>1.0) continue;
             float dk=texture(depthMap,vec2(xkRaw,y)).r;
-            float wLayer=1.0-smoothstep(0.015,0.050,dk-dBgSide);
+            float wLayer=1.0-smoothstep(0.012,0.042,dk-dBgSide);
             float dkNext=texture(depthMap,vec2(clamp(xkRaw+bgDir*dTex.x*1.5,0.0,1.0),y)).r;
-            float wFlat=1.0-smoothstep(0.015,0.045,abs(dkNext-dk));
-            float w=wLayer*(0.35+0.65*wFlat)/float(k);
+            float wFlat=1.0-smoothstep(0.012,0.040,abs(dkNext-dk));
+            float support=wLayer*(0.30+0.70*wFlat);
+            float w=remaining*support;
             if(w>0.001){
-                bgSum+=texture(movie,vec2(xkRaw,y)).rgb*w;
-                bgW+=w;
+                bgPatch+=texture(movie,vec2(xkRaw,y)).rgb*w;
+                remaining-=w;
+                if(w>bestConf){ bestConf=w; bestXDonor=xkRaw; }
             }
+            if(remaining<=0.02) break;
         }
-        float xVertRaw=clampedX+bgDir*(probeStep+bgStep*1.5);
-        if(xVertRaw>=0.0&&xVertRaw<=1.0){
-            for(int dv=-1;dv<=1;dv+=2){
-                float yv=clamp(y+float(dv)*dTex.y*1.5,0.0,1.0);
-                float dvDepth=texture(depthMap,vec2(xVertRaw,yv)).r;
-                float wV=(1.0-smoothstep(0.015,0.045,abs(dvDepth-dBgSide)))*0.30;
-                if(wV>0.001){
-                    bgSum+=texture(movie,vec2(xVertRaw,yv)).rgb*wV;
-                    bgW+=wV;
+        float filled=1.0-remaining;
+        if(filled>0.05){
+            vec3 bgDonor=bgPatch/filled;
+            // Gentle depth-gated vertical anti-comb-streak stabilization at bestXDonor.
+            if(bestConf>0.20){
+                vec3 vSum=vec3(0.0);
+                float vW=0.0;
+                for(int dv=-1;dv<=1;dv+=2){
+                    float yv=clamp(y+float(dv)*dTex.y*1.2,0.0,1.0);
+                    float dvDepth=texture(depthMap,vec2(bestXDonor,yv)).r;
+                    float wV=1.0-smoothstep(0.012,0.038,abs(dvDepth-dBgSide));
+                    if(wV>0.001){
+                        vSum+=texture(movie,vec2(bestXDonor,yv)).rgb*wV;
+                        vW+=wV;
+                    }
                 }
+                if(vW>0.1) bgDonor=mix(bgDonor,vSum/vW,0.16);
             }
-        }
-        if(bgW>0.05){
-            vec3 bgDonor=bgSum/bgW;
             vec3 cFg=texture(movie,vec2(xFgProbe,y)).rgb;
             float dToFg=colorDist2(fg,cFg);
             float dToBg=colorDist2(fg,bgDonor);
@@ -781,7 +799,7 @@ vec3 midRgb(vec2 q,vec2 delta,float wb){
     return mix(cA,cB,wb);
 }
 
-float sharpDepthMid(vec2 q,vec2 dTex,vec2 delta,float wb){
+vec2 sharpDepthMid(vec2 q,vec2 dTex,vec2 delta,float wb){
     vec2 cq=clamp(q,0.,1.);
     vec3 c0=midRgb(cq,delta,wb);
     float d0=midDepth(cq,delta,wb);
@@ -793,7 +811,8 @@ float sharpDepthMid(vec2 q,vec2 dTex,vec2 delta,float wb){
     float wD=exp(-colorDist2(midRgb(qD,delta,wb),c0)*26.0)*0.7;
     float dL=midDepth(qL,delta,wb),dR=midDepth(qR,delta,wb);
     float dU=midDepth(qU,delta,wb),dD=midDepth(qD,delta,wb);
-    return (d0+wL*dL+wR*dR+wU*dU+wD*dD)/(1.+wL+wR+wU+wD);
+    float dAvg=(d0+wL*dL+wR*dR+wU*dU+wD*dD)/(1.+wL+wR+wU+wD);
+    return vec2(dAvg,abs(wL-wR));
 }
 
 vec3 sampleTexAdaptive(highp sampler2D tex,vec2 q){
@@ -864,15 +883,19 @@ void main(){
         deltaWarp=midDelta(qWarp);
         wbWarp=flowBlendWeight(qWarp,deltaWarp);
     }
-    float dSharp=sharpDepthMid(qWarp,dTex,deltaWarp,wbWarp);
-    float finalD=bestD+clamp(dSharp-bestD,-0.014,0.014);
+    vec2 sharpInfo=sharpDepthMid(qWarp,dTex,deltaWarp,wbWarp);
+    float snapLimit=mix(0.014,0.032,sharpInfo.y);
+    float finalD=bestD+clamp(sharpInfo.x-bestD,-snapLimit,snapLimit);
     float finalDisp=comfortableDisp(finalD-.5-convBase,absOff);
     float finalX=p.x+effS*finalDisp;
     float cx=clamp(finalX,0.,1.);
+    // GAPW Jacobian stretch detector (identical to stereo2d, computed on unclamped finalX).
+    float jac=dFdx(finalX)/max(dFdx(uv.x),1e-6);
+    float stretchW=smoothstep(0.84,0.42,jac);
     vec3 fg=midRgbAdaptive(vec2(cx,p.y),deltaWarp,wbWarp);
 
     // Identical continuous 2-layer background-only disocclusion reconstruction as stereo2d
-    // so interpolated odd frames and real even frames stay 100% geometry/edge symmetric.
+    // plus temporal historical-background reprojection when motion reveals true background.
     float bgDir=(effS<0.0)?-1.0:1.0;
     float probeStep=max(dTex.x*2.0,absOff*0.16);
     float xFgProbe=clamp(cx-bgDir*probeStep,0.0,1.0);
@@ -882,7 +905,7 @@ void main(){
     float disoccSlope=dFgSide-dBgSide;
     float lipSpan=2.0*probeStep*0.28/max(absOff,0.005);
     float normSlope=disoccSlope/max(lipSpan,0.02);
-    float disoccW=smoothstep(0.30,0.65,normSlope);
+    float disoccW=max(smoothstep(0.30,0.65,normSlope),stretchW*smoothstep(0.12,0.32,normSlope));
     float rampPos=clamp((dFgSide-finalD)/max(disoccSlope,0.001),0.0,1.0);
     float bgRoom=(bgDir<0.0)?cx:(1.0-cx);
     float borderSafe=smoothstep(probeStep*1.5,probeStep*3.5,bgRoom);
@@ -890,36 +913,60 @@ void main(){
     if(fillAlpha>0.002){
         vec2 bgDelta=(mid==0)?vec2(0.0):midDelta(vec2(xBgProbe,p.y));
         float bgWb=(mid==0)?0.0:flowBlendWeight(vec2(xBgProbe,p.y),bgDelta);
-        vec3 bgSum=vec3(0.0);
-        float bgW=0.0;
-        float bgStep=max(dTex.x*2.2,absOff*0.16);
+        vec3 bgPatch=vec3(0.0);
+        float remaining=1.0;
+        float bestXDonor=cx;
+        float bestConf=0.0;
+        float bgStep=max(dTex.x*2.4,absOff*0.20);
         for(int k=1;k<=3;k++){
-            float xkRaw=cx+bgDir*(probeStep*0.85+float(k)*bgStep);
+            float xkRaw=cx+bgDir*(probeStep*0.90+float(k)*bgStep);
             if(xkRaw<0.0||xkRaw>1.0) continue;
             float dk=midDepth(vec2(xkRaw,p.y),bgDelta,bgWb);
-            float wLayer=1.0-smoothstep(0.015,0.050,dk-dBgSide);
+            float wLayer=1.0-smoothstep(0.012,0.042,dk-dBgSide);
             float dkNext=midDepth(vec2(clamp(xkRaw+bgDir*dTex.x*1.5,0.0,1.0),p.y),bgDelta,bgWb);
-            float wFlat=1.0-smoothstep(0.015,0.045,abs(dkNext-dk));
-            float w=wLayer*(0.35+0.65*wFlat)/float(k);
+            float wFlat=1.0-smoothstep(0.012,0.040,abs(dkNext-dk));
+            float support=wLayer*(0.30+0.70*wFlat);
+            float w=remaining*support;
             if(w>0.001){
-                bgSum+=midRgb(vec2(xkRaw,p.y),bgDelta,bgWb)*w;
-                bgW+=w;
+                bgPatch+=midRgb(vec2(xkRaw,p.y),bgDelta,bgWb)*w;
+                remaining-=w;
+                if(w>bestConf){ bestConf=w; bestXDonor=xkRaw; }
             }
+            if(remaining<=0.02) break;
         }
-        float xVertRaw=cx+bgDir*(probeStep+bgStep*1.5);
-        if(xVertRaw>=0.0&&xVertRaw<=1.0){
-            for(int dv=-1;dv<=1;dv+=2){
-                float yv=clamp(p.y+float(dv)*dTex.y*1.5,0.0,1.0);
-                float dvDepth=midDepth(vec2(xVertRaw,yv),bgDelta,bgWb);
-                float wV=(1.0-smoothstep(0.015,0.045,abs(dvDepth-dBgSide)))*0.30;
-                if(wV>0.001){
-                    bgSum+=midRgb(vec2(xVertRaw,yv),bgDelta,bgWb)*wV;
-                    bgW+=wV;
+        float filled=1.0-remaining;
+        if(filled>0.05){
+            vec3 bgDonor=bgPatch/filled;
+            if(bestConf>0.20){
+                vec3 vSum=vec3(0.0);
+                float vW=0.0;
+                for(int dv=-1;dv<=1;dv+=2){
+                    float yv=clamp(p.y+float(dv)*dTex.y*1.2,0.0,1.0);
+                    float dvDepth=midDepth(vec2(bestXDonor,yv),bgDelta,bgWb);
+                    float wV=1.0-smoothstep(0.012,0.038,abs(dvDepth-dBgSide));
+                    if(wV>0.001){
+                        vSum+=midRgb(vec2(bestXDonor,yv),bgDelta,bgWb)*wV;
+                        vW+=wV;
+                    }
+                }
+                if(vW>0.1) bgDonor=mix(bgDonor,vSum/vW,0.16);
+            }
+            // Temporal historical-background reprojection: if moving foreground uncovered
+            // real background in frame A or B along background flow, blend real texture in.
+            if(mid!=0){
+                float flowConf=smoothstep(0.15,0.45,bgWb);
+                if(flowConf>0.02){
+                    vec2 qA=clamp(vec2(cx,p.y)-bgDelta,0.0,1.0);
+                    vec2 qB=clamp(vec2(cx,p.y)+bgDelta,0.0,1.0);
+                    float wA=1.0-smoothstep(0.015,0.045,abs(texture(DA,qA).r-dBgSide));
+                    float wB=1.0-smoothstep(0.015,0.045,abs(texture(DB,qB).r-dBgSide));
+                    float wTemp=max(wA,wB)*flowConf;
+                    if(wTemp>0.05){
+                        vec3 tempBg=(texture(A,qA).rgb*wA+texture(B,qB).rgb*wB)/max(wA+wB,1e-4);
+                        bgDonor=mix(bgDonor,tempBg,clamp(wTemp*0.85,0.0,0.85));
+                    }
                 }
             }
-        }
-        if(bgW>0.05){
-            vec3 bgDonor=bgSum/bgW;
             vec3 cFg=midRgb(vec2(xFgProbe,p.y),deltaWarp,wbWarp);
             float dToFg=colorDist2(fg,cFg);
             float dToBg=colorDist2(fg,bgDonor);
