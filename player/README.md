@@ -1,8 +1,14 @@
 # PiliVR 3D · PICO 4 Ultra 选片与播放
 
-[最终时序优化 APK](PiliVR-3D.apk) · [最终 APK 副本](build/PiliVR-3D-final-temporal.apk) · [原版模型回退包](build/v060/PiliVR-3D-stock.apk) · [立体渲染试戴版](build/PiliVR-3D-stereo.apk) · [播放设置预览](checks/v050/controls-preview.png) · [控制栏预览](checks/v050/transport-preview.png) · [0.5.0 选片图册](checks/v050/index.html) · [v060 真机验证](checks/v060/headset.md)
+[默认 APK](PiliVR-3D.apk) 使用 DA2 Small E4 W8A16。首次使用以 518×294 启动，可切换 448×252。保留有效的历史选择。当前尚无该版本的头显帧率实测。[E4 基线与 E8 运动补偿](../docs/DA2_E4_BASELINE.md) 记录模型来源、构建与同片对照方法。
 
-当前根目录 APK 是最终时序优化模型版本，包含 B 版四列首页、浅色玻璃浏览、影片与 UI 双窗口合成层、90 Hz 请求、1920/2400/2880 单眼档、320/384/512 ZipDepth 档、深度图调试、动态玻璃设置面板、瞳距辅助标定、系统文件选择、扫码登录、双眼立体渲染和可关闭的插帧。Edge01 回退包保存在 `build/before-final-temporal/PiliVR-3D-edge01.apk`，原版模型回退包保存在 `build/v060/PiliVR-3D-stock.apk`。这轮真实头显短测记录在 [v060 真机验证](checks/v060/headset.md)，其中 320 档插帧稳定生成约 50 帧/秒，OpenXR 实际报告 90 Hz。512 档仍保留用于画质比较，但当前设备上不承诺实时插帧。
+在「播放设置 → 字幕处理」中可按需开启硬字幕保护或内封字幕首轨。默认关闭。参见 [E4 双眼回放与字幕检查](../docs/DA2_SBS.md)。
+
+### 历史版本与验证记录
+
+[最终 APK 副本](build/PiliVR-3D-final-temporal.apk) · [原版模型回退包](build/v060/PiliVR-3D-stock.apk) · [立体渲染试戴版](build/PiliVR-3D-stereo.apk) · [播放设置预览](checks/v050/controls-preview.png) · [控制栏预览](checks/v050/transport-preview.png) · [0.5.0 选片图册](checks/v050/index.html) · [v060 真机验证](checks/v060/headset.md)
+
+旧版 ZipDepth APK 是最终时序优化模型版本，包含 B 版四列首页、浅色玻璃浏览、影片与 UI 双窗口合成层、90 Hz 请求、1920/2400/2880 单眼档、320/384/512 ZipDepth 档、深度图调试、动态玻璃设置面板、瞳距辅助标定、系统文件选择、扫码登录、双眼立体渲染和可关闭的插帧。Edge01 回退包保存在 `build/before-final-temporal/PiliVR-3D-edge01.apk`，原版模型回退包保存在 `build/v060/PiliVR-3D-stock.apk`。这轮真实头显短测记录在 [v060 真机验证](checks/v060/headset.md)，其中 320 档插帧稳定生成约 50 帧/秒，OpenXR 实际报告 90 Hz。512 档仍保留用于画质比较，但当前设备上不承诺实时插帧。
 
 **0.5.1** 沿用包名 `dev.pilivr.zipplayer` 和本机签名。已在 PICO 4 Ultra 覆盖安装，保留两部本地影片的读取授权。选片、播放、手柄与暮湖背景用 OpenXR 合成，未更改系统全局键位。暖木影厅与 MR 客厅后续开发。
 
@@ -78,7 +84,7 @@ PICO 4 Ultra 的 5.15.8 内置《使用引导》在“如何调整全景屏？�
 - [Kotlin 页面与业务](kotlin/shared) 负责选片、搜索、详情、账号和网络请求。浏览页用 1536 × 1152 逻辑坐标，播放控制栏、银幕和标定页保持 1536 × 640。两者共用 [C++ 指向逻辑](native/panel_geometry.h)。浏览时暂停影片，复用闲置的 16∶9 四边形，返回时重新提交双眼画面。[暮湖](assets/README.md)采用独立全景合成层，背景渐变有单独缓存，文本和封面按当前单眼档位绘制。
 - [Android 接口](kotlin/android) 接入系统输入、授权文件和本机偏好。[Java 播放器](java/Playback.java) 支持本地文件、单段 MP4 和 DASH 音视频双轨。根据实际返回的编码和画质选择常规视频轨道，优先 AVC，音频取可用的高码率轨，网络错误时尝试同轨备用地址。
 
-- [LibVLC Android](https://repo.maven.apache.org/maven2/org/videolan/android/libvlc-all/3.7.8/) 从文件描述符读取片源，优先用 MediaCodec 硬解到 OES 外部纹理。音频输出为双声道，向后补偿 40 ms 作为初值。当前没有字幕合成、弹幕渲染或 DRM 播放。外部音轨与字幕未做自动匹配。
+- [LibVLC Android](https://repo.maven.apache.org/maven2/org/videolan/android/libvlc-all/3.7.8/) 从文件描述符读取片源，优先用 MediaCodec 硬解到 OES 外部纹理。音频输出为双声道，向后补偿 40 ms 作为初值。可选内封首轨独立合成，尚未在头显验证。不支持弹幕渲染或 DRM 播放。外部音轨与字幕未做自动匹配。
 - 视频线程将同一帧缩到指定尺寸，运行 [ZipDepth Base 移动版权重](https://github.com/fabiotosi92/ZipDepth) 和 ncnn Vulkan，归一化深度并按亮度与深度变化抑制抖动。三档共用权重和流水线缓存，进入影院时预热。切档、跳转和换片会重置深度历史。
 - 双眼从原始纹理各取样一次，按原始比例放入每眼 16∶9 影片层。标准和增强档提高了可见的双眼分离，浏览设置的 **3D 明显程度**会按 75%–135% 调整前后层次，并在增强档套用安全视差锥，避免高反差轮廓被拉伸。[水平视差约束](native/disparity.h) 限制人物轮廓处的突变，单目估深仍可能产生遮挡或运动误差。1920×816 片源上下留黑。每眼最终投在虚拟银幕上，头显上的可见像素还受视角和屏幕占比影响。
 - 依照 [PICO Native OpenXR](https://developer.picoxr.com/document/native/) 使用 Khronos Android Loader、OpenGL ES 3 和独立合成层。头部追踪与视频估深在独立线程上工作。画面按最新完整双眼帧提交，跟踪刷新不等待模型推理。
@@ -113,15 +119,15 @@ $py = '..\bench\.venv\Scripts\python.exe'
 & $py verify.py --device
 ```
 
-从源码重编时，先按 [bench 说明](../bench/README.md) 准备 NDK、ncnn、320、384、512 三套模型文件及三段普通 MP4，随后运行以下命令。
+从源码重编时，先按 [bench 说明](../bench/README.md) 准备 NDK、ncnn、三段普通 MP4 和 QAIRT，另按 [E4 说明](../docs/DA2_E4_BASELINE.md) 放置两份 context，随后运行以下命令。
 
 ```powershell
 & $py prepare.py
-& $py build.py --model final_temporal
+& $py build.py
 & $py verify.py
 ```
 
-`build.py --model stock` 可生成原版模型回退包。插帧默认打开，也可在播放设置中关闭，或用启动参数 `--ez interpolation true` 进行短测。
+`build.py --model stock` 可生成原版模型回退包。首次启动默认关闭插帧，可在播放设置中打开，或用启动参数 `--ez interpolation true` 进行短测。
 
 `prepare.py` 只在本目录的 `.tools` 中放入带摘要校验的 Temurin JDK 17、Android 平台与构建工具、OpenXR、LibVLC、Kotlin 编译器和 ZXing 等依赖。保留本地调试签名文件 `.tools/pilivr-local.keystore` 以便覆盖更新。日常版用本地开发签名，仅用于试用。复编后安装包摘要会随签名和打包时间变化。`verify.py` 默认检查当前 APK 和银幕逻辑，附加 `--legacy` 时单独复核旧版真机记录。
 

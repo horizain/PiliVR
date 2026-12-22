@@ -1,0 +1,50 @@
+{
+  "448x252": {
+    "onnx_path": "da2_vits_448x252_fused_fp32.onnx",
+    "size_mb": 97.79,
+    "patch_embed_max_abs_diff": 1.3709068298339844e-06,
+    "pytorch_max_abs_diff": 3.337860107421875e-06,
+    "ort_vs_orig_cpu_max_abs_diff": 3.337860107421875e-06,
+    "ort_vs_orig_cpu_rel_max_diff": 1.0620883946930466e-06,
+    "input_name": "image_rgb_u8",
+    "input_shape": [
+      1,
+      3,
+      252,
+      448
+    ],
+    "output_name": "depth_map",
+    "output_shape": [
+      1,
+      1,
+      252,
+      448
+    ],
+    "parity_pass_1e5": true,
+    "onnx_sha256": "af69c7097a6b512f30b9083146263bdb22dda958f91704d33533eb5d574c37e7"
+  },
+  "518x294": {
+    "onnx_path": "da2_vits_518x294_fused_fp32.onnx",
+    "size_mb": 98.1,
+    "patch_embed_max_abs_diff": 1.4901161193847656e-06,
+    "pytorch_max_abs_diff": 2.384185791015625e-06,
+    "ort_vs_orig_cpu_max_abs_diff": 1.9073486328125e-06,
+    "ort_vs_orig_cpu_rel_max_diff": 5.044925680576272e-07,
+    "input_name": "image_rgb_u8",
+    "input_shape": [
+      1,
+      3,
+      294,
+      518
+    ],
+    "output_name": "depth_map",
+    "output_shape": [
+      1,
+      1,
+      294,
+      518
+    ],
+    "parity_pass_1e5": true,
+    "onnx_sha256": "d41934886104cb7fcd16c491d854d3aaa17eafa1ad47626f99d9b734afb409ab"
+  }
+}

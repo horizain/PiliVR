@@ -1,0 +1,14 @@
+- IOName: image_rgb_u8
+  Layout:
+    Model: NCHW
+    Custom: NHWC
+  Datatype: uint8
+  QuantParam:
+    Type: QNN_DEFINITION_DEFINED
+    Scale: 1.0
+    Offset: 0
+- IOName: depth_map
+  Layout:
+    Model: NCHW
+    Custom: NHWC
+  Datatype: float32

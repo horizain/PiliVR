@@ -1,0 +1,93 @@
+{
+  "renderer": "llvmpipe (LLVM 15.0.7, 256 bits)",
+  "eye": 1920,
+  "fps": 25.0,
+  "graph": "74da88dde1e9a131c48303852b6dea7377bd37f3031c09e993200b823f2166d7",
+  "shader": "21078280864e9525c74e98e58a364d974137d2285e72d1547a6c7be5b7a25e9b",
+  "frames": [
+    {
+      "index": 38,
+      "rgb": "34b910f84e93c0d25d680e932a3f7f730150850688edaf13eb5f457790988e05",
+      "shift": 0.03257773071527481,
+      "conv": 0.07999999821186066,
+      "cut": false,
+      "box": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "soft": false
+    },
+    {
+      "index": 39,
+      "rgb": "e5785499a056a43427461335b330a8ced81460eb1fc8a81e0d7438209d9aab2c",
+      "shift": 0.032574012875556946,
+      "conv": 0.07999999821186066,
+      "cut": false,
+      "box": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "soft": true
+    },
+    {
+      "index": 40,
+      "rgb": "036242ba5f6ec7408fb8ecf702f33d5cb32e5c6bf484dd9326a04dc045bc4f4b",
+      "shift": 0.03254878893494606,
+      "conv": 0.07999999821186066,
+      "cut": false,
+      "box": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "soft": true
+    },
+    {
+      "index": 41,
+      "rgb": "62a511ed34e83645f8f51bcdc898dd2e34585c081a984dbb0ba7a5c9ce487cb2",
+      "shift": 0.032534271478652954,
+      "conv": 0.07999999821186066,
+      "cut": false,
+      "box": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "soft": true
+    },
+    {
+      "index": 42,
+      "rgb": "7638d33ca466e88a9a71f6b344771ea32db8cc063d721f70e7a86bb8886fbed2",
+      "shift": 0.0325278602540493,
+      "conv": 0.07999999821186066,
+      "cut": false,
+      "box": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "soft": true
+    },
+    {
+      "index": 43,
+      "rgb": "7da2ba7609e0f12568c3752d58f0b35c57466b9dab1fa89c375444a193c060f2",
+      "shift": 0.03252612054347992,
+      "conv": 0.07999999821186066,
+      "cut": false,
+      "box": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "soft": false
+    }
+  ]
+}

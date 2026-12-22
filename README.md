@@ -1,10 +1,10 @@
 # PiliVR · PICO 4 Ultra 原生 VR 视频播放器
 
-**0.5.1 选片与实时 3D 放映**　[播放器说明](player/README.md) · [安装包](player/PiliVR-3D.apk) · [播放设置预览](player/checks/v050/controls-preview.png) · [本次 PICO 验证](player/checks/v051/headset.md)
+**0.5.1 选片与实时 3D 放映**　[播放器说明](player/README.md) · [E4 模型与构建](docs/DA2_E4_BASELINE.md) · [实验记录](docs/da2/README.md) · [离线双眼预览](docs/DA2_SBS.md)
 
-首页支持手柄拖动、摇杆滚动、站内搜索和本地片库。播放时轻点画面显隐控制栏，左手菜单键直接打开播放设置。可切换 320、384、512 三档估深，深度图支持并排或画中画。按住窗口底部横条移动手臂，拖动四角即可调节大小。登录时在手机上确认，头显再读取账号状态。
+首页支持手柄拖动、摇杆滚动、站内搜索和本地片库。播放时轻点画面显隐控制栏，左手菜单键直接打开播放设置。默认使用 DA2 Small E4，可切换 448×252、518×294 两档估深，深度图支持并排或画中画。按住窗口底部横条移动手臂，拖动四角即可调节大小。登录时在手机上确认，头显再读取账号状态。
 
-![暮湖环境和播放设置桌面预览](player/checks/v050/controls-preview.png)
+![暮湖环境和播放设置桌面预览](docs/da2/controls.jpg)
 
 ## 当前工程
 
@@ -13,7 +13,7 @@
 | [player/kotlin/shared](player/kotlin/shared) | Kotlin 选片页面、导航、账号状态、B 站 API、取流与本机片单，和桌面预览共用 |
 | [player/kotlin/android](player/kotlin/android) | Android Canvas、网络封面与本地缩略图、系统输入、应用私有设置 |
 | [player/java](player/java) | Activity 生命周期、授权文件、LibVLC 播放器、银幕和标定 |
-| [player/native](player/native) | C++ OpenXR 会话、控制器、ncnn Vulkan 推理、双目视差与合成 |
+| [player/native](player/native) | C++ OpenXR 会话、控制器、QNN HTP 与 ncnn Vulkan 推理、双目视差与合成 |
 | [player/desktop](player/desktop) | 电脑预览和验证工具，单独编译 |
 | [bench](bench) | 设备和模型基准测试 |
 | [src/PiliVR.Core](src/PiliVR.Core) · [src/PiliVR.Probe](src/PiliVR.Probe) | 早期 .NET 协议验证，作为 Kotlin 实现的参考 |

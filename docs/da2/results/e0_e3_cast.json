@@ -1,0 +1,47 @@
+{
+  "input": {
+    "n": 338688,
+    "min": 0.0,
+    "max": 249.0,
+    "zeros": 79462,
+    "nonzero": 259226
+  },
+  "Htp": {
+    "same_depth_bytes": true,
+    "rgb_0_255_pre_quant": {
+      "min": 0.0,
+      "max": 1.0000001192092896,
+      "distinct": 2,
+      "max_error": 248.0,
+      "max_diff_vs_binary": 1.1920928955078125e-07,
+      "fraction_original": 0.23461711073318217
+    },
+    "rgb_0_255": {
+      "min": 0.0,
+      "max": 1.0,
+      "distinct": 2,
+      "max_error": 248.0,
+      "max_diff_vs_binary": 0.0,
+      "fraction_original": 0.28649671674225247
+    }
+  },
+  "Cpu": {
+    "same_depth_bytes": true,
+    "rgb_0_255_pre_quant": {
+      "min": 0.0,
+      "max": 249.0,
+      "distinct": 248,
+      "max_error": 0.0,
+      "max_diff_vs_binary": 248.0,
+      "fraction_original": 1.0
+    },
+    "rgb_0_255": {
+      "min": 0.0,
+      "max": 249.0,
+      "distinct": 248,
+      "max_error": 0.0,
+      "max_diff_vs_binary": 248.0,
+      "fraction_original": 1.0
+    }
+  }
+}

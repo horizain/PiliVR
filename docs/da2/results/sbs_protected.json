@@ -1,0 +1,97 @@
+{
+  "renderer": "llvmpipe (LLVM 15.0.7, 256 bits)",
+  "eye": 1920,
+  "fps": 25.0,
+  "graph": "74da88dde1e9a131c48303852b6dea7377bd37f3031c09e993200b823f2166d7",
+  "shader": "21078280864e9525c74e98e58a364d974137d2285e72d1547a6c7be5b7a25e9b",
+  "frames": [
+    {
+      "index": 0,
+      "rgb": "34b910f84e93c0d25d680e932a3f7f730150850688edaf13eb5f457790988e05",
+      "shift": 0.03257773071527481,
+      "conv": 0.07999999821186066,
+      "cut": false,
+      "box": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "soft": false
+    },
+    {
+      "index": 1,
+      "rgb": "79c87de4db03fcb4d6b9a60b410584149f427c49fefd6a82911c5ccf1062dc1c",
+      "shift": 0.03257784992456436,
+      "conv": 0.07999999821186066,
+      "cut": false,
+      "box": [
+        183,
+        244,
+        335,
+        264
+      ],
+      "soft": false,
+      "patch_lr_mae": 0.0
+    },
+    {
+      "index": 2,
+      "rgb": "280bace7658dd2563bce3be6a03d715ecfd8965157fba50f8b43f4cb3f179cd8",
+      "shift": 0.03255206719040871,
+      "conv": 0.07999999821186066,
+      "cut": false,
+      "box": [
+        183,
+        244,
+        335,
+        264
+      ],
+      "soft": false,
+      "patch_lr_mae": 0.0
+    },
+    {
+      "index": 3,
+      "rgb": "a1107e79daff2184b6efef33cd84cfdf16388df608dcf865450ff1e5d8d626f4",
+      "shift": 0.032538533210754395,
+      "conv": 0.07999999821186066,
+      "cut": false,
+      "box": [
+        183,
+        244,
+        335,
+        264
+      ],
+      "soft": false,
+      "patch_lr_mae": 0.0
+    },
+    {
+      "index": 4,
+      "rgb": "ab77a9b9aaabb08e4057aecd0e712c782f290ee5b1b9d5853796412fb4a95203",
+      "shift": 0.03253522887825966,
+      "conv": 0.07999999821186066,
+      "cut": false,
+      "box": [
+        183,
+        244,
+        335,
+        264
+      ],
+      "soft": false,
+      "patch_lr_mae": 0.0
+    },
+    {
+      "index": 5,
+      "rgb": "5819af223c5504900c6bbebb06b223ff737486c5faeade5db4bff51dec2e72d6",
+      "shift": 0.03253258019685745,
+      "conv": 0.07999999821186066,
+      "cut": false,
+      "box": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "soft": false
+    }
+  ]
+}
