@@ -415,6 +415,7 @@ struct Movie {
     ASurfaceTexture* subtitleTexture=nullptr;
     GLuint subtitleInput=0;
     uint64_t lastSubtitle=0;
+    int subtitleRetries=0;
     bool hasSubtitle=false;
     float subtitleTransform[16]{};
     ASurfaceTexture* texture=nullptr;
@@ -858,19 +859,25 @@ float comfortableDisp(float rawOffset,float absOff){
     return kNearKnee+nearHeadroom*excess/(nearHeadroom+excess);
 }
 
+vec2 safeFlow(sampler2D tex,vec2 q){
+    vec2 v=texture(tex,q).rg;
+    if(any(isnan(v))||any(isinf(v))||max(abs(v.x),abs(v.y))>1e4)return vec2(0.0);
+    return v;
+}
+
 // Per-pixel forward-backward flow occlusion weight (0 = occluded/disagree, 0.5 = reliable midpoint blend).
 float flowBlendWeight(vec2 q,vec2 delta){
-    vec2 f=texture(F,clamp(q-delta,0.,1.)).rg;
-    vec2 r=texture(R,clamp(q+delta,0.,1.)).rg;
+    vec2 f=safeFlow(F,clamp(q-delta,0.,1.));
+    vec2 r=safeFlow(R,clamp(q+delta,0.,1.));
     float err=length(f+r);
     float mag=length(f)+length(r);
-    float conf=clamp(1.0-err/(2.5+0.08*mag),0.0,1.0);
+    float conf=(isnan(err)||isinf(err)||isnan(mag)||isinf(mag))?0.0:clamp(1.0-err/(2.5+0.08*mag),0.0,1.0);
     // When motion disagrees strongly, bias toward A rather than double-exposing A and B.
     return mix(0.0,0.5,conf);
 }
 
 vec2 midDelta(vec2 q){
-    return (texture(F,q).rg-texture(R,q).rg)*.25/(vec2(textureSize(F,0))*8.0);
+    return (safeFlow(F,q)-safeFlow(R,q))*.25/(vec2(textureSize(F,0))*8.0);
 }
 
 float midDepth(vec2 q,vec2 delta,float wb){
@@ -932,16 +939,16 @@ vec3 midRgbAdaptive(vec2 q,vec2 delta,float wb){
 
 void main(){
     vec2 p=vec2(uv.x,1.-uv.y);
-    float s=eye==0?-offset:offset;
-    vec2 dTex=min(1.0/vec2(textureSize(DA,0)),2.0/vec2(textureSize(A,0)));
-    float effS=s;
-    float absOff=abs(effS);
     if(offset==0.){
         vec2 delta=mid==0?vec2(0.):midDelta(p);
         float wb=mid==0?0.0:flowBlendWeight(p,delta);
         color=vec4(midRgb(p,delta,wb),1.);
         return;
     }
+    float s=eye==0?-offset:offset;
+    vec2 dTex=min(1.0/vec2(textureSize(DA,0)),2.0/vec2(textureSize(A,0)));
+    float effS=s;
+    float absOff=abs(effS);
     float x=p.x;
     float d=0.5;
     vec2 deltaWarp=vec2(0.0);
@@ -993,7 +1000,13 @@ void main(){
     // GAPW Jacobian stretch detector (identical to stereo2d, computed on unclamped finalX).
     float jac=dFdx(finalX)/max(dFdx(uv.x),1e-6);
     float stretchW=smoothstep(0.84,0.42,jac);
-    vec3 fg=midRgbAdaptive(vec2(cx,p.y),deltaWarp,wbWarp);
+    vec2 deltaFinal=deltaWarp;
+    float wbFinal=wbWarp;
+    if(mid!=0&&abs(cx-qWarp.x)>dTex.x*0.25){
+        deltaFinal=midDelta(vec2(cx,p.y));
+        wbFinal=flowBlendWeight(vec2(cx,p.y),deltaFinal);
+    }
+    vec3 fg=midRgbAdaptive(vec2(cx,p.y),deltaFinal,wbFinal);
 
     // Identical continuous 2-layer background-only disocclusion reconstruction as stereo2d
     // plus temporal historical-background reprojection when motion reveals true background.
@@ -1001,8 +1014,12 @@ void main(){
     float probeStep=max(dTex.x*2.0,absOff*0.16);
     float xFgProbe=clamp(cx-bgDir*probeStep,0.0,1.0);
     float xBgProbe=clamp(cx+bgDir*probeStep,0.0,1.0);
-    vec2 fgDelta=(mid==0)?vec2(0.0):midDelta(vec2(xFgProbe,p.y));
-    float fgWb=(mid==0)?0.0:flowBlendWeight(vec2(xFgProbe,p.y),fgDelta);
+    vec2 fgDelta=deltaWarp;
+    float fgWb=wbWarp;
+    if(mid!=0&&abs(xFgProbe-qWarp.x)>dTex.x*0.5){
+        fgDelta=midDelta(vec2(xFgProbe,p.y));
+        fgWb=flowBlendWeight(vec2(xFgProbe,p.y),fgDelta);
+    }
     vec2 bgDelta=(mid==0)?vec2(0.0):midDelta(vec2(xBgProbe,p.y));
     float bgWb=(mid==0)?0.0:flowBlendWeight(vec2(xBgProbe,p.y),bgDelta);
     float dFgSide=midDepth(vec2(xFgProbe,p.y),fgDelta,fgWb);
@@ -1451,13 +1468,19 @@ void main(){
         const auto version=app.subtitleSerial.load();
         if(version!=lastSubtitle){
             glActiveTexture(GL_TEXTURE0);
-            if(ASurfaceTexture_updateTexImage(subtitleTexture)==0){
+            const int rc=ASurfaceTexture_updateTexImage(subtitleTexture);
+            if(rc==0){
                 lastSubtitle=version;
+                subtitleRetries=0;
                 hasSubtitle=true;
                 ASurfaceTexture_getTransformMatrix(subtitleTexture,subtitleTransform);
             }else{
                 hasSubtitle=false;
-                LOGE("subtitle updateTexImage failed");
+                if(++subtitleRetries>=8){
+                    LOGE("subtitle updateTexImage failed rc=%d after %d retries",rc,subtitleRetries);
+                    lastSubtitle=version;
+                    subtitleRetries=0;
+                }
             }
         }
         if(hasSubtitle)captions.overlay(subtitleInput,subtitleTransform,W,H,w,h);
@@ -1550,12 +1573,18 @@ void main(){
     bool publish(Frame& frame,int slot,int stream,int mode,int strength,int64_t pts,
                  uint64_t& count,const Clock::time_point& started){
         if(app.quit)return false;
-        frame.stream=stream;frame.mode=mode;frame.strength=strength;
-        frame.timestamp=pts;frame.id=++count;frame.latchedAt=started;
-        if(frame.fence)glDeleteSync(frame.fence);
-        frame.fence=glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);
+        GLsync newFence=glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);
         glFlush();
-        {std::lock_guard lock(app.frameMutex);app.latest=slot;app.produced=frame.id;}
+        GLsync oldFence=nullptr;
+        {
+            std::lock_guard lock(app.frameMutex);
+            oldFence=frame.fence;
+            frame.fence=newFence;
+            frame.stream=stream;frame.mode=mode;frame.strength=strength;
+            frame.timestamp=pts;frame.id=++count;frame.latchedAt=started;
+            app.latest=slot;app.produced=frame.id;
+        }
+        if(oldFence)glDeleteSync(oldFence);
         return true;
     }
     uint32_t photoHash(GLuint source){
@@ -1617,9 +1646,10 @@ void main(){
             lastInspect=inspect;
             if(reset){
                 captionBox={};
-                if(sourceChanged||captionsNow!=lastCaptionMode){
+                if(sourceChanged){
                     hasSubtitle=false;
-                    if(sourceChanged)lastSubtitle=app.subtitleResetSerial.load();
+                    subtitleRetries=0;
+                    lastSubtitle=app.subtitleResetSerial.load();
                 }
                 if(pending.valid){
                     rgbaReadback.cancel(pending.rgbaToken);
@@ -1644,6 +1674,7 @@ void main(){
             if(stream==0){latched=false;continue;}
 
             if(app.photoMode.load()){
+                if(signalFresh)got=signal;
                 const uint64_t serial=app.photoSerial.load();
                 if(changed||serial!=photoUploaded){
                     if(!uploadPhoto(serial))continue;

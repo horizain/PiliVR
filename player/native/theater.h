@@ -322,6 +322,10 @@ void main(){
             }
         }
         const int stream=app.stream;
+        GLsync waitFence=nullptr;
+        bool shouldLog=false;
+        Frame logFrame{};
+        {
         std::lock_guard lock(app.frameMutex);
         const uint64_t total=app.produced.load();
         if(!total){slot=-1;app.reading=-1;return;}
@@ -360,34 +364,37 @@ void main(){
         if(app.frames[wantedSlot].id!=wanted||app.frames[wantedSlot].stream!=stream)
             wantedSlot=app.latest;
         if(wantedSlot<0||app.frames[wantedSlot].stream!=stream){
-            // A stream switch invalidates the old texture immediately. Leaving
-            // slot intact here flashes the previous film while the new stream
-            // is opening and also keeps the producer from reclaiming it.
             slot=-1;
             app.reading=-1;
             return;
         }
         if(slot==wantedSlot)return;
         slot=wantedSlot;
-        if(slot>=0&&app.frames[slot].stream!=stream)slot=-1;
         app.reading=slot;
         if(slot>=0){
             auto& cur=app.frames[slot];
             if(cur.fence){
-                // Wait in the compositor context instead of forcing the video
-                // worker to finish its full 3D draw before publishing.
-                glWaitSync(cur.fence,0,GL_TIMEOUT_IGNORED);
-                glDeleteSync(cur.fence);
+                waitFence=cur.fence;
                 cur.fence=nullptr;
             }
             app.consumed=cur.id;
             displayedId=cur.id;
             if(cur.mode!=displayedMode||cur.stream!=displayedStream||cur.strength!=displayedStrength||cur.width!=displayedWidth){
-                LOGI("PRESENT left+right stream=%d id=%llu mode=%d level=%d pts=%lld eye=%dx%d",
-                     cur.stream,(unsigned long long)cur.id,cur.mode,cur.strength,(long long)cur.timestamp,cur.width,videoHeight(cur.width));
+                shouldLog=true;
+                logFrame.stream=cur.stream;logFrame.id=cur.id;logFrame.mode=cur.mode;
+                logFrame.strength=cur.strength;logFrame.timestamp=cur.timestamp;logFrame.width=cur.width;
                 displayedWidth=cur.width;
                 displayedMode=cur.mode;displayedStream=cur.stream;displayedStrength=cur.strength;
             }
+        }
+        }
+        if(waitFence){
+            glWaitSync(waitFence,0,GL_TIMEOUT_IGNORED);
+            glDeleteSync(waitFence);
+        }
+        if(shouldLog){
+            LOGI("PRESENT left+right stream=%d id=%llu mode=%d level=%d pts=%lld eye=%dx%d",
+                 logFrame.stream,(unsigned long long)logFrame.id,logFrame.mode,logFrame.strength,(long long)logFrame.timestamp,logFrame.width,videoHeight(logFrame.width));
         }
     }
 #if PILI_TEST
@@ -515,15 +522,23 @@ void main(){
             if(slot>=0){
                 Frame& cur=app.frames[slot];
                 Frame snap{};
+                bool validSnap=false;
+                const int activeStream=app.stream.load();
                 {
                     std::lock_guard lock(app.frameMutex);
                     snap.id=cur.id;
                     snap.tex=cur.tex;
                     snap.width=cur.width;
+                    snap.stream=cur.stream;
+                    validSnap=(snap.id!=0&&snap.tex!=0&&snap.width>0&&snap.stream==activeStream);
+                    if(!validSnap)app.reading=-1;
                 }
-                if(snap.id==0||snap.tex==0||snap.width<=0){
+                if(!validSnap){
                     slot=-1;
-                    app.reading=-1;
+                    if(r.filmId!=0){
+                        for(int i=0;i<2;i++)
+                            layers.quad(local,r.film[i],pose,pointing.film.width,visibility(i),false);
+                    }
                 }else{
                     bool filmUpdated=false;
                     for(int i=0;i<2;i++){
@@ -537,8 +552,8 @@ void main(){
                         }
                         layers.quad(local,r.film[i],pose,pointing.film.width,visibility(i),false);
                     }
-                    r.filmId=snap.id;
                     if(filmUpdated){
+                        r.filmId=snap.id;
                         GLsync newFence=glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);
                         glFlush();
                         GLsync oldFence=nullptr;

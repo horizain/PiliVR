@@ -222,6 +222,10 @@ static EyeRender renderEyeStereo2D(const ImageRGB& movie, const ImageGray& depth
     out.fillHeat.w = W; out.fillHeat.h = H; out.fillHeat.px.assign(size_t(W) * H, 0.f);
     out.jacMap.w = W; out.jacMap.h = H; out.jacMap.px.assign(size_t(W) * H, 1.f);
 
+    if (offset == 0.f) {
+        out.rgb.px = movie.px;
+        return out;
+    }
     const float effOff = (eye == 0) ? -offset : offset;
     const float absOff = std::abs(effOff);
     const float dTexX = std::min(1.f / float(depth.w), 2.f / float(movie.w));
@@ -629,7 +633,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr,
                 "Usage:\n"
                 "  %s --test [--dump <dir>]\n"
-                "  %s --rgb <in.ppm> --depth <in.pgm> --out <prefix> [--offset 0.045] [--conv 0.0]\n",
+                "  %s --rgb <in.ppm> --depth <in.pgm> --out <prefix> [--offset 0.045] [--conv 0.06]\n",
                 argv[0], argv[0]);
             return 2;
         }

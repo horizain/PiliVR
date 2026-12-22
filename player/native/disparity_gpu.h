@@ -13,6 +13,11 @@
 // power remap, and bidirectional Lipschitz slope bounds) while eliminating the
 // ~10.8 ms CPU pass and zero-copying guide/output textures directly on the GPU.
 struct DisparityGpu {
+    DisparityGpu()=default;
+    DisparityGpu(const DisparityGpu&)=delete;
+    DisparityGpu& operator=(const DisparityGpu&)=delete;
+    DisparityGpu(DisparityGpu&&)=delete;
+    DisparityGpu& operator=(DisparityGpu&&)=delete;
     bool initialized=false;
     bool ok=false;
     int allocW=0,allocH=0;
@@ -556,7 +561,8 @@ void main(){
     float cy=dot(rgb,vec3(0.2126,0.7152,0.0722));
     float cb=rgb.b-cy;
     float cr=rgb.r-cy;
-    float dRaw=clamp(rawD[i],0.0,1.0);
+    float rawVal=rawD[i];
+    float dRaw=(isnan(rawVal)||isinf(rawVal))?0.5:clamp(rawVal,0.0,1.0);
 
     if(uReset!=0){
         curState[i]=vec4(dRaw,cy,cb,cr);
@@ -566,6 +572,7 @@ void main(){
     }
 
     vec4 ps=prevState[i];
+    if(any(isnan(ps))||any(isinf(ps))) ps=vec4(dRaw,cy,cb,cr);
     float dPrevUnwarped=ps.x;
 #ifdef DA2_FLOW
     bool warped=false;

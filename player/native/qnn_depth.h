@@ -63,10 +63,19 @@ struct TensorMeta {
 
 class QnnDepth {
 public:
+    QnnDepth(const QnnDepth&) = delete;
+    QnnDepth& operator=(const QnnDepth&) = delete;
+    QnnDepth(QnnDepth&&) = delete;
+    QnnDepth& operator=(QnnDepth&&) = delete;
+
     QnnDepth(AAssetManager* assets, int width, int height,
              const std::string& assetPath, const std::string& graphName,
              bool imageNetNorm = false, bool fusedRgb = false)
         : w_(width), h_(height), imageNetNorm_(imageNetNorm) {
+        if (!assets || w_ <= 0 || h_ <= 0) {
+            PILIVR_QNN_LOGE("QNN invalid ctor args assets=%p size=%dx%d", (void*)assets, w_, h_);
+            return;
+        }
         Dl_info info{};
         if (dladdr((void*)&qnnLogCb, &info) && info.dli_fname) {
             std::string path(info.dli_fname);
@@ -191,6 +200,10 @@ public:
         }
         const float inScale = hasScaleOffset ? inMeta_.quant.scaleOffsetEncoding.scale : 1.0f;
         const int32_t inOffset = hasScaleOffset ? inMeta_.quant.scaleOffsetEncoding.offset : 0;
+        if (hasScaleOffset && (!std::isfinite(inScale) || inScale <= 0.0f)) {
+            PILIVR_QNN_LOGE("QNN invalid input quant scale=%.6f for %s", inScale, graphName.c_str());
+            return;
+        }
         if (isRawByteU8Quant(isUint8, isUfixed8, inScale, inOffset)) {
             inPackMode_ = InputPackMode::RawByteU8;
             inU8_.resize(inElems);
@@ -211,6 +224,16 @@ public:
             return;
         }
 
+        if (outMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_8 || outMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_16) {
+            if (outMeta_.quant.quantizationEncoding != QNN_QUANTIZATION_ENCODING_SCALE_OFFSET ||
+                !std::isfinite(outMeta_.quant.scaleOffsetEncoding.scale) ||
+                outMeta_.quant.scaleOffsetEncoding.scale <= 0.0f) {
+                PILIVR_QNN_LOGE("QNN invalid output SCALE_OFFSET quant for %s (enc=%u,scale=%.6f)",
+                                graphName.c_str(), (unsigned)outMeta_.quant.quantizationEncoding,
+                                outMeta_.quant.scaleOffsetEncoding.scale);
+                return;
+            }
+        }
         if (outMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_8) {
             outU8_.resize(outElems);
         } else if (outMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_16) {
@@ -245,7 +268,7 @@ public:
     bool ok() const { return ok_; }
 
     bool infer(const uint8_t* rgba, float* outDepth) {
-        if (!ok_) return false;
+        if (!ok_ || !rgba || !outDepth) return false;
         const size_t n = size_t(w_) * h_;
 
 #if PILI_TEST

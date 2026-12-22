@@ -72,10 +72,12 @@ struct Replay {
         glUniform1f(glGetUniformLocation(stereo,"convBase"),conv);
         glUniform1i(glGetUniformLocation(stereo,"sbs"),0);
         glUniform4f(glGetUniformLocation(stereo,"sourceRect"),0,0,1,1);
+        glUniform4f(glGetUniformLocation(stereo,"activeRect"),zip.activeRect[0],zip.activeRect[1],zip.activeRect[2],zip.activeRect[3]);
         glUniform1f(glGetUniformLocation(stereo,"offset"),shift);
         for(int eye=0;eye<2;eye++){
             glViewport(eye*W,0,W,H);
             glUniform1i(glGetUniformLocation(stereo,"eye"),eye);
+            glUniform2f(glGetUniformLocation(stereo,"eyeOrigin"),float(eye*W),0.f);
             glDrawArrays(GL_TRIANGLES,0,3);
         }
         glReadBuffer(GL_COLOR_ATTACHMENT0);

@@ -209,6 +209,7 @@ struct App {
     App(JNIEnv* env,jobject obj,jobject am){
         env->GetJavaVM(&vm);
         activity=env->NewGlobalRef(obj);
+        require(activity!=nullptr,"NewGlobalRef");
         assets=AAssetManager_fromJava(env,am);
         try{
             auto cls=env->GetObjectClass(obj);
@@ -237,7 +238,9 @@ struct App {
     }
     void fail(JNIEnv* env,const char* s){
         LOGE("%s",s);
-        auto msg=env->NewStringUTF(s);
+        if(!activity||!failed||env->ExceptionCheck()){if(env->ExceptionCheck()){env->ExceptionDescribe();env->ExceptionClear();}return;}
+        auto msg=env->NewStringUTF(s?s:"failure");
+        if(!msg){if(env->ExceptionCheck()){env->ExceptionDescribe();env->ExceptionClear();}return;}
         env->CallVoidMethod(activity,failed,msg);
         env->DeleteLocalRef(msg);
         if(env->ExceptionCheck()){ env->ExceptionDescribe(); env->ExceptionClear(); }

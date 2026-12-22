@@ -12,28 +12,36 @@ static std::shared_ptr<App> get(JNIEnv* env,jobject activity) {
 }
 static void runSession(std::shared_ptr<App> a) {
     std::lock_guard sessionLock(runtimeMutex);
-    Env j(a->vm);
     try{
-        if(!a->quit){
-            Theater theater(*a,j.e);
-            theater.init();
-            theater.worker=std::thread([&]{
-                Env worker(a->vm);
-                try{
-                    GLContext gc(&theater.gl);
-                    Movie video(*a,worker.e);
-                    video.run();
-                }catch(const std::exception& e){if(!a->quit)a->fail(worker.e,e.what());a->requestStop();}
-            });
-            theater.pump();
+        Env j(a->vm);
+        try{
+            if(!a->quit){
+                Theater theater(*a,j.e);
+                theater.init();
+                theater.worker=std::thread([&]{
+                    try{
+                        Env worker(a->vm);
+                        try{
+                            GLContext gc(&theater.gl);
+                            Movie video(*a,worker.e);
+                            video.run();
+                        }catch(const std::exception& e){if(!a->quit)a->fail(worker.e,e.what());a->requestStop();}
+                    }catch(const std::exception& e){LOGE("worker Env failed: %s",e.what());a->requestStop();}
+                });
+                theater.pump();
+            }
+        }catch(const std::exception& e){a->fail(j.e,e.what());}
+        LOGI("Session shutdown");
+        {
+            std::lock_guard lock(currentMutex);
+            if(current==a)current.reset();
         }
-    }catch(const std::exception& e){a->fail(j.e,e.what());}
-    LOGI("Session shutdown");
-    {
+        if(a->activity){j.e->DeleteGlobalRef(a->activity);a->activity=nullptr;}
+    }catch(const std::exception& e){
+        LOGE("session Env failed: %s",e.what());
         std::lock_guard lock(currentMutex);
         if(current==a)current.reset();
     }
-    j.e->DeleteGlobalRef(a->activity);
     {
         std::lock_guard lock(a->lifecycleMutex);
         a->sessionDone=true;
@@ -79,7 +87,7 @@ JNI_FN(boot)(JNIEnv* env,jobject activity,jobject assets,jstring path,jint eye,j
     }catch(const std::exception& e){
         LOGE("boot thread launch failed: %s",e.what());
         current->requestStop();
-        env->DeleteGlobalRef(current->activity);
+        if(current->activity){env->DeleteGlobalRef(current->activity);current->activity=nullptr;}
         current.reset();
     }
 }
@@ -211,11 +219,11 @@ JNI_FN(photo)(JNIEnv* env,jobject self,jobject bitmap,jint stream,jfloat aspect,
         bool ok=false;
         try{
             std::lock_guard photoLock(app->photoMutex);
-            app->photoWidth=int(info.width);app->photoHeight=int(info.height);
             app->photoPixels.resize(size_t(info.width)*info.height*4);
             for(uint32_t row=0;row<info.height;row++)
                 std::memcpy(app->photoPixels.data()+size_t(row)*info.width*4,
                     static_cast<unsigned char*>(ptr)+size_t(row)*info.stride,info.width*4);
+            app->photoWidth=int(info.width);app->photoHeight=int(info.height);
             app->photoSerial++;
             ok=true;
         }catch(const std::exception& e){
@@ -244,23 +252,32 @@ JNI_FN(panel)(JNIEnv* env,jobject self,jobject bitmap,jint kind,jintArray target
     if(size_t(info.stride)<rowBytes){AndroidBitmap_unlockPixels(env,bitmap);LOGI("PANEL reject stride");return;}
     bool ok=false;
     try{
-        app->uiWidth=info.width;
         app->ui.resize(rowBytes*size_t(info.height));
         if(size_t(info.stride)==rowBytes)std::memcpy(app->ui.data(),ptr,app->ui.size());
         else for(uint32_t row=0;row<info.height;row++)
             std::memcpy(app->ui.data()+size_t(row)*rowBytes,static_cast<unsigned char*>(ptr)+size_t(row)*size_t(info.stride),rowBytes);
+        app->uiWidth=info.width;
         ok=true;
     }catch(const std::exception& e){
         LOGE("PANEL alloc failed: %s",e.what());
         app->ui.clear();
+        app->uiWidth=0;
     }
     AndroidBitmap_unlockPixels(env,bitmap);
     if(!ok)return;
     if(targets){
         try{
             jsize n=env->GetArrayLength(targets);
+            if(n<0||n>4096){LOGE("PANEL targets length rejected: %d",int(n));return;}
             std::vector<jint> v(n);
-            if(n)env->GetIntArrayRegion(targets,0,n,v.data());
+            if(n){
+                env->GetIntArrayRegion(targets,0,n,v.data());
+                if(env->ExceptionCheck()){
+                    env->ExceptionDescribe();env->ExceptionClear();
+                    app->targets.clear();app->lenses.clear();
+                    return;
+                }
+            }
             for(int i=0;i+4<n;i+=5){
                 auto& out=v[i]<0?app->lenses:app->targets;
                 out.push_back({v[i],v[i+1],v[i+2],v[i+3],v[i+4]});

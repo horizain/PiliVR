@@ -18,7 +18,7 @@ TEST_APK=BUILD/"test.apk"
 
 def packaged_widths(apk):
     with zipfile.ZipFile(apk) as z:
-        return (322,518,644) if "assets/zip.bin" in z.namelist() else (448,518)
+        return (320,384,512) if "assets/zip.bin" in z.namelist() else (448,518)
 
 PLANS=("demo","display","files","preview","eyeorder","ipd","picker","resume","installed")
 
