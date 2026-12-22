@@ -23,7 +23,7 @@ static void runSession(std::shared_ptr<App> a) {
                     GLContext gc(&theater.gl);
                     Movie video(*a,worker.e);
                     video.run();
-                }catch(const std::exception& e){if(!a->quit)a->fail(worker.e,e.what());}
+                }catch(const std::exception& e){if(!a->quit)a->fail(worker.e,e.what());a->requestStop();}
             });
             theater.pump();
         }
@@ -53,8 +53,15 @@ JNI_FN(boot)(JNIEnv* env,jobject activity,jobject assets,jstring path,jint eye,j
     if(!dir)return;
     std::string cachePath=std::string(dir)+"/zip-20261020-512.cache";
     env->ReleaseStringUTFChars(path,dir);
+    std::shared_ptr<App> next;
+    try{
+        next=std::make_shared<App>(env,activity,assets);
+    }catch(const std::exception& e){
+        LOGE("boot App init failed: %s",e.what());
+        return;
+    }
     if(current)current->requestStop();
-    current=std::make_shared<App>(env,activity,assets);
+    current=std::move(next);
     current->screen=screenSpec(eye,width,distance);
     current->renderWidth=current->screen.eye;
     current->windowMm=std::clamp(int(windowMm),1550,3650);
@@ -74,7 +81,8 @@ JNI_FN(shutdown)(JNIEnv* env,jobject self){
         // Java releases the SurfaceTexture immediately after this call. Wait
         // until Theater has joined the video worker and destroyed its GL use.
         std::unique_lock lock(app->lifecycleMutex);
-        app->lifecycleCv.wait_for(lock,std::chrono::seconds(3),[&]{return app->sessionDone;});
+        if(!app->lifecycleCv.wait_for(lock,std::chrono::seconds(3),[&]{return app->sessionDone;}))
+            LOGE("shutdown timed out after 3s waiting for session exit");
     }
 }
 extern "C" JNIEXPORT jboolean JNICALL
@@ -157,7 +165,7 @@ JNI_FN(movie)(JNIEnv* env,jobject self,jint stream,jfloat aspect,jboolean reset)
     if(auto app=get(env,self)){
         app->photoMode=false;app->photoSbs=false;
         app->aspect=(aspect>.05f&&aspect<20.f?aspect:16.f/9);
-        if(reset)app->subtitleResetSerial=app->subtitleSerial.load();
+        if(reset||stream!=app->stream.load())app->subtitleResetSerial=app->subtitleSerial.load();
         app->stream=stream;
         if(reset){app->epoch++;app->preview=stream!=0;}
         app->refresh();

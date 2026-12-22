@@ -1,5 +1,7 @@
 #pragma once
+#include <algorithm>
 #include "caption.h"
+#include "common.h"
 
 // Post-warp, zero-disparity overlays. Caller owns the bound stereo framebuffer.
 // A hard subtitle only has a composited source. Keep its padded patch unwarped,
@@ -40,10 +42,13 @@ void main(){
         const int y1=std::min(h,int((float(box.bottom)/dh+.024f)*h)+1);
         if(y1<=y0)return;
         const GLboolean hadScissor=glIsEnabled(GL_SCISSOR_TEST);
+        GLint prevBox[4]{0,0,0,0};
+        if(hadScissor)glGetIntegerv(GL_SCISSOR_BOX,prevBox);
         glEnable(GL_SCISSOR_TEST);
         glScissor(0,(H-h)/2+h-y1,2*W,y1-y0);
         both(W,H,w,h);
-        if(!hadScissor)glDisable(GL_SCISSOR_TEST);
+        if(hadScissor)glScissor(prevBox[0],prevBox[1],prevBox[2],prevBox[3]);
+        else glDisable(GL_SCISSOR_TEST);
         glcheck("caption protection");
     }
     void overlay(GLuint layer,const float* transform,int W,int H,int w,int h){

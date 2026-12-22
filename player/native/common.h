@@ -210,18 +210,24 @@ struct App {
         env->GetJavaVM(&vm);
         activity=env->NewGlobalRef(obj);
         assets=AAssetManager_fromJava(env,am);
-        auto cls=env->GetObjectClass(obj);
-        command=env->GetMethodID(cls,"onCommand","(I)V");
-        pointer=env->GetMethodID(cls,"onPointer","(IIII)V");
-        eyes=env->GetMethodID(cls,"onEyeSpacing","(I)V");
-        display=env->GetMethodID(cls,"onDisplay","(IIII)V");
-        focus=env->GetMethodID(cls,"onFocus","(Z)V");
-        makeSurface=env->GetMethodID(cls,"makeTexture","(I)Landroid/graphics/SurfaceTexture;");
-        ready=env->GetMethodID(cls,"onReady","()V");
-        failed=env->GetMethodID(cls,"onFailure","(Ljava/lang/String;)V");
-        env->DeleteLocalRef(cls);
-        checkJNI(env);
-        require(command&&pointer&&eyes&&display&&focus&&makeSurface&&ready&&failed,"JNI callbacks");
+        try{
+            auto cls=env->GetObjectClass(obj);
+            require(cls!=nullptr,"Activity class");
+            command=env->GetMethodID(cls,"onCommand","(I)V");
+            pointer=env->GetMethodID(cls,"onPointer","(IIII)V");
+            eyes=env->GetMethodID(cls,"onEyeSpacing","(I)V");
+            display=env->GetMethodID(cls,"onDisplay","(IIII)V");
+            focus=env->GetMethodID(cls,"onFocus","(Z)V");
+            makeSurface=env->GetMethodID(cls,"makeTexture","(I)Landroid/graphics/SurfaceTexture;");
+            ready=env->GetMethodID(cls,"onReady","()V");
+            failed=env->GetMethodID(cls,"onFailure","(Ljava/lang/String;)V");
+            env->DeleteLocalRef(cls);
+            checkJNI(env);
+            require(command&&pointer&&eyes&&display&&focus&&makeSurface&&ready&&failed,"JNI callbacks");
+        }catch(...){
+            if(activity){env->DeleteGlobalRef(activity);activity=nullptr;}
+            throw;
+        }
     }
     void checkJNI(JNIEnv* env){
         if (env->ExceptionCheck()){

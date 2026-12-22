@@ -671,8 +671,10 @@ vec3 sampleAdaptive(vec2 q){
     float lC=dot(c,lumaW),lL=dot(l,lumaW),lR=dot(r,lumaW),lT=dot(t,lumaW),lB=dot(b,lumaW);
     float mnL=min(lC,min(min(lL,lR),min(lT,lB)));
     float mxL=max(lC,max(max(lL,lR),max(lT,lB)));
-    float hitMin=mnL/max(4.0*mxL,1e-4);
-    float hitMax=(1.0-mxL)/max(4.0*(1.0-mnL),1e-4);
+    vec3 hitMinV=mn/max(4.0*mx,vec3(1e-4));
+    vec3 hitMaxV=(1.0-mx)/max(4.0*(1.0-mn),vec3(1e-4));
+    float hitMin=min(hitMinV.r,min(hitMinV.g,hitMinV.b));
+    float hitMax=min(hitMaxV.r,min(hitMaxV.g,hitMaxV.b));
     float lobe=max(min(hitMin,hitMax),0.0);
     float noiseGate=smoothstep(0.015,0.065,mxL-mnL);
     float darkGate=smoothstep(0.025,0.12,mxL);
@@ -856,7 +858,7 @@ float comfortableDisp(float rawOffset,float absOff){
     return kNearKnee+nearHeadroom*excess/(nearHeadroom+excess);
 }
 
-// Per-pixel forward-backward flow occlusion weight (0 = occluded/disagree, 1 = reliable).
+// Per-pixel forward-backward flow occlusion weight (0 = occluded/disagree, 0.5 = reliable midpoint blend).
 float flowBlendWeight(vec2 q,vec2 delta){
     vec2 f=texture(F,clamp(q-delta,0.,1.)).rg;
     vec2 r=texture(R,clamp(q+delta,0.,1.)).rg;
@@ -910,12 +912,16 @@ vec3 midRgbAdaptive(vec2 q,vec2 delta,float wb){
     vec3 r=midRgb(clamp(q+vec2(px.x,0.),0.,1.),delta,wb);
     vec3 t=midRgb(clamp(q-vec2(0.,px.y),0.,1.),delta,wb);
     vec3 b=midRgb(clamp(q+vec2(0.,px.y),0.,1.),delta,wb);
+    vec3 mn=min(c,min(min(l,r),min(t,b)));
+    vec3 mx=max(c,max(max(l,r),max(t,b)));
     const vec3 lumaW=vec3(0.2126,0.7152,0.0722);
     float lC=dot(c,lumaW),lL=dot(l,lumaW),lR=dot(r,lumaW),lT=dot(t,lumaW),lB=dot(b,lumaW);
     float mnL=min(lC,min(min(lL,lR),min(lT,lB)));
     float mxL=max(lC,max(max(lL,lR),max(lT,lB)));
-    float hitMin=mnL/max(4.0*mxL,1e-4);
-    float hitMax=(1.0-mxL)/max(4.0*(1.0-mnL),1e-4);
+    vec3 hitMinV=mn/max(4.0*mx,vec3(1e-4));
+    vec3 hitMaxV=(1.0-mx)/max(4.0*(1.0-mn),vec3(1e-4));
+    float hitMin=min(hitMinV.r,min(hitMinV.g,hitMinV.b));
+    float hitMax=min(hitMaxV.r,min(hitMaxV.g,hitMaxV.b));
     float lobe=max(min(hitMin,hitMax),0.0);
     float noiseGate=smoothstep(0.015,0.065,mxL-mnL);
     float darkGate=smoothstep(0.025,0.12,mxL);
@@ -939,6 +945,10 @@ void main(){
     float wbWarp=wb;
     for(int it=0;it<4;it++){
         vec2 qi=vec2(clamp(x,0.,1.),p.y);
+        if(mid!=0){
+            deltaWarp=midDelta(qi);
+            wbWarp=flowBlendWeight(qi,deltaWarp);
+        }
         d=midDepth(qi,deltaWarp,wbWarp);
         x=p.x+effS*comfortableDisp(d-.5-convBase,absOff);
     }
@@ -950,7 +960,9 @@ void main(){
         float xsRaw=x+float(j)*0.5*win;
         if(xsRaw<0.0||xsRaw>1.0) continue;
         vec2 qs=vec2(xsRaw,p.y);
-        float ds=midDepth(qs,deltaWarp,wbWarp);
+        vec2 dsDelta=(mid==0)?vec2(0.0):midDelta(qs);
+        float dsWb=(mid==0)?0.0:flowBlendWeight(qs,dsDelta);
+        float ds=midDepth(qs,dsDelta,dsWb);
         float proj=xsRaw-effS*comfortableDisp(ds-.5-convBase,absOff);
         float err=abs(proj-p.x);
         float wDepth=smoothstep(0.025,0.055,ds-d);
@@ -986,8 +998,10 @@ void main(){
     float probeStep=max(dTex.x*2.0,absOff*0.16);
     float xFgProbe=clamp(cx-bgDir*probeStep,0.0,1.0);
     float xBgProbe=clamp(cx+bgDir*probeStep,0.0,1.0);
+    vec2 bgDelta=(mid==0)?vec2(0.0):midDelta(vec2(xBgProbe,p.y));
+    float bgWb=(mid==0)?0.0:flowBlendWeight(vec2(xBgProbe,p.y),bgDelta);
     float dFgSide=midDepth(vec2(xFgProbe,p.y),deltaWarp,wbWarp);
-    float dBgSide=midDepth(vec2(xBgProbe,p.y),deltaWarp,wbWarp);
+    float dBgSide=midDepth(vec2(xBgProbe,p.y),bgDelta,bgWb);
     float disoccSlope=dFgSide-dBgSide;
     float lipSpan=2.0*probeStep*0.42/max(absOff,0.005);
     float normSlope=disoccSlope/max(lipSpan,0.02);
@@ -998,9 +1012,6 @@ void main(){
     float borderSafe=smoothstep(probeStep*1.5,probeStep*3.5,bgRoom);
     float fillAlpha=disoccW*smoothstep(0.20,0.60,rampPos)*borderSafe;
     if(fillAlpha>0.002){
-        vec2 bgDelta=(mid==0)?vec2(0.0):midDelta(vec2(xBgProbe,p.y));
-        float bgWb=(mid==0)?0.0:flowBlendWeight(vec2(xBgProbe,p.y),bgDelta);
-        dBgSide=midDepth(vec2(xBgProbe,p.y),bgDelta,bgWb);
         vec3 bgPatch=vec3(0.0);
         float remaining=1.0;
         float bestXDonor=cx;
@@ -1174,10 +1185,12 @@ void main(){
                     if(frame.consumerFence){fences.push_back(frame.consumerFence);frame.consumerFence=nullptr;}
                     if(frame.tex){textures.push_back(frame.tex);frame.tex=0;}
                     frame.width=0;
+                    frame.id=0;
                 }
                 app.latest=-1;
                 app.reading=-1;
                 app.produced=0;
+                app.consumed=0;
             }
             for(auto f:fences)glDeleteSync(f);
             for(auto t:textures)glDeleteTextures(1,&t);
@@ -1425,6 +1438,7 @@ void main(){
             glUniform1i(grayInterpOn,app.interpActive.load()?1:0);
             for(int i=0;i<2;i++){glViewport(i*W+dx,dy,dw,dh);glDrawArrays(GL_TRIANGLES,0,3);}
         }
+        glActiveTexture(GL_TEXTURE0);
         glcheck("stereo2d frame");
     }
     void drawSubtitle(int W,int H,int w,int h){
@@ -1486,6 +1500,7 @@ void main(){
             for(int i=0;i<2;i++){glViewport(i*W+dx,dy,dw,dh);glDrawArrays(GL_TRIANGLES,0,3);}
         }
         if(!inspection)drawSubtitle(W,H,w,h);
+        glActiveTexture(GL_TEXTURE0);
         glcheck("interpolated midpoint");
     }
     int reserveFrame(){

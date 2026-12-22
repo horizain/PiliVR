@@ -146,7 +146,7 @@ static void warp(){
             if(y==3)assert(d[n]==.5f);
             float slope=std::abs(d[n]-d[n-1])*shift*w;
             if(slope>=1)folded++;
-            assert(slope<.5501f);
+            assert(slope<.4201f);
             if(std::abs(z[n]-z[n-1])*shift*w>=1)old++;
         }
     }

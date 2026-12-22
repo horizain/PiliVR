@@ -183,8 +183,18 @@ static Vec3 sampleAdaptive(const ImageRGB& movie, float qx, float qy) {
     const float lC = luma(c), lL = luma(l), lR = luma(r), lT = luma(t), lB = luma(b);
     const float mnL = std::min({lC, lL, lR, lT, lB});
     const float mxL = std::max({lC, lL, lR, lT, lB});
-    const float hitMin = mnL / std::max(4.0f * mxL, 1e-4f);
-    const float hitMax = (1.0f - mxL) / std::max(4.0f * (1.0f - mnL), 1e-4f);
+    const float mnR = std::min({c.r, l.r, r.r, t.r, b.r});
+    const float mnG = std::min({c.g, l.g, r.g, t.g, b.g});
+    const float mnB = std::min({c.b, l.b, r.b, t.b, b.b});
+    const float mxR = std::max({c.r, l.r, r.r, t.r, b.r});
+    const float mxG = std::max({c.g, l.g, r.g, t.g, b.g});
+    const float mxB = std::max({c.b, l.b, r.b, t.b, b.b});
+    const float hitMin = std::min({mnR / std::max(4.0f * mxR, 1e-4f),
+                                   mnG / std::max(4.0f * mxG, 1e-4f),
+                                   mnB / std::max(4.0f * mxB, 1e-4f)});
+    const float hitMax = std::min({(1.0f - mxR) / std::max(4.0f * (1.0f - mnR), 1e-4f),
+                                   (1.0f - mxG) / std::max(4.0f * (1.0f - mnG), 1e-4f),
+                                   (1.0f - mxB) / std::max(4.0f * (1.0f - mnB), 1e-4f)});
     const float lobe = std::max(std::min(hitMin, hitMax), 0.0f);
     const float noiseGate = smoothstep(0.015f, 0.065f, mxL - mnL);
     const float darkGate = smoothstep(0.025f, 0.12f, mxL);
@@ -234,23 +244,27 @@ static EyeRender renderEyeStereo2D(const ImageRGB& movie, const ImageGray& depth
                 d = depth.sample(clampf(x, 0.f, 1.f), y);
                 x = uvx + effOff * comfortableDisparityOffset(d - 0.5f - convBase, absOff);
             }
-            float sumX = x, sumD = d, sumW = 1.0f;
-            const float win = absOff * 0.35f;
+            float sumX = 0.f, sumD = 0.f, sumW = 0.f, maxW = 0.f;
+            const float win = absOff * 0.60f;
             const float errThresh = std::max(absOff * 0.22f, dTexX * 1.2f);
             for (int j = -2; j <= 2; ++j) {
                 if (j == 0) continue;
-                const float xs = clampf(x + float(j) * 0.5f * win, 0.f, 1.f);
-                const float ds = depth.sample(xs, y);
-                const float proj = xs - effOff * comfortableDisparityOffset(ds - 0.5f - convBase, absOff);
+                const float xsRaw = x + float(j) * 0.5f * win;
+                if (xsRaw < 0.f || xsRaw > 1.f) continue;
+                const float ds = depth.sample(xsRaw, y);
+                const float proj = xsRaw - effOff * comfortableDisparityOffset(ds - 0.5f - convBase, absOff);
                 const float err = std::abs(proj - uvx);
                 const float wDepth = smoothstep(0.025f, 0.055f, ds - d);
                 const float wErr = 1.0f - smoothstep(errThresh * 0.6f, errThresh, err);
                 const float w = wDepth * wErr * 2.5f;
-                sumX += xs * w;
+                sumX += xsRaw * w;
                 sumD += ds * w;
                 sumW += w;
+                maxW = std::max(maxW, w);
             }
-            const float bestX = sumX / sumW, bestD = sumD / sumW;
+            const float wSeed = 1.f - smoothstep(0.15f, 0.85f, maxW);
+            sumX += x * wSeed; sumD += d * wSeed; sumW += wSeed;
+            const float bestX = sumX / std::max(sumW, 1e-4f), bestD = sumD / std::max(sumW, 1e-4f);
             float sDepth = bestD, sConf = 0.f;
             sharpDepth(movie, depth, clampf(bestX, 0.f, 1.f), y, dTexX, dTexY, sDepth, sConf);
             const float snapLimit = mixf(0.014f, 0.032f, sConf);

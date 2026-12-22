@@ -514,22 +514,33 @@ void main(){
             auto pose=pointing.film.pose(origin);
             if(slot>=0){
                 Frame& cur=app.frames[slot];
+                uint64_t curId=0;
+                {
+                    std::lock_guard lock(app.frameMutex);
+                    curId=cur.id;
+                }
                 bool filmUpdated=false;
                 for(int i=0;i<2;i++){
                     // Browsing pauses the movie. Keep the last film swapchain image
                     // stable while the list UI is active so the two composition
                     // layers cannot flash during UI repaints. Refresh it once when
                     // the film swapchain is new.
-                    if(r.filmId==0||(!isBrowseKind(panelKind)&&r.filmId!=cur.id)||!sample.empty()){
+                    if(r.filmId==0||(!isBrowseKind(panelKind)&&r.filmId!=curId)||!sample.empty()){
                         updateFilm(cur,i,sample);
                         filmUpdated=true;
                     }
                     layers.quad(local,r.film[i],pose,pointing.film.width,visibility(i),false);
                 }
-                r.filmId=cur.id;
+                r.filmId=curId;
                 if(filmUpdated){
-                    if(cur.consumerFence)glDeleteSync(cur.consumerFence);
-                    cur.consumerFence=glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);
+                    GLsync oldFence=nullptr;
+                    GLsync newFence=glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);
+                    {
+                        std::lock_guard lock(app.frameMutex);
+                        oldFence=cur.consumerFence;
+                        cur.consumerFence=newFence;
+                    }
+                    if(oldFence)glDeleteSync(oldFence);
                     glFlush();
                 }
             }else{
@@ -584,13 +595,19 @@ void main(){
     void recorded(){
         ++submitted;
         if(slot>=0&&panelKind!=CALIBRATION&&!isBrowseKind(panelKind)){
-            // The worker cannot reclaim app.reading until the next latch().
-            const Frame& f=app.frames[slot];
-            if(f.id!=submittedMovieId){
+            uint64_t fid=0;
+            Clock::time_point latchedAt{};
+            {
+                std::lock_guard lock(app.frameMutex);
+                const Frame& f=app.frames[slot];
+                fid=f.id;
+                latchedAt=f.latchedAt;
+            }
+            if(fid!=submittedMovieId){
                 ++changes;
-                if(submittedMovieId&&f.id>submittedMovieId+1)omitted+=f.id-submittedMovieId-1;
-                submittedMovieId=f.id;
-                if(app.playing)deliveryMs.push_back(millis(f.latchedAt));
+                if(submittedMovieId&&fid>submittedMovieId+1)omitted+=fid-submittedMovieId-1;
+                submittedMovieId=fid;
+                if(app.playing)deliveryMs.push_back(millis(latchedAt));
             }
         }
         if(millis(stats)>=3000){
