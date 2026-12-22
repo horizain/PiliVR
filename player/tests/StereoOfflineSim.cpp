@@ -287,12 +287,13 @@ static EyeRender renderEyeStereo2D(const ImageRGB& movie, const ImageGray& depth
             const float dBgSide = depth.sample(xBgProbe, y);
             const float disoccSlope = dFgSide - dBgSide;
             const float normSlope = disoccSlope / std::max(lipSpan, 0.02f);
+            const float slopeGate = smoothstep(0.055f, 0.125f, disoccSlope);
             const float disoccW = std::max(smoothstep(0.30f, 0.65f, normSlope),
-                                           stretchW * smoothstep(0.12f, 0.32f, normSlope));
+                                           stretchW * smoothstep(0.14f, 0.36f, normSlope)) * slopeGate;
             const float rampPos = clampf((dFgSide - finalD) / std::max(disoccSlope, 0.001f), 0.f, 1.f);
             const float bgRoom = (bgDir < 0.0f) ? clampedX : (1.0f - clampedX);
             const float borderSafe = smoothstep(probeStep * 1.5f, probeStep * 3.5f, bgRoom);
-            const float fillAlpha = disoccW * smoothstep(0.15f, 0.55f, rampPos) * borderSafe;
+            const float fillAlpha = disoccW * smoothstep(0.20f, 0.60f, rampPos) * borderSafe;
 
             float appliedMixW = 0.0f;
             if (fillAlpha > 0.002f) {

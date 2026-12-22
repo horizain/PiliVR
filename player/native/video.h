@@ -676,11 +676,12 @@ void main(){
     float disoccSlope=dFgSide-dBgSide;
     float lipSpan=2.0*probeStep*0.28/max(absOff,0.005);
     float normSlope=disoccSlope/max(lipSpan,0.02);
-    float disoccW=max(smoothstep(0.30,0.65,normSlope),stretchW*smoothstep(0.12,0.32,normSlope));
+    float slopeGate=smoothstep(0.055,0.125,disoccSlope);
+    float disoccW=max(smoothstep(0.30,0.65,normSlope),stretchW*smoothstep(0.14,0.36,normSlope))*slopeGate;
     float rampPos=clamp((dFgSide-finalD)/max(disoccSlope,0.001),0.0,1.0);
     float bgRoom=(bgDir<0.0)?clampedX:(1.0-clampedX);
     float borderSafe=smoothstep(probeStep*1.5,probeStep*3.5,bgRoom);
-    float fillAlpha=disoccW*smoothstep(0.15,0.55,rampPos)*borderSafe;
+    float fillAlpha=disoccW*smoothstep(0.20,0.60,rampPos)*borderSafe;
     if(fillAlpha>0.002){
         // Priority-cascade equidistant background donor (preserves crisp high-frequency texture
         // instead of multi-offset horizontal blur; exits early on clean background).
@@ -905,11 +906,12 @@ void main(){
     float disoccSlope=dFgSide-dBgSide;
     float lipSpan=2.0*probeStep*0.28/max(absOff,0.005);
     float normSlope=disoccSlope/max(lipSpan,0.02);
-    float disoccW=max(smoothstep(0.30,0.65,normSlope),stretchW*smoothstep(0.12,0.32,normSlope));
+    float slopeGate=smoothstep(0.055,0.125,disoccSlope);
+    float disoccW=max(smoothstep(0.30,0.65,normSlope),stretchW*smoothstep(0.14,0.36,normSlope))*slopeGate;
     float rampPos=clamp((dFgSide-finalD)/max(disoccSlope,0.001),0.0,1.0);
     float bgRoom=(bgDir<0.0)?cx:(1.0-cx);
     float borderSafe=smoothstep(probeStep*1.5,probeStep*3.5,bgRoom);
-    float fillAlpha=disoccW*smoothstep(0.15,0.55,rampPos)*borderSafe;
+    float fillAlpha=disoccW*smoothstep(0.20,0.60,rampPos)*borderSafe;
     if(fillAlpha>0.002){
         vec2 bgDelta=(mid==0)?vec2(0.0):midDelta(vec2(xBgProbe,p.y));
         float bgWb=(mid==0)?0.0:flowBlendWeight(vec2(xBgProbe,p.y),bgDelta);
