@@ -240,34 +240,50 @@ struct Zip {
             require(output.w==w&&output.h==h&&output.c==1&&output.elemsize==4&&output.elempack==1,"bad ZipDepth size");
             raw=static_cast<const float*>(output.data);
         }
-        float lo=raw[0],hi=lo;
-        int lumMin=255,lumMax=0,changed=0,sampled=0;
         for(int i=0;i<n;i++){
             if(!std::isfinite(raw[i])) { flat();return true; }
-            lo=std::min(raw[i],lo);hi=std::max(raw[i],hi);
-            if(!(i&15)){
-                const float ly=luma709(&rgba[i*4]);
-                const int yi=int(ly*255.f);
-                lumMin=std::min(lumMin,yi);lumMax=std::max(lumMax,yi);
-                changed+=(std::abs(ly-lastLuma[i])>.14f);
-                ++sampled;
+        }
+        // Detect and exclude cinemascope letterbox / 4:3 pillarbox black bars from
+        // percentile normalization and scene-cut statistics so black bars never crush
+        // dark-scene dynamic range or trigger depth breathing.
+        const ActiveFrameRect active=detectActiveFrameRGBA(rgba.data(),w,h);
+        const int activeN=active.width()*active.height();
+        float lo=raw[active.y0*w+active.x0],hi=lo;
+        int lumMin=255,lumMax=0,changed=0,sampled=0;
+        for(int y=active.y0;y<active.y1;y++){
+            const int row=y*w;
+            for(int x=active.x0;x<active.x1;x++){
+                const int i=row+x;
+                lo=std::min(raw[i],lo);hi=std::max(raw[i],hi);
+                if(!(i&15)){
+                    const float ly=luma709(&rgba[i*4]);
+                    const int yi=int(ly*255.f);
+                    lumMin=std::min(lumMin,yi);lumMax=std::max(lumMax,yi);
+                    changed+=(std::abs(ly-lastLuma[i])>.14f);
+                    ++sampled;
+                }
             }
         }
         // Uniform title cards, fade to black and other low-signal frames stay on the screen.
         if(hi-lo<1.e-6f || lumMax-lumMin<6){flat();return true;}
         int counts[512]{};
         const float scale=511.f/(hi-lo);
-        for(int i=0;i<n;i++) counts[std::clamp(int((raw[i]-lo)*scale),0,511)]++;
+        for(int y=active.y0;y<active.y1;y++){
+            const int row=y*w;
+            for(int x=active.x0;x<active.x1;x++){
+                counts[std::clamp(int((raw[row+x]-lo)*scale),0,511)]++;
+            }
+        }
         auto pctBin=[&](int p)->int{
-            int acc=0,target=n*p/100;
+            int acc=0,target=activeN*p/100;
             for(int k=0;k<512;k++){
                 acc+=counts[k];
                 if(acc>=target) return k;
             }
             return 511;
         };
-        // Use stable p3..p97 to avoid 1% outlier depth breathing/flicker while keeping
-        // full front-to-back dynamic range.
+        // Use stable p3..p97 on the active movie frame to avoid 1% outlier depth breathing
+        // while keeping full front-to-back dynamic range.
         const int bLo=pctBin(3),b10=pctBin(10),b25=pctBin(25),b45=pctBin(45),b75=pctBin(75),b90=pctBin(90),bHi=pctBin(97);
         // Combined luminance + external motion scene-cut detection (catches dark/fast cuts).
         const bool lumCut=history && sampled>0 && (changed*10>sampled*3);
@@ -287,16 +303,23 @@ struct Zip {
         const float rangeNorm=0.5f*iqrNorm+0.5f*idrNorm;
         const float scaleTarget=std::clamp(0.88f+0.26f*rangeNorm,0.90f,1.12f);
         sceneScale=(history && !sceneCut)?(.92f*sceneScale+.08f*scaleTarget):scaleTarget;
-        // Anchor convergence plane around p40 midground so background recedes cleanly
-        // behind the virtual screen while foreground pops in front (true front/back volume).
+        // Anchor convergence plane around p45 midground with slew-rate limit & deadband
+        // so vergence stays rock-steady on dark/static scenes while snapping on scene cuts.
         const float norm45=std::clamp(((lo+b45/scale)-start)*inv,0.f,1.f);
         const float convTarget=std::clamp((Disparity::remap(norm45)-.5f)*.72f,0.080f,0.22f);
-        convState=(history && !sceneCut)?(.92f*convState+.08f*convTarget):convTarget;
+        convState=stepConvergence(convState,convTarget,history,sceneCut);
+        const bool hasBars=active.hasLetterbox||active.hasPillarbox;
         // When motion-compensated blending runs next, skip unaligned per-pixel blending
         // so moving foreground edges are not double-blended or smeared.
-        for(int i=0;i<n;i++){
-            smooth[i]=std::clamp((raw[i]-start)*inv,0.f,1.f);
-            lastLuma[i]=luma709(&rgba[i*4]);
+        for(int y=0;y<h;y++){
+            const int row=y*w;
+            const bool yBar=hasBars&&(y<active.y0||y>=active.y1);
+            for(int x=0;x<w;x++){
+                const int i=row+x;
+                const bool inBar=yBar||(hasBars&&(x<active.x0||x>=active.x1));
+                smooth[i]=inBar?0.f:std::clamp((raw[i]-start)*inv,0.f,1.f);
+                lastLuma[i]=luma709(&rgba[i*4]);
+            }
         }
         bool finalCut=sceneCut;
         if(!useMotionPrior){
@@ -536,9 +559,24 @@ float colorDist2(vec3 a,vec3 b){
     return dot(d*d,vec3(0.2126,0.7152,0.0722))*3.0;
 }
 
+// Comfortable C1-continuous nonlinear disparity compression (matches disparity.h).
+float comfortableDisp(float rawOffset,float absOff){
+    const float kFarKnee=0.12;
+    const float kFarHeadroom=0.12;
+    const float kNearKnee=0.22;
+    float t=clamp((absOff-0.025)/0.030,0.0,1.0);
+    float s=t*t*(3.0-2.0*t);
+    float nearHeadroom=0.20-0.06*s;
+    if(rawOffset<-kFarKnee){
+        float excess=-rawOffset-kFarKnee;
+        return -kFarKnee-kFarHeadroom*excess/(kFarHeadroom+excess);
+    }
+    if(rawOffset<=kNearKnee) return rawOffset;
+    float excess=rawOffset-kNearKnee;
+    return kNearKnee+nearHeadroom*excess/(nearHeadroom+excess);
+}
+
 // 5-tap cross (H+V) joint-bilateral depth alignment to 1080p RGB edges.
-// Evaluated consistently inside the inverse-warp loop and final sample so the
-// fixed point matches the rendered edge with zero discontinuity.
 float sharpDepth(vec2 q,vec2 dTex){
     vec2 cq=clamp(q,0.,1.);
     vec3 c0=texture(movie,cq).rgb;
@@ -554,9 +592,6 @@ float sharpDepth(vec2 q,vec2 dTex){
     return (d0+wL*dL+wR*dR+wU*dU+wD*dD)/(1.+wL+wR+wU+wD);
 }
 
-// Sub-pixel-blur-adaptive, ringing-free CAS sharpening.
-// Scales strength with fractional texel offset so integer-aligned pixels stay clean
-// (no H.264 macroblock amplification) while 0.5-texel bilinear shifts stay crisp.
 // Constant mild ringing-free CAS sharpening eliminates sub-pixel fract() shimmer.
 vec3 sampleAdaptive(vec2 q){
     vec2 px=1.0/vec2(textureSize(movie,0));
@@ -586,15 +621,13 @@ void main(){
     if(offset==0.){color=vec4(texture(movie,vec2(uv.x,y)).rgb,1.);return;}
     float s=eye==0?-offset:offset;
     vec2 dTex=min(1.0/vec2(textureSize(depthMap,0)),2.0/vec2(textureSize(movie,0)));
-    // Cinematic Floating Window: uniform displacement across the entire active
-    // frame (zero edge rubber squeezing), clean black mask only when out of bounds.
     float effOff=s;
     float absOff=abs(effOff);
     float x=uv.x;
     float d=0.5;
     for(int it=0;it<4;it++){
         d=texture(depthMap,vec2(clamp(x,0.,1.),y)).r;
-        x=uv.x+effOff*(d-.5-convBase);
+        x=uv.x+effOff*comfortableDisp(d-.5-convBase,absOff);
     }
     // Order-independent smooth foreground-priority epipolar refinement:
     // compare strictly against immutable base d so L/R eyes stay symmetric
@@ -606,7 +639,7 @@ void main(){
         if(j==0) continue;
         float xs=clamp(x+float(j)*0.5*win,0.,1.);
         float ds=texture(depthMap,vec2(xs,y)).r;
-        float proj=xs-effOff*(ds-.5-convBase);
+        float proj=xs-effOff*comfortableDisp(ds-.5-convBase,absOff);
         float err=abs(proj-uv.x);
         float wDepth=smoothstep(0.025,0.055,ds-d);
         float wErr=1.0-smoothstep(errThresh*0.6,errThresh,err);
@@ -618,11 +651,70 @@ void main(){
     float bestX=sumX/sumW, bestD=sumD/sumW;
     float dSharp=sharpDepth(vec2(clamp(bestX,0.,1.),y),dTex);
     float finalD=bestD+clamp(dSharp-bestD,-0.014,0.014);
-    float finalX=uv.x+effOff*(finalD-.5-convBase);
+    float finalDisp=comfortableDisp(finalD-.5-convBase,absOff);
+    float finalX=uv.x+effOff*finalDisp;
     float clampedX=clamp(finalX,0.,1.);
     vec3 fg=sampleAdaptive(vec2(clampedX,y));
+
+    // Continuous 2-layer background-only disocclusion reconstruction & halo decontamination.
+    // Clean visible background always lies toward bgDir = sign(effOff) in both eyes;
+    // foreground plateau has rampPos ~ 0 so silhouettes keep 100% full width (zero leg thinning).
+    float bgDir=(effOff<0.0)?-1.0:1.0;
+    float probeStep=max(dTex.x*2.0,absOff*0.16);
+    float xFgProbe=clamp(clampedX-bgDir*probeStep,0.0,1.0);
+    float xBgProbe=clamp(clampedX+bgDir*probeStep,0.0,1.0);
+    float dFgSide=texture(depthMap,vec2(xFgProbe,y)).r;
+    float dBgSide=texture(depthMap,vec2(xBgProbe,y)).r;
+    float disoccSlope=dFgSide-dBgSide;
+    float lipSpan=2.0*probeStep*0.28/max(absOff,0.005);
+    float normSlope=disoccSlope/max(lipSpan,0.02);
+    float disoccW=smoothstep(0.30,0.65,normSlope);
+    float rampPos=clamp((dFgSide-finalD)/max(disoccSlope,0.001),0.0,1.0);
+    float fillAlpha=disoccW*smoothstep(0.15,0.55,rampPos);
+    if(fillAlpha>0.002){
+        vec3 bgSum=vec3(0.0);
+        float bgW=0.0;
+        float bgStep=max(dTex.x*2.2,absOff*0.16);
+        for(int k=1;k<=3;k++){
+            float xk=clamp(clampedX+bgDir*(probeStep*0.85+float(k)*bgStep),0.0,1.0);
+            float dk=texture(depthMap,vec2(xk,y)).r;
+            float wLayer=1.0-smoothstep(0.015,0.050,dk-dBgSide);
+            float dkNext=texture(depthMap,vec2(clamp(xk+bgDir*dTex.x*1.5,0.0,1.0),y)).r;
+            float wFlat=1.0-smoothstep(0.015,0.045,abs(dkNext-dk));
+            float w=wLayer*(0.35+0.65*wFlat)/float(k);
+            if(w>0.001){
+                bgSum+=texture(movie,vec2(xk,y)).rgb*w;
+                bgW+=w;
+            }
+        }
+        float xVert=clamp(clampedX+bgDir*(probeStep+bgStep*1.5),0.0,1.0);
+        for(int dv=-1;dv<=1;dv+=2){
+            float yv=clamp(y+float(dv)*dTex.y*1.5,0.0,1.0);
+            float dvDepth=texture(depthMap,vec2(xVert,yv)).r;
+            float wV=(1.0-smoothstep(0.015,0.045,abs(dvDepth-dBgSide)))*0.30;
+            if(wV>0.001){
+                bgSum+=texture(movie,vec2(xVert,yv)).rgb*wV;
+                bgW+=wV;
+            }
+        }
+        if(bgW>0.05){
+            vec3 bgDonor=bgSum/bgW;
+            vec3 cFg=texture(movie,vec2(xFgProbe,y)).rgb;
+            float dToFg=colorDist2(fg,cFg);
+            float dToBg=colorDist2(fg,bgDonor);
+            float spill=smoothstep(0.0,0.06,dToBg-dToFg);
+            float mixW=clamp(fillAlpha*(0.72+0.28*spill),0.0,0.92);
+            fg=mix(fg,bgDonor,mixW);
+        }
+    }
+
+    // Dynamic Cinema Floating Stereo Window: prevent VR Stereo Window Violation
+    // on near-protruding foreground touching outer eye borders without rubber squeezing.
     float outside=abs(finalX-clampedX);
-    float edgeMask=1.0-smoothstep(0.0,0.008,outside);
+    float fwMargin=absOff*max(0.0,finalDisp);
+    float borderDist=(eye==0)?uv.x:(1.0-uv.x);
+    float fwExcess=max(0.0,fwMargin-borderDist);
+    float edgeMask=1.0-smoothstep(0.0,0.008,max(outside,fwExcess));
     color=vec4(fg*edgeMask,1.);
 }
 )glsl");
@@ -637,6 +729,23 @@ in vec2 uv;out vec4 color;
 float colorDist2(vec3 a,vec3 b){
     vec3 d=a-b;
     return dot(d*d,vec3(0.2126,0.7152,0.0722))*3.0;
+}
+
+// Identical C1-continuous nonlinear disparity compression as stereo2d (prevents 25 Hz flicker).
+float comfortableDisp(float rawOffset,float absOff){
+    const float kFarKnee=0.12;
+    const float kFarHeadroom=0.12;
+    const float kNearKnee=0.22;
+    float t=clamp((absOff-0.025)/0.030,0.0,1.0);
+    float s=t*t*(3.0-2.0*t);
+    float nearHeadroom=0.20-0.06*s;
+    if(rawOffset<-kFarKnee){
+        float excess=-rawOffset-kFarKnee;
+        return -kFarKnee-kFarHeadroom*excess/(kFarHeadroom+excess);
+    }
+    if(rawOffset<=kNearKnee) return rawOffset;
+    float excess=rawOffset-kNearKnee;
+    return kNearKnee+nearHeadroom*excess/(nearHeadroom+excess);
 }
 
 // Per-pixel forward-backward flow occlusion weight (0 = occluded/disagree, 1 = reliable).
@@ -722,7 +831,7 @@ void main(){
             wbWarp=flowBlendWeight(qi,deltaWarp);
         }
         d=midDepth(qi,deltaWarp,wbWarp);
-        x=p.x+effS*(d-.5-convBase);
+        x=p.x+effS*comfortableDisp(d-.5-convBase,absOff);
     }
     float sumX=x, sumD=d, sumW=1.0;
     float win=absOff*0.35;
@@ -734,7 +843,7 @@ void main(){
         vec2 dsDelta=mid==0?vec2(0.):midDelta(qs);
         float dsWb=mid==0?0.0:flowBlendWeight(qs,dsDelta);
         float ds=midDepth(qs,dsDelta,dsWb);
-        float proj=xs-effS*(ds-.5-convBase);
+        float proj=xs-effS*comfortableDisp(ds-.5-convBase,absOff);
         float err=abs(proj-p.x);
         float wDepth=smoothstep(0.025,0.055,ds-d);
         float wErr=1.0-smoothstep(errThresh*0.6,errThresh,err);
@@ -750,12 +859,68 @@ void main(){
         wbWarp=flowBlendWeight(qWarp,deltaWarp);
     }
     float dSharp=sharpDepthMid(qWarp,dTex,deltaWarp,wbWarp);
-    float finalD=bestD+clamp(dSharp-bestD,-0.008,0.008);
-    float finalX=p.x+effS*(finalD-.5-convBase);
+    float finalD=bestD+clamp(dSharp-bestD,-0.014,0.014);
+    float finalDisp=comfortableDisp(finalD-.5-convBase,absOff);
+    float finalX=p.x+effS*finalDisp;
     float cx=clamp(finalX,0.,1.);
     vec3 fg=midRgbAdaptive(vec2(cx,p.y),deltaWarp,wbWarp);
+
+    // Identical continuous 2-layer background-only disocclusion reconstruction as stereo2d
+    // so interpolated odd frames and real even frames stay 100% geometry/edge symmetric.
+    float bgDir=(effS<0.0)?-1.0:1.0;
+    float probeStep=max(dTex.x*2.0,absOff*0.16);
+    float xFgProbe=clamp(cx-bgDir*probeStep,0.0,1.0);
+    float xBgProbe=clamp(cx+bgDir*probeStep,0.0,1.0);
+    float dFgSide=midDepth(vec2(xFgProbe,p.y),deltaWarp,wbWarp);
+    float dBgSide=midDepth(vec2(xBgProbe,p.y),deltaWarp,wbWarp);
+    float disoccSlope=dFgSide-dBgSide;
+    float lipSpan=2.0*probeStep*0.28/max(absOff,0.005);
+    float normSlope=disoccSlope/max(lipSpan,0.02);
+    float disoccW=smoothstep(0.30,0.65,normSlope);
+    float rampPos=clamp((dFgSide-finalD)/max(disoccSlope,0.001),0.0,1.0);
+    float fillAlpha=disoccW*smoothstep(0.15,0.55,rampPos);
+    if(fillAlpha>0.002){
+        vec3 bgSum=vec3(0.0);
+        float bgW=0.0;
+        float bgStep=max(dTex.x*2.2,absOff*0.16);
+        for(int k=1;k<=3;k++){
+            float xk=clamp(cx+bgDir*(probeStep*0.85+float(k)*bgStep),0.0,1.0);
+            float dk=midDepth(vec2(xk,p.y),deltaWarp,wbWarp);
+            float wLayer=1.0-smoothstep(0.015,0.050,dk-dBgSide);
+            float dkNext=midDepth(vec2(clamp(xk+bgDir*dTex.x*1.5,0.0,1.0),p.y),deltaWarp,wbWarp);
+            float wFlat=1.0-smoothstep(0.015,0.045,abs(dkNext-dk));
+            float w=wLayer*(0.35+0.65*wFlat)/float(k);
+            if(w>0.001){
+                bgSum+=midRgb(vec2(xk,p.y),deltaWarp,wbWarp)*w;
+                bgW+=w;
+            }
+        }
+        float xVert=clamp(cx+bgDir*(probeStep+bgStep*1.5),0.0,1.0);
+        for(int dv=-1;dv<=1;dv+=2){
+            float yv=clamp(p.y+float(dv)*dTex.y*1.5,0.0,1.0);
+            float dvDepth=midDepth(vec2(xVert,yv),deltaWarp,wbWarp);
+            float wV=(1.0-smoothstep(0.015,0.045,abs(dvDepth-dBgSide)))*0.30;
+            if(wV>0.001){
+                bgSum+=midRgb(vec2(xVert,yv),deltaWarp,wbWarp)*wV;
+                bgW+=wV;
+            }
+        }
+        if(bgW>0.05){
+            vec3 bgDonor=bgSum/bgW;
+            vec3 cFg=midRgb(vec2(xFgProbe,p.y),deltaWarp,wbWarp);
+            float dToFg=colorDist2(fg,cFg);
+            float dToBg=colorDist2(fg,bgDonor);
+            float spill=smoothstep(0.0,0.06,dToBg-dToFg);
+            float mixW=clamp(fillAlpha*(0.72+0.28*spill),0.0,0.92);
+            fg=mix(fg,bgDonor,mixW);
+        }
+    }
+
     float outside=abs(finalX-cx);
-    float edgeMask=1.0-smoothstep(0.0,0.008,outside);
+    float fwMargin=absOff*max(0.0,finalDisp);
+    float borderDist=(eye==0)?uv.x:(1.0-uv.x);
+    float fwExcess=max(0.0,fwMargin-borderDist);
+    float edgeMask=1.0-smoothstep(0.0,0.008,max(outside,fwExcess));
     color=vec4(fg*edgeMask,1.);
 }
 )glsl");

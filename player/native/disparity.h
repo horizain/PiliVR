@@ -30,6 +30,128 @@ inline float computeSafeConv(float convBase,float shift,float screenWidthM=5.2f,
     return std::clamp(std::min(convBase,maxPerEyeShift/shift),0.f,0.22f);
 }
 
+// Comfortable nonlinear disparity offset compression (C1-continuous at both knees,
+// strictly monotonic with derivative in (0, 1] so 4-step inverse warp stays contractive).
+// Preserves 100% linear 3D pop in midground/normal foreground [-0.12, +0.22] while
+// softly compressing extreme near protrusion and far divergence into Panum's fusion zone.
+inline float comfortableDisparityOffset(float rawOffset,float absShift){
+    constexpr float kFarKnee=0.12f;
+    constexpr float kFarHeadroom=0.12f;
+    constexpr float kNearKnee=0.22f;
+    const float t=std::clamp((absShift-0.025f)/0.030f,0.f,1.f);
+    const float s=t*t*(3.f-2.f*t);
+    const float nearHeadroom=0.20f-0.06f*s;
+    if(rawOffset<-kFarKnee){
+        const float excess=-rawOffset-kFarKnee;
+        return -kFarKnee-kFarHeadroom*excess/(kFarHeadroom+excess);
+    }
+    if(rawOffset<=kNearKnee) return rawOffset;
+    const float excess=rawOffset-kNearKnee;
+    return kNearKnee+nearHeadroom*excess/(nearHeadroom+excess);
+}
+
+// Dynamic Cinema Floating Stereo Window excess (0 when background or well inside frame).
+// Prevents VR Stereo Window Violation when near-protruding foreground (effDisp > 0)
+// touches the outer eye border (left border in left eye, right border in right eye).
+inline float floatingWindowExcess(float uvX,int eye,float absShift,float effDisp){
+    const float fwMargin=absShift*std::max(0.f,effDisp);
+    const float borderDist=(eye==0)?uvX:(1.f-uvX);
+    return std::max(0.f,fwMargin-borderDist);
+}
+
+// Slew-rate-limited convergence update with deadband to eliminate vergence pumping
+// on dark/static scenes while still snapping immediately on scene cuts.
+inline float stepConvergence(float current,float target,bool hasHistory,bool sceneCut,
+                             float alpha=0.08f,float deadband=0.002f,float maxStep=0.0045f){
+    if(!std::isfinite(target)) return std::clamp(current,0.04f,0.22f);
+    target=std::clamp(target,0.04f,0.22f);
+    if(!hasHistory||sceneCut||!std::isfinite(current)) return target;
+    const float diff=target-current;
+    if(std::abs(diff)<=deadband) return current;
+    const float step=std::clamp(alpha*diff,-maxStep,maxStep);
+    return std::clamp(current+step,0.04f,0.22f);
+}
+
+// Active (non-letterbox / non-pillarbox) frame bounds in depth-map pixel coordinates.
+struct ActiveFrameRect {
+    int x0=0,y0=0,x1=0,y1=0;
+    bool hasLetterbox=false;
+    bool hasPillarbox=false;
+    int width() const { return std::max(0,x1-x0); }
+    int height() const { return std::max(0,y1-y0); }
+    bool valid() const { return x1>x0&&y1>y0; }
+};
+
+// Fast (<0.05 ms) black-bar detector on RGBA depth-input buffer.
+// Excludes cinemascope letterbox / 4:3 pillarbox bars from depth percentile normalization
+// so solid black bars never crush dark-scene dynamic range or trigger depth breathing.
+inline ActiveFrameRect detectActiveFrameRGBA(const uint8_t* rgba,int w,int h){
+    ActiveFrameRect full{0,0,w,h,false,false};
+    if(!rgba||w<16||h<16) return full;
+
+    constexpr int kBarRgbThresh=18;       // TV-range black (16) + codec noise margin
+    constexpr int kSignalRgbThresh=26;    // Minimum interior signal to avoid cropping fade-to-black
+    constexpr int kMinBarPx=4;
+    const int maxCropY=std::max(0,(h*22)/100);
+    const int maxCropX=std::max(0,(w*22)/100);
+    const int stepX=std::max(1,w/64);
+    const int stepY=std::max(1,h/48);
+
+    auto isBlackRow=[&](int y)->bool{
+        const uint8_t* row=rgba+size_t(y)*size_t(w)*4;
+        int total=0,nonBlack=0;
+        for(int x=0;x<w;x+=stepX){
+            const uint8_t* q=row+size_t(x)*4;
+            const int mx=std::max(int(q[0]),std::max(int(q[1]),int(q[2])));
+            if(mx>kBarRgbThresh) ++nonBlack;
+            ++total;
+        }
+        return total>0 && nonBlack*100<=total*6;
+    };
+
+    int y0=0;
+    while(y0<maxCropY && isBlackRow(y0)) ++y0;
+    int y1=h;
+    while(y1>h-maxCropY && y1>y0+1 && isBlackRow(y1-1)) --y1;
+    if(y0<kMinBarPx) y0=0;
+    if(h-y1<kMinBarPx) y1=h;
+
+    auto isBlackCol=[&](int x)->bool{
+        int total=0,nonBlack=0;
+        for(int y=y0;y<y1;y+=stepY){
+            const uint8_t* q=rgba+(size_t(y)*size_t(w)+size_t(x))*4;
+            const int mx=std::max(int(q[0]),std::max(int(q[1]),int(q[2])));
+            if(mx>kBarRgbThresh) ++nonBlack;
+            ++total;
+        }
+        return total>0 && nonBlack*100<=total*6;
+    };
+
+    int x0=0;
+    while(x0<maxCropX && isBlackCol(x0)) ++x0;
+    int x1=w;
+    while(x1>w-maxCropX && x1>x0+1 && isBlackCol(x1-1)) --x1;
+    if(x0<kMinBarPx) x0=0;
+    if(w-x1<kMinBarPx) x1=w;
+
+    // Require minimum active area (>=55% width and height) and real interior brightness.
+    if((x1-x0)*100<w*55 || (y1-y0)*100<h*55) return full;
+    if(x0==0 && y0==0 && x1==w && y1==h) return full;
+
+    int interiorMax=0;
+    for(int y=y0;y<y1;y+=std::max(1,(y1-y0)/16)){
+        const uint8_t* row=rgba+size_t(y)*size_t(w)*4;
+        for(int x=x0;x<x1;x+=std::max(1,(x1-x0)/16)){
+            const uint8_t* q=row+size_t(x)*4;
+            interiorMax=std::max(interiorMax,std::max(int(q[0]),std::max(int(q[1]),int(q[2]))));
+        }
+    }
+    if(interiorMax<kSignalRgbThresh) return full;
+
+    ActiveFrameRect out{x0,y0,x1,y1,(y0>0||y1<h),(x0>0||x1<w)};
+    return out;
+}
+
 // Work in normalized inverse depth. The two eyes share a single surface,
 // so their displacements remain equal and opposite at every output pixel.
 struct Disparity {
@@ -379,7 +501,7 @@ struct Disparity {
         for(int y=0;y<height;y+=2){
             for(int x=x0;x<x1;x+=2){
                 const float d=surf[size_t(y)*size_t(width)+size_t(x)];
-                const float dispPct=2.f*shift*(d-.5f-convBase)*100.f;
+                const float dispPct=2.f*shift*comfortableDisparityOffset(d-.5f-convBase,shift)*100.f;
                 if(!std::isfinite(dispPct)) continue;
                 // Range [-10%, +10%] covers the full +/-9% halfLimit without bin[511] clipping.
                 const int idx=int(std::clamp(std::floor((dispPct+10.f)*(512.f/20.f)),0.f,511.f));
