@@ -113,8 +113,9 @@ inline ActiveFrameRect detectActiveFrameRGBA(const uint8_t* rgba,int w,int h){
     while(y0<maxCropY && isBlackRow(y0)) ++y0;
     int y1=h;
     while(y1>h-maxCropY && y1>y0+1 && isBlackRow(y1-1)) --y1;
-    if(y0<kMinBarPx) y0=0;
-    if(h-y1<kMinBarPx) y1=h;
+    // Require both top & bottom black bars so a dark night sky or dark floor
+    // in a full-frame 16:9 shot is never falsely cropped as letterbox.
+    if(y0<kMinBarPx || (h-y1)<kMinBarPx){ y0=0; y1=h; }
 
     auto isBlackCol=[&](int x)->bool{
         int total=0,nonBlack=0;
@@ -131,8 +132,9 @@ inline ActiveFrameRect detectActiveFrameRGBA(const uint8_t* rgba,int w,int h){
     while(x0<maxCropX && isBlackCol(x0)) ++x0;
     int x1=w;
     while(x1>w-maxCropX && x1>x0+1 && isBlackCol(x1-1)) --x1;
-    if(x0<kMinBarPx) x0=0;
-    if(w-x1<kMinBarPx) x1=w;
+    // Require both left & right black bars so a dark shadow on one edge
+    // is never falsely cropped as pillarbox.
+    if(x0<kMinBarPx || (w-x1)<kMinBarPx){ x0=0; x1=w; }
 
     // Require minimum active area (>=55% width and height) and real interior brightness.
     if((x1-x0)*100<w*55 || (y1-y0)*100<h*55) return full;

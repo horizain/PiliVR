@@ -313,11 +313,12 @@ struct Zip {
         // so moving foreground edges are not double-blended or smeared.
         for(int y=0;y<h;y++){
             const int row=y*w;
-            const bool yBar=hasBars&&(y<active.y0||y>=active.y1);
+            const int cy=hasBars?std::clamp(y,active.y0,active.y1-1):y;
+            const int cRow=cy*w;
             for(int x=0;x<w;x++){
                 const int i=row+x;
-                const bool inBar=yBar||(hasBars&&(x<active.x0||x>=active.x1));
-                smooth[i]=inBar?0.f:std::clamp((raw[i]-start)*inv,0.f,1.f);
+                const int cx=hasBars?std::clamp(x,active.x0,active.x1-1):x;
+                smooth[i]=std::clamp((raw[cRow+cx]-start)*inv,0.f,1.f);
                 lastLuma[i]=luma709(&rgba[i*4]);
             }
         }
@@ -670,31 +671,36 @@ void main(){
     float normSlope=disoccSlope/max(lipSpan,0.02);
     float disoccW=smoothstep(0.30,0.65,normSlope);
     float rampPos=clamp((dFgSide-finalD)/max(disoccSlope,0.001),0.0,1.0);
-    float fillAlpha=disoccW*smoothstep(0.15,0.55,rampPos);
+    float bgRoom=(bgDir<0.0)?clampedX:(1.0-clampedX);
+    float borderSafe=smoothstep(probeStep*1.5,probeStep*3.5,bgRoom);
+    float fillAlpha=disoccW*smoothstep(0.15,0.55,rampPos)*borderSafe;
     if(fillAlpha>0.002){
         vec3 bgSum=vec3(0.0);
         float bgW=0.0;
         float bgStep=max(dTex.x*2.2,absOff*0.16);
         for(int k=1;k<=3;k++){
-            float xk=clamp(clampedX+bgDir*(probeStep*0.85+float(k)*bgStep),0.0,1.0);
-            float dk=texture(depthMap,vec2(xk,y)).r;
+            float xkRaw=clampedX+bgDir*(probeStep*0.85+float(k)*bgStep);
+            if(xkRaw<0.0||xkRaw>1.0) continue;
+            float dk=texture(depthMap,vec2(xkRaw,y)).r;
             float wLayer=1.0-smoothstep(0.015,0.050,dk-dBgSide);
-            float dkNext=texture(depthMap,vec2(clamp(xk+bgDir*dTex.x*1.5,0.0,1.0),y)).r;
+            float dkNext=texture(depthMap,vec2(clamp(xkRaw+bgDir*dTex.x*1.5,0.0,1.0),y)).r;
             float wFlat=1.0-smoothstep(0.015,0.045,abs(dkNext-dk));
             float w=wLayer*(0.35+0.65*wFlat)/float(k);
             if(w>0.001){
-                bgSum+=texture(movie,vec2(xk,y)).rgb*w;
+                bgSum+=texture(movie,vec2(xkRaw,y)).rgb*w;
                 bgW+=w;
             }
         }
-        float xVert=clamp(clampedX+bgDir*(probeStep+bgStep*1.5),0.0,1.0);
-        for(int dv=-1;dv<=1;dv+=2){
-            float yv=clamp(y+float(dv)*dTex.y*1.5,0.0,1.0);
-            float dvDepth=texture(depthMap,vec2(xVert,yv)).r;
-            float wV=(1.0-smoothstep(0.015,0.045,abs(dvDepth-dBgSide)))*0.30;
-            if(wV>0.001){
-                bgSum+=texture(movie,vec2(xVert,yv)).rgb*wV;
-                bgW+=wV;
+        float xVertRaw=clampedX+bgDir*(probeStep+bgStep*1.5);
+        if(xVertRaw>=0.0&&xVertRaw<=1.0){
+            for(int dv=-1;dv<=1;dv+=2){
+                float yv=clamp(y+float(dv)*dTex.y*1.5,0.0,1.0);
+                float dvDepth=texture(depthMap,vec2(xVertRaw,yv)).r;
+                float wV=(1.0-smoothstep(0.015,0.045,abs(dvDepth-dBgSide)))*0.30;
+                if(wV>0.001){
+                    bgSum+=texture(movie,vec2(xVertRaw,yv)).rgb*wV;
+                    bgW+=wV;
+                }
             }
         }
         if(bgW>0.05){
@@ -878,31 +884,38 @@ void main(){
     float normSlope=disoccSlope/max(lipSpan,0.02);
     float disoccW=smoothstep(0.30,0.65,normSlope);
     float rampPos=clamp((dFgSide-finalD)/max(disoccSlope,0.001),0.0,1.0);
-    float fillAlpha=disoccW*smoothstep(0.15,0.55,rampPos);
+    float bgRoom=(bgDir<0.0)?cx:(1.0-cx);
+    float borderSafe=smoothstep(probeStep*1.5,probeStep*3.5,bgRoom);
+    float fillAlpha=disoccW*smoothstep(0.15,0.55,rampPos)*borderSafe;
     if(fillAlpha>0.002){
+        vec2 bgDelta=(mid==0)?vec2(0.0):midDelta(vec2(xBgProbe,p.y));
+        float bgWb=(mid==0)?0.0:flowBlendWeight(vec2(xBgProbe,p.y),bgDelta);
         vec3 bgSum=vec3(0.0);
         float bgW=0.0;
         float bgStep=max(dTex.x*2.2,absOff*0.16);
         for(int k=1;k<=3;k++){
-            float xk=clamp(cx+bgDir*(probeStep*0.85+float(k)*bgStep),0.0,1.0);
-            float dk=midDepth(vec2(xk,p.y),deltaWarp,wbWarp);
+            float xkRaw=cx+bgDir*(probeStep*0.85+float(k)*bgStep);
+            if(xkRaw<0.0||xkRaw>1.0) continue;
+            float dk=midDepth(vec2(xkRaw,p.y),bgDelta,bgWb);
             float wLayer=1.0-smoothstep(0.015,0.050,dk-dBgSide);
-            float dkNext=midDepth(vec2(clamp(xk+bgDir*dTex.x*1.5,0.0,1.0),p.y),deltaWarp,wbWarp);
+            float dkNext=midDepth(vec2(clamp(xkRaw+bgDir*dTex.x*1.5,0.0,1.0),p.y),bgDelta,bgWb);
             float wFlat=1.0-smoothstep(0.015,0.045,abs(dkNext-dk));
             float w=wLayer*(0.35+0.65*wFlat)/float(k);
             if(w>0.001){
-                bgSum+=midRgb(vec2(xk,p.y),deltaWarp,wbWarp)*w;
+                bgSum+=midRgb(vec2(xkRaw,p.y),bgDelta,bgWb)*w;
                 bgW+=w;
             }
         }
-        float xVert=clamp(cx+bgDir*(probeStep+bgStep*1.5),0.0,1.0);
-        for(int dv=-1;dv<=1;dv+=2){
-            float yv=clamp(p.y+float(dv)*dTex.y*1.5,0.0,1.0);
-            float dvDepth=midDepth(vec2(xVert,yv),deltaWarp,wbWarp);
-            float wV=(1.0-smoothstep(0.015,0.045,abs(dvDepth-dBgSide)))*0.30;
-            if(wV>0.001){
-                bgSum+=midRgb(vec2(xVert,yv),deltaWarp,wbWarp)*wV;
-                bgW+=wV;
+        float xVertRaw=cx+bgDir*(probeStep+bgStep*1.5);
+        if(xVertRaw>=0.0&&xVertRaw<=1.0){
+            for(int dv=-1;dv<=1;dv+=2){
+                float yv=clamp(p.y+float(dv)*dTex.y*1.5,0.0,1.0);
+                float dvDepth=midDepth(vec2(xVertRaw,yv),bgDelta,bgWb);
+                float wV=(1.0-smoothstep(0.015,0.045,abs(dvDepth-dBgSide)))*0.30;
+                if(wV>0.001){
+                    bgSum+=midRgb(vec2(xVertRaw,yv),bgDelta,bgWb)*wV;
+                    bgW+=wV;
+                }
             }
         }
         if(bgW>0.05){

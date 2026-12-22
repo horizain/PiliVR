@@ -91,6 +91,18 @@ int main() {
         const ActiveFrameRect black = detectActiveFrameRGBA(rgba.data(), W, H);
         assert(!black.hasLetterbox && !black.hasPillarbox);
         assert(black.x0 == 0 && black.y0 == 0 && black.x1 == W && black.y1 == H);
+
+        // One-sided dark night sky (top 36 rows black, bottom bright street): must NOT crop!
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                uint8_t* p = &rgba[(y * W + x) * 4];
+                const uint8_t v = (y < 36) ? 10 : 120;
+                p[0] = v; p[1] = v; p[2] = v; p[3] = 255;
+            }
+        }
+        const ActiveFrameRect nightSky = detectActiveFrameRGBA(rgba.data(), W, H);
+        assert(!nightSky.hasLetterbox && !nightSky.hasPillarbox);
+        assert(nightSky.y0 == 0 && nightSky.y1 == H);
         std::cout << "PASS [1] detectActiveFrameRGBA: letterbox, pillarbox, dark scene, fade-to-black\n";
     }
 
@@ -222,7 +234,9 @@ int main() {
             const float normSlope = disoccSlope / std::max(lipSpan, 0.02f);
             const float disoccW = smoothstepf(0.30f, 0.65f, normSlope);
             const float rampPos = std::clamp((dFgSide - d) / std::max(disoccSlope, 0.001f), 0.f, 1.f);
-            const float fillAlpha = disoccW * smoothstepf(0.15f, 0.55f, rampPos);
+            const float bgRoom = (bgDir < 0.f) ? clampedX : (1.f - clampedX);
+            const float borderSafe = smoothstepf(probeStep * 1.5f, probeStep * 3.5f, bgRoom);
+            const float fillAlpha = disoccW * smoothstepf(0.15f, 0.55f, rampPos) * borderSafe;
             outDisoccSlope = disoccSlope;
             outFillAlpha = fillAlpha;
 
@@ -260,6 +274,12 @@ int main() {
         float alphaCenter = -1.f, slopeCenter = 0.f;
         const Vec3 colCenter = evalPixel(0.50f, 0, alphaCenter, slopeCenter);
         assert(alphaCenter == 0.f && colCenter.r > 0.90f && colCenter.b < 0.12f);
+
+        // Outer screen borders (Lipschitz border cone): borderSafe suppresses false border smearing
+        float alphaBorderL = -1.f, slopeBorderL = 0.f, alphaBorderR = -1.f, slopeBorderR = 0.f;
+        evalPixel(0.003f, 0, alphaBorderL, slopeBorderL);
+        evalPixel(0.997f, 1, alphaBorderR, slopeBorderR);
+        assert(alphaBorderL == 0.f && alphaBorderR == 0.f);
 
         // Scan across left edge (disocclusion for eye=0, occlusion for eye=1)
         int disoccHitsL = 0, occHitsR = 0;
@@ -305,6 +325,8 @@ int main() {
                  "clamp(dSharp-bestD,-0.014,0.014)",
                  "smoothstep(0.30,0.65,normSlope)",
                  "smoothstep(0.15,0.55,rampPos)",
+                 "float borderSafe=smoothstep(probeStep*1.5,probeStep*3.5,bgRoom);",
+                 "if(xkRaw<0.0||xkRaw>1.0) continue;",
                  "float fwMargin=absOff*max(0.0,finalDisp);",
                  "float edgeMask=1.0-smoothstep(0.0,0.008,max(outside,fwExcess));"}) {
             assert(sStereo.find(token) != std::string::npos);
@@ -322,6 +344,7 @@ int main() {
             }
             assert(brace == 0 && paren == 0);
         };
+        assert(sInter.find("vec2 bgDelta=(mid==0)?vec2(0.0):midDelta(vec2(xBgProbe,p.y));") != std::string::npos);
         checkBalanced(sStereo);
         checkBalanced(sInter);
         std::cout << "PASS [6] stereo2d & intermediate shader parity + balanced GLSL structure\n";
