@@ -93,6 +93,7 @@ struct Zip {
     bool usingQnn=false;
     bool isDa2=false;
     pilivr::TemporalDepthStabilizer stabilizer;
+    pilivr::TemporalFrameParams lastTempParams{};
     GLuint small=0,depth=0;
     std::vector<uint8_t> rgba;
     std::vector<float> smooth,lastLuma,previousDepth,previousLuma,motFwdF,motRevF;
@@ -223,7 +224,7 @@ struct Zip {
             }
         }
     }
-    bool infer(bool useMotionPrior=false,bool externalCut=false) {
+    bool infer(bool useMotionPrior=false,bool externalCut=false,bool skipCpuTemporal=false) {
         if(history){previousDepth=smooth;previousLuma=lastLuma;}
         ncnn::Mat output;
         const float* raw=nullptr;
@@ -299,13 +300,21 @@ struct Zip {
         }
         bool finalCut=sceneCut;
         if(!useMotionPrior){
-            const auto tst=stabilizer.processRGBA(smooth.data(),rgba.data(),sceneCut);
-            finalCut=tst.sceneCut;
+            if(skipCpuTemporal){
+                lastTempParams=stabilizer.estimateParamsRGBA(smooth.data(),rgba.data(),sceneCut);
+                finalCut=lastTempParams.sceneCut;
+            }else{
+                lastTempParams=pilivr::TemporalFrameParams{};
+                const auto tst=stabilizer.processRGBA(smooth.data(),rgba.data(),sceneCut);
+                finalCut=tst.sceneCut;
+            }
+        }else{
+            lastTempParams=pilivr::TemporalFrameParams{};
         }
         history=true;
         return finalCut;
     }
-    void flat(){std::fill(smooth.begin(),smooth.end(),.5f);history=false;loState=hiState=0.f;convState=0.080f;sceneScale=1.f;stabilizer.reset();}
+    void flat(){std::fill(smooth.begin(),smooth.end(),.5f);history=false;loState=hiState=0.f;convState=0.080f;sceneScale=1.f;stabilizer.reset();lastTempParams=pilivr::TemporalFrameParams{};}
 };
 
 struct Movie {
@@ -928,8 +937,9 @@ void main(){
         cut=pending.temporalCandidate&&motionCut(pending.motionForward,pending.motionReverse);
         if(cut) zip.history=false;
         const bool useMotion=pending.temporalCandidate&&!cut;
+        const bool gpuTemporal=!useMotion && disparityGpu.init();
         const auto tNcnn=Clock::now();
-        const bool inferCut=zip.infer(useMotion,cut);
+        const bool inferCut=zip.infer(useMotion,cut,gpuTemporal);
         if(inferCut) cut=true;
         ncnnMs=millis(tNcnn);
         motionMs=0;
@@ -940,7 +950,13 @@ void main(){
         }
         const auto tDisp=Clock::now();
         const float effectiveShift=shift*zip.sceneScale;
-        if(!disparityGpu.run(zip.smooth.data(),zip.small,zip.depth,zip.w,zip.h,effectiveShift,aspect)){
+        const bool runGpuTemp=gpuTemporal && zip.lastTempParams.enabled;
+        if(!runGpuTemp) disparityGpu.resetTemporal();
+        if(!disparityGpu.run(zip.smooth.data(),zip.small,zip.depth,zip.w,zip.h,effectiveShift,aspect,
+                             runGpuTemp ? &zip.lastTempParams : nullptr)){
+            if(runGpuTemp){
+                zip.stabilizer.processRGBA(zip.smooth.data(),zip.rgba.data(),cut);
+            }
             const float* data=disparity.prepare(zip.smooth.data(),zip.w,zip.h,effectiveShift,aspect,1.f,zip.rgba.data());
             glBindTexture(GL_TEXTURE_2D,zip.depth);
             glTexSubImage2D(GL_TEXTURE_2D,0,0,0,zip.w,zip.h,GL_RED,GL_FLOAT,data);
@@ -1149,11 +1165,9 @@ void main(){
                     motionReadback.cancel(pending.motionToken[1]);
                     pending.clear();
                 }
-                if(z320) z320->history=false;
-                if(z384) z384->history=false;
-                if(z512) z512->history=false;
-                if(z640) z640->history=false;
-                if(z768) z768->history=false;
+                auto resetZip=[](std::unique_ptr<Zip>& z){ if(z){ z->history=false; z->stabilizer.reset(); z->lastTempParams=pilivr::TemporalFrameParams{}; } };
+                resetZip(z320); resetZip(z384); resetZip(z512); resetZip(z640); resetZip(z644); resetZip(z768);
+                disparityGpu.resetTemporal();
                 frames=inferred=skips=pboMiss=0;inferTotal=ncnnTotal=motionTotal=dispTotal=work=maxMs=0;stats=Clock::now();
                 fpsRealCnt=fpsOutCnt=0;fpsWin=Clock::now();
                 havePrevious=false;previousIndex=-1;sourcePeriod=0;app.outputPeriodNs=0;
@@ -1291,6 +1305,8 @@ void main(){
                 if(sourcePeriod>0&&delta>std::max<int64_t>(sourcePeriod*3/2,1)){
                     temporalCandidate=false;
                     zip.history=false;
+                    zip.stabilizer.reset();
+                    disparityGpu.resetTemporal();
                 }else{
                     copyLuma(rgb[cur],lum[cur]);
                     estimate(lum[previousIndex],lum[cur],motionMap[0]);

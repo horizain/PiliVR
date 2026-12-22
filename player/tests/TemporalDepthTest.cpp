@@ -289,7 +289,116 @@ int main() { std::setvbuf(stdout, nullptr, _IONBF, 0);
         assert(uncovered < 0.28f); // immediately collapsed toward background, no ghost!
     }
 
-    // 9. Throughput benchmark @ DA2 unified tiers (322x182, 518x294, 644x364) with RGBA.
+    // 9. Fast horizontal Camera Pan protection (softens panScale, avoids full-screen smear).
+    {
+        const int W = 96, H = 54;
+        const size_t N = static_cast<size_t>(W * H);
+        auto renderPanFrame = [&](int shiftX, std::vector<float>& d, std::vector<uint8_t>& rgba) {
+            d.assign(N, 0.25f);
+            rgba.assign(N * 4, 255);
+            for (int y = 0; y < H; ++y) {
+                for (int x = 0; x < W; ++x) {
+                    const int wx = (x + shiftX + W * 4) % W;
+                    const size_t i = static_cast<size_t>(y * W + x);
+                    // Vertical stripes with moderate contrast so pan moves ~55% of pixels
+                    // without triggering a hard scene cut (sceneCutFrac=0.58).
+                    const bool pillar = ((wx / 8) % 2 == 0) && (x < (W * 9) / 10);
+                    const uint8_t v = pillar ? 155 : 115;
+                    rgba[i * 4 + 0] = v;
+                    rgba[i * 4 + 1] = v;
+                    rgba[i * 4 + 2] = v;
+                    d[i] = pillar ? 0.78f : 0.28f;
+                }
+            }
+        };
+        std::vector<float> d0, d1;
+        std::vector<uint8_t> rgba0, rgba1;
+        renderPanFrame(0, d0, rgba0);
+        renderPanFrame(4, d1, rgba1); // 4px horizontal pan shifts pillar edges across ~50% of frame
+
+        pilivr::TemporalDepthStabilizer stab(W, H, pilivr::TemporalDepthConfig::forViTW8A8());
+        stab.processRGBA(d0.data(), rgba0.data(), false);
+        const auto st = stab.processRGBA(d1.data(), rgba1.data(), false);
+
+        // Also check estimateParamsRGBA panScale on the same pan transition.
+        pilivr::TemporalDepthStabilizer stabGpu(W, H, pilivr::TemporalDepthConfig::forViTW8A8());
+        std::vector<float> g0, g1;
+        std::vector<uint8_t> gr0, gr1;
+        renderPanFrame(0, g0, gr0);
+        renderPanFrame(4, g1, gr1);
+        stabGpu.estimateParamsRGBA(g0.data(), gr0.data(), false);
+        const auto params = stabGpu.estimateParamsRGBA(g1.data(), gr1.data(), false);
+
+        std::printf("[Test 9] Camera Pan protection: cut=%d globalMotion=%.3f panScale=%.3f (st.panScale=%.3f)\n",
+                    params.sceneCut ? 1 : 0, params.globalMotion, params.panScale, st.panScale);
+        assert(!params.sceneCut);
+        assert(params.globalMotion > 0.35f);
+        assert(params.panScale < 0.85f);
+        assert(st.panScale < 0.85f);
+    }
+
+    // 10. Dark Fade-out / Fade-in immunity (gradual uniform ramp must NOT trigger false scene cut).
+    {
+        const int W = 64, H = 36;
+        const size_t N = static_cast<size_t>(W * H);
+        pilivr::TemporalDepthStabilizer stab(W, H, pilivr::TemporalDepthConfig::forViTW8A8());
+        std::vector<float> baseD(N);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                baseD[static_cast<size_t>(y * W + x)] = 0.25f + 0.50f * (static_cast<float>(x) / W);
+            }
+        }
+        int falseCuts = 0;
+        // Fade out from 0.65 -> 0.15, then fade back in 0.15 -> 0.65
+        for (int step = 0; step < 20; ++step) {
+            const float luma = (step <= 10) ? (0.65f - 0.05f * step) : (0.15f + 0.05f * (step - 10));
+            const uint8_t v = static_cast<uint8_t>(std::clamp(luma * 255.f, 0.f, 255.f));
+            std::vector<uint8_t> rgba(N * 4, 255);
+            for (size_t i = 0; i < N; ++i) {
+                rgba[i * 4 + 0] = v;
+                rgba[i * 4 + 1] = v;
+                rgba[i * 4 + 2] = v;
+            }
+            std::vector<float> d = baseD;
+            const auto st = stab.processRGBA(d.data(), rgba.data(), false);
+            if (step > 0 && st.sceneCut) ++falseCuts;
+        }
+        std::printf("[Test 10] Dark Fade-out/Fade-in immunity (20f): falseCuts=%d\n", falseCuts);
+        assert(falseCuts == 0);
+    }
+
+    // 11. Hybrid GPU path estimateParamsRGBA() affine recovery + cut parity.
+    {
+        const int W = 128, H = 72;
+        const size_t N = static_cast<size_t>(W * H);
+        std::vector<float> d0(N), d1(N);
+        std::vector<uint8_t> rgba(N * 4, 255);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const size_t i = static_cast<size_t>(y * W + x);
+                d0[i] = 0.20f + 0.60f * (static_cast<float>(x) / W);
+                // Simulate DA2 breathing: d1 = (d0 - 0.05) / 1.10 -> inverse affine should recover a≈1.10, b≈0.05
+                d1[i] = std::clamp((d0[i] - 0.05f) / 1.10f, 0.f, 1.f);
+                const uint8_t v = static_cast<uint8_t>(60 + (y * 150) / H);
+                rgba[i * 4 + 0] = v;
+                rgba[i * 4 + 1] = v;
+                rgba[i * 4 + 2] = v;
+            }
+        }
+        pilivr::TemporalDepthStabilizer stab(W, H, pilivr::TemporalDepthConfig::forViTW8A8());
+        const auto p0 = stab.estimateParamsRGBA(d0.data(), rgba.data(), false);
+        assert(p0.enabled && p0.reset);
+        const auto p1 = stab.estimateParamsRGBA(d1.data(), rgba.data(), false);
+        std::printf("[Test 11] estimateParamsRGBA affine recovery: a=%.4f (target 1.100) b=%.4f (target 0.050) applied=%d cut=%d\n",
+                    p1.affineScale, p1.affineShift, p1.affineApplied ? 1 : 0, p1.sceneCut ? 1 : 0);
+        assert(p1.enabled && !p1.reset && !p1.sceneCut);
+        assert(p1.affineApplied);
+        assert(std::abs(p1.affineScale - 1.10f) < 0.03f);
+        assert(std::abs(p1.affineShift - 0.05f) < 0.03f);
+    }
+
+    // 12. Throughput benchmark @ DA2 unified tiers (322x182, 518x294, 644x364):
+    //     full CPU processRGBA vs GPU-offloaded estimateParamsRGBA (< 0.10 ms CPU).
     for (auto res : {std::pair<int, int>{322, 182}, std::pair<int, int>{518, 294}, std::pair<int, int>{644, 364}}) {
         const int W = res.first, H = res.second;
         const size_t N = static_cast<size_t>(W * H);
@@ -310,9 +419,21 @@ int main() { std::setvbuf(stdout, nullptr, _IONBF, 0);
         }
         const auto t1 = std::chrono::steady_clock::now();
         const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
-        std::printf("[Bench] DA2 %dx%d processRGBA: %.3f ms/frame (host CPU -O2)\n", W, H, ms);
+
+        pilivr::TemporalDepthStabilizer stabGpu(W, H, pilivr::TemporalDepthConfig::forViTW8A8());
+        stabGpu.estimateParamsRGBA(d.data(), rgba.data(), false);
+        const auto g0 = std::chrono::steady_clock::now();
+        for (int k = 0; k < iters * 5; ++k) {
+            volatile auto p = stabGpu.estimateParamsRGBA(d.data(), rgba.data(), false);
+            (void)p;
+        }
+        const auto g1 = std::chrono::steady_clock::now();
+        const double estMs = std::chrono::duration<double, std::milli>(g1 - g0).count() / (iters * 5);
+        std::printf("[Bench] DA2 %dx%d processRGBA=%.3f ms vs estimateParamsRGBA=%.4f ms (%.1fx CPU speedup)\n",
+                    W, H, ms, estMs, ms / std::max(1e-6, estMs));
+        assert(estMs < 0.10);
     }
 
-    std::printf("ALL 9 TEMPORAL DEPTH ANTI-FLICKER & ZERO-GHOSTING TESTS PASSED\n");
+    std::printf("ALL 12 TEMPORAL DEPTH ANTI-FLICKER & GPU-HYBRID TESTS PASSED\n");
     return 0;
 }

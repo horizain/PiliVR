@@ -1,6 +1,7 @@
 #pragma once
 #include "common.h"
 #include "disparity.h"
+#include "temporal_depth.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -16,6 +17,10 @@ struct DisparityGpu {
     bool ok=false;
     int allocW=0,allocH=0;
 
+    struct ProgLoc {
+        GLint uW=-1, uH=-1, uGuide=-1, uExtra1=-1, uExtra2=-1;
+    };
+    GLuint pTemporal=0;
     GLuint pDespike=0;
     GLuint pGuidedInit=0;
     GLuint pBoxR2H4=0,pBoxR2V4=0;
@@ -25,6 +30,19 @@ struct DisparityGpu {
     GLuint pBox7H=0,pBox7V=0;
     GLuint pReliefRemap=0;
     GLuint pLipH=0,pLipV=0;
+
+    ProgLoc lDespike, lGuidedInit, lBoxR2H4, lBoxR2V4, lGuidedAB, lBoxR2H2, lBoxR2V2;
+    ProgLoc lChromaDist, lChromaBlend, lChromaBilat, lBox7H, lBox7V, lReliefRemap, lLipH, lLipV;
+    struct TempLoc {
+        GLint uW=-1, uH=-1, uGuide=-1, uReset=-1;
+        GLint uAffine=-1, uPhoto=-1, uStiff=-1, uDisocc=-1, uPersist=-1;
+    } lTemp;
+
+    // Ping-pong temporal state SSBOs (vec4: prevDepth, prevY, prevCb, prevCr)
+    GLuint bTempState[2]{};
+    GLuint bTempPersist=0, bTempOut=0;
+    int tempSlot=0;
+    bool tempHasHistory=false;
 
     // Ring-buffered staging SSBOs prevent implicit GLES CPU stalls while Adreno
     // finishes the previous frame's compute & PBO texture upload.
@@ -457,10 +475,163 @@ void main(){
 }
 )glsl","lipV");
 
-        ok = pDespike && pGuidedInit && pBoxR2H4 && pBoxR2V4 && pGuidedAB
+        // 0. Temporal anti-flicker & zero-ghosting compute pass (Stage 3-4 on GPU)
+        pTemporal=compileCompute(R"glsl(#version 310 es
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+layout(std430,binding=0) readonly buffer InRaw { float rawD[]; };
+layout(std430,binding=1) readonly buffer InPrev { vec4 prevState[]; };
+layout(std430,binding=2) writeonly buffer OutCur { vec4 curState[]; };
+layout(std430,binding=3) buffer PersistBuf { float persistBuf[]; };
+layout(std430,binding=4) writeonly buffer OutStab { float stabD[]; };
+uniform sampler2D uGuide;
+uniform int uW, uH, uReset;
+// uAffine:  (affineScale, affineShift, expShift, panScale)
+// uPhoto:   (lumaStaticTol, invLumaRange, chromaWeight, invDarkRef)
+// uStiff:   (baseKeep, flatKeep, deadband, flatDeadband)
+// uDisocc:  (disoccDepthDrop, disoccEdgeGrad, disoccKeepScale, invFlatRef)
+// uPersist: (persistGain, persistDecay, persistRelease, staticMaxStep)
+uniform vec4 uAffine, uPhoto, uStiff, uDisocc, uPersist;
+
+void main(){
+    int x=int(gl_GlobalInvocationID.x);
+    int y=int(gl_GlobalInvocationID.y);
+    if(x>=uW||y>=uH) return;
+    int i=y*uW+x;
+
+    vec3 rgb=texelFetch(uGuide,ivec2(x,y),0).rgb;
+    float cy=dot(rgb,vec3(0.2126,0.7152,0.0722));
+    float cb=rgb.b-cy;
+    float cr=rgb.r-cy;
+    float dRaw=clamp(rawD[i],0.0,1.0);
+
+    if(uReset!=0){
+        curState[i]=vec4(dRaw,cy,cb,cr);
+        persistBuf[i]=0.0;
+        stabD[i]=dRaw;
+        return;
+    }
+
+    vec4 ps=prevState[i];
+    float dPrev=ps.x;
+    float py=ps.y;
+    float pcb=ps.z;
+    float pcr=ps.w;
+
+    float ady=abs((cy-py)-uAffine.z);
+    float dc=max(abs(cb-pcb),abs(cr-pcr));
+    float photoDiff=max(ady,uPhoto.z*dc);
+
+    float tMot=clamp((photoDiff-uPhoto.x)*uPhoto.y,0.0,1.0);
+    float photoConf=1.0-tMot*tMot*(3.0-2.0*tMot);
+
+    // Local luminance gradient for weak-texture detection
+    vec3 rgbL=texelFetch(uGuide,ivec2(max(x-1,0),y),0).rgb;
+    vec3 rgbU=texelFetch(uGuide,ivec2(x,max(y-1,0)),0).rgb;
+    float yL=dot(rgbL,vec3(0.2126,0.7152,0.0722));
+    float yU=dot(rgbU,vec3(0.2126,0.7152,0.0722));
+    float grad=max(abs(cy-yL),abs(cy-yU));
+
+    float darkW=clamp(1.0-cy*uPhoto.w,0.0,1.0);
+    float flatW=clamp(1.0-grad*uDisocc.w,0.0,1.0);
+    float fragile=max(flatW,darkW*0.85);
+
+    float dAligned=clamp(uAffine.x*dRaw+uAffine.y,0.0,1.0);
+    float delta=dAligned-dPrev;
+    float absDelta=abs(delta);
+
+    // Asymmetric disocclusion release on retreating foreground silhouettes
+    bool isDisocc=false;
+    if(delta < -uDisocc.x){
+        int xL=max(x-1,0), xR=min(x+1,uW-1);
+        int yU2=max(y-1,0), yD2=min(y+1,uH-1);
+        float pGrad=max(
+            max(abs(dPrev-prevState[y*uW+xL].x), abs(dPrev-prevState[y*uW+xR].x)),
+            max(abs(dPrev-prevState[yU2*uW+x].x), abs(dPrev-prevState[yD2*uW+x].x)));
+        if(photoDiff > uPhoto.x*0.55 || pGrad > uDisocc.y){
+            isDisocc=true;
+        }
+    }
+
+    float pState=persistBuf[i];
+    if(isDisocc){
+        pState=-1.0;
+    }else if(absDelta > 0.014){
+        float dir=(delta>0.0)?1.0:-1.0;
+        if(dir*pState >= 0.0){
+            pState=clamp(pState+dir*uPersist.x,-1.0,1.0);
+        }else{
+            pState*=(1.0-uPersist.y);
+        }
+    }else{
+        pState*=(1.0-uPersist.y*0.5);
+    }
+    persistBuf[i]=pState;
+    float persistMag=abs(pState);
+
+    float panScale=uAffine.w;
+    float db=isDisocc ? 0.0 : (uStiff.z+fragile*(uStiff.w-uStiff.z))*photoConf*panScale;
+    float effDelta=delta;
+    if(db > 1e-6 && absDelta < db){
+        float u=absDelta/db;
+        effDelta=delta*(u*u);
+    }
+
+    if(!isDisocc && photoConf > 0.85 && panScale > 0.85 && persistMag < 0.70 && uPersist.w > 0.0){
+        float maxS=uPersist.w*(1.0+0.5*persistMag);
+        effDelta=clamp(effDelta,-maxS,maxS);
+    }
+
+    float targetKeep=uStiff.x+fragile*(uStiff.y-uStiff.x);
+    float releaseFactor=1.0-uPersist.z*persistMag*persistMag;
+    float keep=clamp(targetKeep*photoConf*releaseFactor*panScale,0.0,0.97);
+    if(isDisocc) keep*=uDisocc.z;
+
+    float outD=clamp(dPrev+(1.0-keep)*effDelta,0.0,1.0);
+    curState[i]=vec4(outD,cy,cb,cr);
+    stabD[i]=outD;
+}
+)glsl","temporal");
+
+        ok = pTemporal && pDespike && pGuidedInit && pBoxR2H4 && pBoxR2V4 && pGuidedAB
           && pBoxR2H2 && pBoxR2V2 && pChromaDist && pChromaBlend && pChromaBilat
           && pBox7H && pBox7V && pReliefRemap && pLipH && pLipV;
-        LOGI("DisparityGpu init %s (GLES %d.%d)",ok?"OK":"FAILED",maj,min);
+        if(ok){
+            auto cacheLoc=[](GLuint p,const char* e1=nullptr,const char* e2=nullptr){
+                ProgLoc l;
+                l.uW=glGetUniformLocation(p,"uW");
+                l.uH=glGetUniformLocation(p,"uH");
+                l.uGuide=glGetUniformLocation(p,"uGuide");
+                if(e1) l.uExtra1=glGetUniformLocation(p,e1);
+                if(e2) l.uExtra2=glGetUniformLocation(p,e2);
+                return l;
+            };
+            lDespike=cacheLoc(pDespike);
+            lGuidedInit=cacheLoc(pGuidedInit);
+            lBoxR2H4=cacheLoc(pBoxR2H4);
+            lBoxR2V4=cacheLoc(pBoxR2V4);
+            lGuidedAB=cacheLoc(pGuidedAB);
+            lBoxR2H2=cacheLoc(pBoxR2H2);
+            lBoxR2V2=cacheLoc(pBoxR2V2);
+            lChromaDist=cacheLoc(pChromaDist);
+            lChromaBlend=cacheLoc(pChromaBlend);
+            lChromaBilat=cacheLoc(pChromaBilat);
+            lBox7H=cacheLoc(pBox7H);
+            lBox7V=cacheLoc(pBox7V);
+            lReliefRemap=cacheLoc(pReliefRemap,"uHalfLimit");
+            lLipH=cacheLoc(pLipH,"uDx");
+            lLipV=cacheLoc(pLipV,"uDx","uDy");
+
+            lTemp.uW=glGetUniformLocation(pTemporal,"uW");
+            lTemp.uH=glGetUniformLocation(pTemporal,"uH");
+            lTemp.uGuide=glGetUniformLocation(pTemporal,"uGuide");
+            lTemp.uReset=glGetUniformLocation(pTemporal,"uReset");
+            lTemp.uAffine=glGetUniformLocation(pTemporal,"uAffine");
+            lTemp.uPhoto=glGetUniformLocation(pTemporal,"uPhoto");
+            lTemp.uStiff=glGetUniformLocation(pTemporal,"uStiff");
+            lTemp.uDisocc=glGetUniformLocation(pTemporal,"uDisocc");
+            lTemp.uPersist=glGetUniformLocation(pTemporal,"uPersist");
+        }
+        LOGI("DisparityGpu init %s (GLES %d.%d, GPU temporal=ON)",ok?"OK":"FAILED",maj,min);
         return ok;
     }
 
@@ -480,10 +651,18 @@ void main(){
         allocBuf(bV,n*sizeof(float));
         allocBuf(bBoxTmp,n*sizeof(float));
         allocBuf(bUpper,n*sizeof(float));
+        allocBuf(bTempState[0],n*4*sizeof(float));
+        allocBuf(bTempState[1],n*4*sizeof(float));
+        allocBuf(bTempPersist,n*sizeof(float));
+        allocBuf(bTempOut,n*sizeof(float));
+        tempSlot=0; tempHasHistory=false;
         glBindBuffer(GL_SHADER_STORAGE_BUFFER,0);
     }
 
-    bool run(const float* rawDepth,GLuint guideTex,GLuint outDepthTex,int w,int h,float shift,float aspect){
+    void resetTemporal(){ tempHasHistory=false; }
+
+    bool run(const float* rawDepth,GLuint guideTex,GLuint outDepthTex,int w,int h,float shift,float aspect,
+             const pilivr::TemporalFrameParams* temporal=nullptr){
         if(!init()||!rawDepth||w<=0||h<=0||shift<=0.f) return false;
         if(!std::isfinite(aspect)||aspect<=0.f) aspect=float(w)/float(std::max(1,h));
         ensureSize(w,h);
@@ -505,70 +684,103 @@ void main(){
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D,guideTex);
 
-        auto setWH=[&](GLuint p){
+        auto bindProg=[&](GLuint p,const ProgLoc& l){
             glUseProgram(p);
-            glUniform1i(glGetUniformLocation(p,"uW"),w);
-            glUniform1i(glGetUniformLocation(p,"uH"),h);
-        };
-        auto setGuide=[&](GLuint p){
-            glUniform1i(glGetUniformLocation(p,"uGuide"),0);
+            glUniform1i(l.uW,w);
+            glUniform1i(l.uH,h);
+            if(l.uGuide>=0) glUniform1i(l.uGuide,0);
         };
 
+        // 0. Optional GPU Temporal Stabilizer (chroma-aware + disocclusion release)
+        GLuint despikeSrc = bRaw;
+        if(temporal && temporal->enabled){
+            const auto& c = temporal->cfg;
+            const int doReset = (temporal->reset || !tempHasHistory) ? 1 : 0;
+            const int prevIdx = tempSlot;
+            const int curIdx = tempSlot ^ 1;
+            const float invLumaRange = 1.f / std::max(1e-4f, c.lumaMotionTol - c.lumaStaticTol);
+            const float invDarkRef = 1.f / std::max(1e-4f, c.darkLumaRef);
+            const float invFlatRef = 1.f / std::max(1e-4f, c.flatGradRef);
+
+            glUseProgram(pTemporal);
+            glUniform1i(lTemp.uW, w);
+            glUniform1i(lTemp.uH, h);
+            glUniform1i(lTemp.uGuide, 0);
+            glUniform1i(lTemp.uReset, doReset);
+            glUniform4f(lTemp.uAffine, temporal->affineScale, temporal->affineShift, temporal->expShift, temporal->panScale);
+            glUniform4f(lTemp.uPhoto, c.lumaStaticTol, invLumaRange, c.chromaWeight, invDarkRef);
+            glUniform4f(lTemp.uStiff, c.baseKeep, c.flatKeep, c.deadband, c.flatDeadband);
+            glUniform4f(lTemp.uDisocc, c.disoccDepthDrop, c.disoccEdgeGrad, c.disoccKeepScale, invFlatRef);
+            glUniform4f(lTemp.uPersist, c.persistGain, c.persistDecay, c.persistRelease, c.staticMaxStep);
+
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bRaw);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bTempState[prevIdx]);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER,2,bTempState[curIdx]);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER,3,bTempPersist);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER,4,bTempOut);
+            glDispatchCompute(gx,gy,1);
+            glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+
+            tempSlot = curIdx;
+            tempHasHistory = true;
+            despikeSrc = bTempOut;
+        }
+
         // 1. despike3x3
-        setWH(pDespike);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bRaw);
+        bindProg(pDespike,lDespike);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,despikeSrc);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bClean);
         glDispatchCompute(gx,gy,1);
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
         // 2. guidedInit
-        setWH(pGuidedInit); setGuide(pGuidedInit);
+        bindProg(pGuidedInit,lGuidedInit);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bClean);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bVec4);
         glDispatchCompute(gx,gy,1);
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
         // 3. boxMeanR2 (vec4)
-        setWH(pBoxR2H4);
+        bindProg(pBoxR2H4,lBoxR2H4);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bVec4);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bVec4Tmp);
         glDispatchCompute(gx,gy,1);
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
-        setWH(pBoxR2V4);
+        bindProg(pBoxR2V4,lBoxR2V4);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bVec4Tmp);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bVec4);
         glDispatchCompute(gx,gy,1);
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
         // 4. guidedAB
-        setWH(pGuidedAB);
+        bindProg(pGuidedAB,lGuidedAB);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bVec4);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bAB);
         glDispatchCompute(gx,gy,1);
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
         // 5. boxMeanR2 (vec2)
-        setWH(pBoxR2H2);
+        bindProg(pBoxR2H2,lBoxR2H2);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bAB);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bABTmp);
         glDispatchCompute(gx,gy,1);
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
-        setWH(pBoxR2V2);
+        bindProg(pBoxR2V2,lBoxR2V2);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bABTmp);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bAB);
         glDispatchCompute(gx,gy,1);
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
         // 6a. chromaDist
-        setWH(pChromaDist); setGuide(pChromaDist);
+        bindProg(pChromaDist,lChromaDist);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bDRD);
         glDispatchCompute(gx,gy,1);
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
         // 6b. chromaBlend
-        setWH(pChromaBlend); setGuide(pChromaBlend);
+        bindProg(pChromaBlend,lChromaBlend);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bClean);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bAB);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,2,bDRD);
@@ -577,7 +789,7 @@ void main(){
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
         // 6c. chromaBilat -> bClean (reused as refined source)
-        setWH(pChromaBilat);
+        bindProg(pChromaBilat,lChromaBilat);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bV);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bDRD);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,2,bClean);
@@ -585,13 +797,13 @@ void main(){
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
         // 7. boxMean r=7 -> bBoxTmp -> bUpper (mean7)
-        setWH(pBox7H);
+        bindProg(pBox7H,lBox7H);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bClean);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bBoxTmp);
         glDispatchCompute(gx,gy,1);
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
-        setWH(pBox7V);
+        bindProg(pBox7V,lBox7V);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bBoxTmp);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bUpper);
         glDispatchCompute(gx,gy,1);
@@ -602,8 +814,8 @@ void main(){
         const float dy=std::min(.34f,34.f*shift)/(shift*h*aspect);
         const float halfLimit=std::min(.5f,.045f/std::max(shift,1.e-6f));
 
-        setWH(pReliefRemap);
-        glUniform1f(glGetUniformLocation(pReliefRemap,"uHalfLimit"),halfLimit);
+        bindProg(pReliefRemap,lReliefRemap);
+        glUniform1f(lReliefRemap.uExtra1,halfLimit);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bClean);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bUpper);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,2,bV);
@@ -612,17 +824,17 @@ void main(){
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
         // 9a. Lipschitz Horizontal (1 thread per row)
-        setWH(pLipH);
-        glUniform1f(glGetUniformLocation(pLipH,"uDx"),dx);
+        bindProg(pLipH,lLipH);
+        glUniform1f(lLipH.uExtra1,dx);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bV);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bOut);
         glDispatchCompute(gh,1,1);
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
-        // 9b. Lipschitz Vertical + Combine + imageStore to zip.depth (GL_R16F)
-        setWH(pLipV);
-        glUniform1f(glGetUniformLocation(pLipV,"uDx"),dx);
-        glUniform1f(glGetUniformLocation(pLipV,"uDy"),dy);
+        // 9b. Lipschitz Vertical + Combine + PBO -> zip.depth (GL_R16F)
+        bindProg(pLipV,lLipV);
+        glUniform1f(lLipV.uExtra1,dx);
+        glUniform1f(lLipV.uExtra2,dy);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bV);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bOut);
         glDispatchCompute(gw,1,1);
@@ -651,11 +863,14 @@ void main(){
     }
 
     ~DisparityGpu(){
-        GLuint progs[]={pDespike,pGuidedInit,pBoxR2H4,pBoxR2V4,pGuidedAB,pBoxR2H2,pBoxR2V2,
+        GLuint progs[]={pTemporal,pDespike,pGuidedInit,pBoxR2H4,pBoxR2V4,pGuidedAB,pBoxR2H2,pBoxR2V2,
                         pChromaDist,pChromaBlend,pChromaBilat,pBox7H,pBox7V,pReliefRemap,pLipH,pLipV};
         for(GLuint p:progs) if(p) glDeleteProgram(p);
         for(GLuint b:bRawRing) if(b) glDeleteBuffers(1,&b);
         for(GLuint b:bOutRing) if(b) glDeleteBuffers(1,&b);
+        for(GLuint b:bTempState) if(b) glDeleteBuffers(1,&b);
+        if(bTempPersist) glDeleteBuffers(1,&bTempPersist);
+        if(bTempOut) glDeleteBuffers(1,&bTempOut);
         GLuint bufs[]={bClean,bVec4,bVec4Tmp,bAB,bABTmp,bDRD,bV,bBoxTmp,bUpper};
         for(GLuint b:bufs) if(b) glDeleteBuffers(1,&b);
     }
