@@ -861,8 +861,12 @@ float comfortableDisp(float rawOffset,float absOff){
 
 vec2 safeFlow(sampler2D tex,vec2 q){
     vec2 v=texture(tex,q).rg;
-    if(any(isnan(v))||any(isinf(v))||max(abs(v.x),abs(v.y))>1e4)return vec2(0.0);
+    if(any(isnan(v))||any(isinf(v))||max(abs(v.x),abs(v.y))>128.0)return vec2(0.0);
     return v;
+}
+
+float safeDepth(float d){
+    return (isnan(d)||isinf(d))?0.5:clamp(d,0.0,1.0);
 }
 
 // Per-pixel forward-backward flow occlusion weight (0 = occluded/disagree, 0.5 = reliable midpoint blend).
@@ -877,12 +881,13 @@ float flowBlendWeight(vec2 q,vec2 delta){
 }
 
 vec2 midDelta(vec2 q){
-    return (safeFlow(F,q)-safeFlow(R,q))*.25/(vec2(textureSize(F,0))*8.0);
+    vec2 d=(safeFlow(F,q)-safeFlow(R,q))*.25/(vec2(textureSize(F,0))*8.0);
+    return clamp(d,vec2(-0.08),vec2(0.08));
 }
 
 float midDepth(vec2 q,vec2 delta,float wb){
-    float dA=texture(DA,clamp(q-delta,0.,1.)).r;
-    float dB=texture(DB,clamp(q+delta,0.,1.)).r;
+    float dA=safeDepth(texture(DA,clamp(q-delta,0.,1.)).r);
+    float dB=safeDepth(texture(DB,clamp(q+delta,0.,1.)).r);
     return mix(dA,dB,wb);
 }
 
@@ -1554,6 +1559,7 @@ void main(){
                         app.frames[slot].fence=nullptr;
                         oldConsumerFence=app.frames[slot].consumerFence;
                         app.frames[slot].consumerFence=nullptr;
+                        app.frames[slot].id=0;
                         found=slot;
                         break;
                     }
@@ -1646,10 +1652,10 @@ void main(){
             lastInspect=inspect;
             if(reset){
                 captionBox={};
-                if(sourceChanged){
+                if(sourceChanged||captionsNow!=lastCaptionMode){
                     hasSubtitle=false;
                     subtitleRetries=0;
-                    lastSubtitle=app.subtitleResetSerial.load();
+                    if(sourceChanged)lastSubtitle=app.subtitleResetSerial.load();
                 }
                 if(pending.valid){
                     rgbaReadback.cancel(pending.rgbaToken);

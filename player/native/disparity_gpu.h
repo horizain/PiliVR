@@ -620,6 +620,8 @@ void main(){
     }
 
     float pState=persistBuf[i];
+    if(isnan(pState)||isinf(pState)) pState=0.0;
+    pState=clamp(pState,-1.0,1.0);
 #ifdef DA2_FLOW
     if(warped) pState=0.;
 #endif

@@ -228,9 +228,10 @@ public:
             if (outMeta_.quant.quantizationEncoding != QNN_QUANTIZATION_ENCODING_SCALE_OFFSET ||
                 !std::isfinite(outMeta_.quant.scaleOffsetEncoding.scale) ||
                 outMeta_.quant.scaleOffsetEncoding.scale <= 0.0f) {
+                const bool outHasSO = (outMeta_.quant.quantizationEncoding == QNN_QUANTIZATION_ENCODING_SCALE_OFFSET);
                 PILIVR_QNN_LOGE("QNN invalid output SCALE_OFFSET quant for %s (enc=%u,scale=%.6f)",
                                 graphName.c_str(), (unsigned)outMeta_.quant.quantizationEncoding,
-                                outMeta_.quant.scaleOffsetEncoding.scale);
+                                outHasSO ? outMeta_.quant.scaleOffsetEncoding.scale : 0.0f);
                 return;
             }
         }

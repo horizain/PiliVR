@@ -237,9 +237,11 @@ struct App {
         }
     }
     void fail(JNIEnv* env,const char* s){
-        LOGE("%s",s);
-        if(!activity||!failed||env->ExceptionCheck()){if(env->ExceptionCheck()){env->ExceptionDescribe();env->ExceptionClear();}return;}
-        auto msg=env->NewStringUTF(s?s:"failure");
+        const char* text=s?s:"failure";
+        LOGE("%s",text);
+        if(!env||!activity||!failed)return;
+        if(env->ExceptionCheck()){env->ExceptionDescribe();env->ExceptionClear();}
+        auto msg=env->NewStringUTF(text);
         if(!msg){if(env->ExceptionCheck()){env->ExceptionDescribe();env->ExceptionClear();}return;}
         env->CallVoidMethod(activity,failed,msg);
         env->DeleteLocalRef(msg);

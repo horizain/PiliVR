@@ -165,7 +165,7 @@ def main():
     group.add_argument("--matrix",action="store_true",help="All packaged tiers on the first two pinned films")
     group.add_argument("--film",choices=MOVIES,help="one sample using --eye and --zip")
     parser.add_argument("--eye",choices=EYES,type=int,default=2400)
-    parser.add_argument("--depth","--zip",type=int,default=518)
+    parser.add_argument("--depth","--zip",type=int,default=None)
     parser.add_argument("--variant",choices=["mp","e4","e7","e8"],
                         help="Check installed DA2-<variant>-stageB.apk and disable interpolation during the test")
     args=parser.parse_args()
@@ -179,6 +179,8 @@ def main():
     if args.variant:
         apk=BUILD/f"DA2-{args.variant}-stageB.apk"
     widths=packaged_widths(apk)
+    if args.depth is None:
+        args.depth=widths[-1]
     if args.depth not in widths:
         parser.error(f"Choose a depth tier packaged in this APK: {widths}")
     checked_apk(apk)

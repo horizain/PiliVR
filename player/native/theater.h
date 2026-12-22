@@ -366,6 +366,7 @@ void main(){
         if(wantedSlot<0||app.frames[wantedSlot].stream!=stream){
             slot=-1;
             app.reading=-1;
+            base=0;baseStream=-1;baseProduced=0;basePeriod=0;
             return;
         }
         if(slot==wantedSlot)return;
@@ -535,7 +536,9 @@ void main(){
                 }
                 if(!validSnap){
                     slot=-1;
-                    if(r.filmId!=0){
+                    if(snap.stream!=activeStream&&!isBrowseKind(panelKind)){
+                        r.filmId=0;
+                    }else if(r.filmId!=0){
                         for(int i=0;i<2;i++)
                             layers.quad(local,r.film[i],pose,pointing.film.width,visibility(i),false);
                     }

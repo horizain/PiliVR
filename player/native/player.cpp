@@ -32,11 +32,14 @@ static void runSession(std::shared_ptr<App> a) {
             }
         }catch(const std::exception& e){a->fail(j.e,e.what());}
         LOGI("Session shutdown");
+        jobject ref=nullptr;
         {
             std::lock_guard lock(currentMutex);
             if(current==a)current.reset();
+            ref=a->activity;
+            a->activity=nullptr;
         }
-        if(a->activity){j.e->DeleteGlobalRef(a->activity);a->activity=nullptr;}
+        if(ref)j.e->DeleteGlobalRef(ref);
     }catch(const std::exception& e){
         LOGE("session Env failed: %s",e.what());
         std::lock_guard lock(currentMutex);
