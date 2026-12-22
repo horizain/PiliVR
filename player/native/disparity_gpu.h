@@ -121,6 +121,7 @@ void main(){
     if(x>=uW||y>=uH) return;
     int i=y*uW+x;
     float v=rawD[i];
+    if(isnan(v)||isinf(v)) v=0.5;
     float q[8];
     int n=0,farCnt=0;
     if(y>0&&y<uH-1&&x>0&&x<uW-1){
@@ -128,7 +129,10 @@ void main(){
         q[3]=rawD[i-1];                    q[4]=rawD[i+1];
         q[5]=rawD[i+uW-1]; q[6]=rawD[i+uW]; q[7]=rawD[i+uW+1];
         n=8;
-        for(int k=0;k<8;k++) farCnt+=int(abs(q[k]-v)>0.09);
+        for(int k=0;k<8;k++){
+            if(isnan(q[k])||isinf(q[k])) q[k]=v;
+            farCnt+=int(abs(q[k]-v)>0.09);
+        }
         if(farCnt<5){ outD[i]=v; return; }
     }else{
         for(int oy=-1;oy<=1;oy++){
@@ -139,6 +143,7 @@ void main(){
                 int nx=x+ox;
                 if(nx<0||nx>=uW) continue;
                 float nv=rawD[ny*uW+nx];
+                if(isnan(nv)||isinf(nv)) nv=v;
                 q[n++]=nv;
                 farCnt+=int(abs(nv-v)>0.09);
             }
@@ -400,17 +405,21 @@ layout(std430,binding=1) readonly buffer InM { float mean7[]; };
 layout(std430,binding=2) writeonly buffer OutU { float upperB[]; };
 layout(std430,binding=3) writeonly buffer OutD { float surfB[]; };
 uniform int uW,uH;
-uniform float uHalfLimit;
+uniform float uHalfLimit, uFgScale;
 void main(){
     int x=int(gl_GlobalInvocationID.x);
     int y=int(gl_GlobalInvocationID.y);
     if(x>=uW||y>=uH) return;
     int i=y*uW+x;
     float v=src[i];
-    float r=clamp(v+0.24*(v-mean7[i]),0.0,1.0);
+    if(isnan(v)||isinf(v)) v=0.5;
+    float m=mean7[i];
+    if(isnan(m)||isinf(m)) m=v;
+    float r=clamp(v+0.24*(v-m),0.0,1.0);
     float c=r-0.5;
     r=clamp(r+0.35*c*(0.25-c*c),0.0,1.0);
-    float d=0.5+0.5*pow(r,1.30);
+    float d=0.5+0.5*((r>0.0)?pow(r,1.30):0.0);
+    if(d>0.5) d=0.5+(d-0.5)*uFgScale;
     d=clamp(d,0.5-uHalfLimit,0.5+uHalfLimit);
     upperB[i]=d;
     surfB[i]=d;
@@ -522,8 +531,8 @@ bool reproject(ivec2 xy, vec3 guide, float aligned, float exposure, float chroma
     vec4 prev=mix(top,bot,t.y);
     // Reject depth discontinuities, changed captions, and weak matches.
     float cost=photoError(guide,prev.yzw,exposure,chroma);
-    if(abs(aligned-prev.x)>0.065 || cost>0.045 ||
-       cost+0.012>=photoError(guide,hist.yzw,exposure,chroma)) return false;
+    if(!(abs(aligned-prev.x)<=0.065 && cost<=0.045 &&
+         cost+0.012<photoError(guide,hist.yzw,exposure,chroma))) return false;
     hist=prev;
     return true;
 }
@@ -555,6 +564,7 @@ void main(){
     }
 
     vec4 ps=prevState[i];
+    float dPrevUnwarped=ps.x;
 #ifdef DA2_FLOW
     bool warped=false;
     if(uFlow!=0) warped=reproject(ivec2(x,y),vec3(cy,cb,cr),
@@ -593,8 +603,8 @@ void main(){
         int xL=max(x-1,0), xR=min(x+1,uW-1);
         int yU2=max(y-1,0), yD2=min(y+1,uH-1);
         float pGrad=max(
-            max(abs(dPrev-prevState[y*uW+xL].x), abs(dPrev-prevState[y*uW+xR].x)),
-            max(abs(dPrev-prevState[yU2*uW+x].x), abs(dPrev-prevState[yD2*uW+x].x)));
+            max(abs(dPrevUnwarped-prevState[y*uW+xL].x), abs(dPrevUnwarped-prevState[y*uW+xR].x)),
+            max(abs(dPrevUnwarped-prevState[yU2*uW+x].x), abs(dPrevUnwarped-prevState[yD2*uW+x].x)));
         if(photoDiff > uPhoto.x*0.55 || pGrad > uDisocc.y){
             isDisocc=true;
         }
@@ -668,7 +678,7 @@ void main(){
             lChromaBilat=cacheLoc(pChromaBilat);
             lBox7H=cacheLoc(pBox7H);
             lBox7V=cacheLoc(pBox7V);
-            lReliefRemap=cacheLoc(pReliefRemap,"uHalfLimit");
+            lReliefRemap=cacheLoc(pReliefRemap,"uHalfLimit","uFgScale");
             lLipH=cacheLoc(pLipH,"uDx");
             lLipV=cacheLoc(pLipV,"uDx","uDy");
 
@@ -720,7 +730,7 @@ void main(){
     bool run(const float* rawDepth,GLuint guideTex,GLuint outDepthTex,int w,int h,float shift,float aspect,
              const pilivr::TemporalFrameParams* temporal=nullptr,
              [[maybe_unused]] GLuint forward=0, [[maybe_unused]] GLuint reverse=0){
-        if(!init()||!rawDepth||w<=0||h<=0||shift<=0.f) return false;
+        if(!init()||!rawDepth||w<=0||h<=0||!std::isfinite(shift)||shift<=0.f) return false;
         if(!std::isfinite(aspect)||aspect<=0.f) aspect=float(w)/float(std::max(1,h));
         ensureSize(w,h);
         const GLuint gx=(GLuint(w)+7u)/8u;
@@ -792,6 +802,8 @@ void main(){
             tempSlot = curIdx;
             tempHasHistory = true;
             despikeSrc = bTempOut;
+        }else{
+            tempHasHistory = false;
         }
 
         // 1. despike3x3
@@ -878,12 +890,14 @@ void main(){
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
         // 8. relief + S-curve + remap + clamp -> bV (upper), bOut (surf)
-        const float dx=std::min(.28f,28.f*shift)/(shift*w);
-        const float dy=std::min(.34f,34.f*shift)/(shift*h*aspect);
+        const float dx=std::min(.42f,42.f*shift)/(shift*w);
+        const float dy=std::min(.52f,52.f*shift)/(shift*h*aspect);
         const float halfLimit=std::min(.5f,.045f/std::max(shift,1.e-6f));
+        const float fgScale=Disparity::computeFgScale(rawDepth,w,h);
 
         bindProg(pReliefRemap,lReliefRemap);
         glUniform1f(lReliefRemap.uExtra1,halfLimit);
+        glUniform1f(lReliefRemap.uExtra2,fgScale);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bClean);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bUpper);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,2,bV);
@@ -921,6 +935,7 @@ void main(){
         if(!ok||!bOutLast||w!=allocW||h!=allocH) return false;
         const size_t n=size_t(w)*size_t(h);
         dst.resize(n);
+        glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
         glBindBuffer(GL_SHADER_STORAGE_BUFFER,bOutLast);
         void* ptr=glMapBufferRange(GL_SHADER_STORAGE_BUFFER,0,GLsizeiptr(n*sizeof(float)),GL_MAP_READ_BIT);
         if(!ptr){ glBindBuffer(GL_SHADER_STORAGE_BUFFER,0); return false; }

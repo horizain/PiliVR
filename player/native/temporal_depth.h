@@ -303,7 +303,7 @@ public:
                     std::abs(cb - subPrevCb_[idx]), std::abs(cr - subPrevCr_[idx]));
                 subPrevCb_[idx] = cb;
                 subPrevCr_[idx] = cr;
-                subCurD_[idx] = std::clamp(rawDepth[i], 0.f, 1.f);
+                subCurD_[idx] = std::isfinite(rawDepth[i]) ? std::clamp(rawDepth[i], 0.f, 1.f) : 0.5f;
                 sumCurY += ly;
                 sumPrevY += subPrevY_[idx];
                 ++idx;
@@ -370,16 +370,17 @@ public:
                 staticSamples = totalStatic;
                 lastInliers = inliers;
                 const double denom = sw * sxx - sx * sx;
-                if (sw < 16.0 || denom < 1e-6) { curA = 1.f; curB = 0.f; break; }
+                if (!(sw >= 16.0 && denom >= 1e-6) || !std::isfinite(denom)) { curA = 1.f; curB = 0.f; break; }
                 const float rawA = static_cast<float>((sw * sxy - sx * sy) / denom);
                 const float rawB = static_cast<float>((sy - rawA * sx) / sw);
+                if (!std::isfinite(rawA) || !std::isfinite(rawB)) { curA = 1.f; curB = 0.f; break; }
                 curA = std::clamp(rawA, cfg_.alignMinScale, cfg_.alignMaxScale);
                 curB = std::clamp(rawB, -cfg_.alignMaxShift, cfg_.alignMaxShift);
             }
             const float ratio = (staticSamples > 0) ? static_cast<float>(lastInliers) / static_cast<float>(staticSamples) : 0.f;
             out.inlierRatio = ratio;
             if (staticSamples >= 24 && ratio >= cfg_.alignMinInlierRatio) {
-                const float trust = std::clamp((ratio - cfg_.alignMinInlierRatio) / (1.f - cfg_.alignMinInlierRatio), 0.f, 1.f);
+                const float trust = std::clamp((ratio - cfg_.alignMinInlierRatio) / std::max(1e-4f, 1.f - cfg_.alignMinInlierRatio), 0.f, 1.f);
                 const float blend = cfg_.alignSmoothRate + (1.f - cfg_.alignSmoothRate) * trust;
                 a = 1.f + blend * (curA - 1.f);
                 b = blend * curB;
@@ -444,7 +445,7 @@ private:
 
         if (!history_) {
             for (size_t i = 0; i < n; ++i) {
-                const float d = std::clamp(depth[i], 0.f, 1.f);
+                const float d = std::isfinite(depth[i]) ? std::clamp(depth[i], 0.f, 1.f) : 0.5f;
                 depth[i] = d;
                 prevDepth_[i] = d;
                 prevLuma_[i] = luma[i];
@@ -523,7 +524,7 @@ private:
 
         if (sceneCut) {
             for (size_t i = 0; i < n; ++i) {
-                const float d = std::clamp(depth[i], 0.f, 1.f);
+                const float d = std::isfinite(depth[i]) ? std::clamp(depth[i], 0.f, 1.f) : 0.5f;
                 depth[i] = d;
                 prevDepth_[i] = d;
                 prevLuma_[i] = luma[i];
@@ -593,6 +594,7 @@ private:
                 }
                 const float rawA = static_cast<float>((sw * sxy - sx * sy) / denom);
                 const float rawB = static_cast<float>((sy - rawA * sx) / sw);
+                if (!std::isfinite(rawA) || !std::isfinite(rawB)) { curA = 1.f; curB = 0.f; break; }
                 curA = std::clamp(rawA, cfg_.alignMinScale, cfg_.alignMaxScale);
                 curB = std::clamp(rawB, -cfg_.alignMaxShift, cfg_.alignMaxShift);
             }
@@ -600,7 +602,7 @@ private:
             const float ratio = (staticSamples > 0) ? static_cast<float>(lastInliers) / static_cast<float>(staticSamples) : 0.f;
             stats.inlierRatio = ratio;
             if (staticSamples >= 24 && ratio >= cfg_.alignMinInlierRatio) {
-                const float trust = std::clamp((ratio - cfg_.alignMinInlierRatio) / (1.f - cfg_.alignMinInlierRatio), 0.f, 1.f);
+                const float trust = std::clamp((ratio - cfg_.alignMinInlierRatio) / std::max(1e-4f, 1.f - cfg_.alignMinInlierRatio), 0.f, 1.f);
                 const float blend = cfg_.alignSmoothRate + (1.f - cfg_.alignSmoothRate) * trust;
                 a = 1.f + blend * (curA - 1.f);
                 b = blend * curB;

@@ -48,8 +48,13 @@ struct TensorMeta {
     Qnn_QuantizeParams_t quant{};
     std::vector<uint32_t> dims;
     size_t elemCount() const {
+        if (dims.empty()) return 0;
         size_t s = 1;
-        for (uint32_t d : dims) s *= d;
+        for (uint32_t d : dims) {
+            size_t next = 0;
+            if (__builtin_mul_overflow(s, size_t(d), &next)) return 0;
+            s = next;
+        }
         return s;
     }
 };
@@ -79,12 +84,24 @@ public:
             PILIVR_QNN_LOGE("QNN asset missing: %s", assetPath.c_str());
             return;
         }
-        const size_t binSize = (size_t)AAsset_getLength64(asset);
-        std::vector<uint8_t> binBuf(binSize);
-        if (AAsset_read(asset, binBuf.data(), binSize) != (int)binSize) {
+        const off64_t binLen = AAsset_getLength64(asset);
+        if (binLen <= 0 || binLen > (off64_t(512) * 1024 * 1024)) {
             AAsset_close(asset);
-            PILIVR_QNN_LOGE("QNN asset read failed: %s", assetPath.c_str());
+            PILIVR_QNN_LOGE("QNN asset invalid size: %s", assetPath.c_str());
             return;
+        }
+        const size_t binSize = static_cast<size_t>(binLen);
+        std::vector<uint8_t> binBuf(binSize);
+        size_t total = 0;
+        while (total < binSize) {
+            const size_t chunk = std::min(binSize - total, size_t(16 * 1024 * 1024));
+            const int r = AAsset_read(asset, binBuf.data() + total, chunk);
+            if (r <= 0) {
+                AAsset_close(asset);
+                PILIVR_QNN_LOGE("QNN asset read failed: %s", assetPath.c_str());
+                return;
+            }
+            total += static_cast<size_t>(r);
         }
         AAsset_close(asset);
 
@@ -98,7 +115,7 @@ public:
             const auto& q = inMeta_.quant;
             const bool identity = inMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_8 &&
                 q.quantizationEncoding == QNN_QUANTIZATION_ENCODING_SCALE_OFFSET &&
-                q.scaleOffsetEncoding.scale == 1.f && q.scaleOffsetEncoding.offset == 0;
+                isRawByteU8Quant(false, true, q.scaleOffsetEncoding.scale, q.scaleOffsetEncoding.offset);
             const uint32_t w = w_, h = h_;
             if (layout_ == RgbLayout::Invalid || imageNetNorm_ ||
                 (inMeta_.dataType != QNN_DATATYPE_UINT_8 && !identity) ||
@@ -283,10 +300,12 @@ public:
         }
 
         if (outMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_8) {
+            if (outMeta_.quant.quantizationEncoding != QNN_QUANTIZATION_ENCODING_SCALE_OFFSET) return false;
             dequantizeU8(outU8_.data(), outDepth, n,
                          outMeta_.quant.scaleOffsetEncoding.scale,
                          outMeta_.quant.scaleOffsetEncoding.offset);
         } else if (outMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_16) {
+            if (outMeta_.quant.quantizationEncoding != QNN_QUANTIZATION_ENCODING_SCALE_OFFSET) return false;
             dequantizeU16(outU16_.data(), outDepth, n,
                           outMeta_.quant.scaleOffsetEncoding.scale,
                           outMeta_.quant.scaleOffsetEncoding.offset);
@@ -329,14 +348,16 @@ private:
             m.type = t.v2.type;
             m.dataType = t.v2.dataType;
             m.quant = t.v2.quantizeParams;
-            m.dims.assign(t.v2.dimensions, t.v2.dimensions + t.v2.rank);
+            if (t.v2.dimensions && t.v2.rank > 0 && t.v2.rank <= 8)
+                m.dims.assign(t.v2.dimensions, t.v2.dimensions + t.v2.rank);
         } else {
             m.id = t.v1.id;
             m.name = t.v1.name ? t.v1.name : "";
             m.type = t.v1.type;
             m.dataType = t.v1.dataType;
             m.quant = t.v1.quantizeParams;
-            m.dims.assign(t.v1.dimensions, t.v1.dimensions + t.v1.rank);
+            if (t.v1.dimensions && t.v1.rank > 0 && t.v1.rank <= 8)
+                m.dims.assign(t.v1.dimensions, t.v1.dimensions + t.v1.rank);
         }
         return m;
     }

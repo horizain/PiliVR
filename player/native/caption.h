@@ -57,7 +57,7 @@ public:
         }
         if(!box)return {};
         const int pad=radius+2;
-        box.left-=pad;box.right+=pad;
+        box.left=std::max(0,box.left-pad);box.right=std::min(w,box.right+pad);
         box.top=std::max(1,box.top-pad);box.bottom=std::min(h-1,box.bottom+pad);
         // Fill only text-bearing columns in the low-res QNN/guide image.
         // The original full-resolution movie is never modified.

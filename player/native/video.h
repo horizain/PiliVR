@@ -646,10 +646,10 @@ vec2 sharpDepth(vec2 q,vec2 dTex){
     return vec2(dAvg,abs(wL-wR));
 }
 
-// Constant mild ringing-free CAS sharpening eliminates sub-pixel fract() shimmer.
+// Ringing-free noise-gated RCAS (FSR 1 inspired) adaptive sharpening.
+// Zero extra texture taps; suppresses film-grain/dark-scene noise amplification.
 vec3 sampleAdaptive(vec2 q){
     vec2 px=1.0/vec2(textureSize(movie,0));
-    const float k=0.20;
     vec3 c=texture(movie,q).rgb;
     vec3 l=texture(movie,clamp(q-vec2(px.x,0.),0.,1.)).rgb;
     vec3 r=texture(movie,clamp(q+vec2(px.x,0.),0.,1.)).rgb;
@@ -657,8 +657,23 @@ vec3 sampleAdaptive(vec2 q){
     vec3 b=texture(movie,clamp(q+vec2(0.,px.y),0.,1.)).rgb;
     vec3 mn=min(c,min(min(l,r),min(t,b)));
     vec3 mx=max(c,max(max(l,r),max(t,b)));
-    vec3 avg=0.25*(l+r+t+b);
-    return clamp(c+k*(c-avg),mn,mx);
+    const vec3 lumaW=vec3(0.2126,0.7152,0.0722);
+    float lC=dot(c,lumaW),lL=dot(l,lumaW),lR=dot(r,lumaW),lT=dot(t,lumaW),lB=dot(b,lumaW);
+    float mnL=min(lC,min(min(lL,lR),min(lT,lB)));
+    float mxL=max(lC,max(max(lL,lR),max(lT,lB)));
+    float hitMin=mnL/max(4.0*mxL,1e-4);
+    float hitMax=(1.0-mxL)/max(4.0*(1.0-mnL),1e-4);
+    float lobe=max(min(hitMin,hitMax),0.0);
+    float noiseGate=smoothstep(0.015,0.065,mxL-mnL);
+    float darkGate=smoothstep(0.025,0.12,mxL);
+    float w=-min(lobe,0.10)*noiseGate*darkGate;
+    vec3 sharp=(c+w*(l+r+t+b))/max(1.0+4.0*w,0.5);
+    return clamp(sharp,mn,mx);
+}
+
+// Interleaved Gradient Noise (1/255 amplitude) eliminates 8-bit sky/dark-wall banding.
+float ignDither(vec2 fragPos){
+    return (fract(52.9829189*fract(dot(fragPos,vec2(0.06711056,0.00583715))))-0.5)*(1.0/255.0);
 }
 
 void main(){
@@ -724,7 +739,7 @@ void main(){
     float dFgSide=texture(depthMap,vec2(xFgProbe,y)).r;
     float dBgSide=texture(depthMap,vec2(xBgProbe,y)).r;
     float disoccSlope=dFgSide-dBgSide;
-    float lipSpan=2.0*probeStep*0.28/max(absOff,0.005);
+    float lipSpan=2.0*probeStep*0.42/max(absOff,0.005);
     float normSlope=disoccSlope/max(lipSpan,0.02);
     float slopeGate=smoothstep(0.055,0.125,disoccSlope);
     float disoccW=max(smoothstep(0.30,0.65,normSlope),stretchW*smoothstep(0.14,0.36,normSlope))*slopeGate;
@@ -790,7 +805,9 @@ void main(){
     float borderDist=(eye==0)?uv.x:(1.0-uv.x);
     float fwExcess=max(0.0,fwMargin-borderDist);
     float edgeMask=1.0-smoothstep(0.0,0.008,max(outside,fwExcess));
-    color=vec4(fg*edgeMask,1.);
+    vec3 outRgb=fg*edgeMask;
+    if(edgeMask>0.01) outRgb=clamp(outRgb+ignDither(floor(uv*vec2(textureSize(movie,0)))),0.0,1.0);
+    color=vec4(outRgb,1.);
 }
 )glsl");
         intermediate=program(R"glsl(#version 300 es
@@ -868,7 +885,6 @@ vec2 sharpDepthMid(vec2 q,vec2 dTex,vec2 delta,float wb){
 
 vec3 sampleTexAdaptive(highp sampler2D tex,vec2 q){
     vec2 px=1.0/vec2(textureSize(tex,0));
-    const float k=0.20;
     vec3 c=texture(tex,q).rgb;
     vec3 l=texture(tex,clamp(q-vec2(px.x,0.),0.,1.)).rgb;
     vec3 r=texture(tex,clamp(q+vec2(px.x,0.),0.,1.)).rgb;
@@ -876,8 +892,22 @@ vec3 sampleTexAdaptive(highp sampler2D tex,vec2 q){
     vec3 b=texture(tex,clamp(q+vec2(0.,px.y),0.,1.)).rgb;
     vec3 mn=min(c,min(min(l,r),min(t,b)));
     vec3 mx=max(c,max(max(l,r),max(t,b)));
-    vec3 avg=0.25*(l+r+t+b);
-    return clamp(c+k*(c-avg),mn,mx);
+    const vec3 lumaW=vec3(0.2126,0.7152,0.0722);
+    float lC=dot(c,lumaW),lL=dot(l,lumaW),lR=dot(r,lumaW),lT=dot(t,lumaW),lB=dot(b,lumaW);
+    float mnL=min(lC,min(min(lL,lR),min(lT,lB)));
+    float mxL=max(lC,max(max(lL,lR),max(lT,lB)));
+    float hitMin=mnL/max(4.0*mxL,1e-4);
+    float hitMax=(1.0-mxL)/max(4.0*(1.0-mnL),1e-4);
+    float lobe=max(min(hitMin,hitMax),0.0);
+    float noiseGate=smoothstep(0.015,0.065,mxL-mnL);
+    float darkGate=smoothstep(0.025,0.12,mxL);
+    float w=-min(lobe,0.10)*noiseGate*darkGate;
+    vec3 sharp=(c+w*(l+r+t+b))/max(1.0+4.0*w,0.5);
+    return clamp(sharp,mn,mx);
+}
+
+float ignDither(vec2 fragPos){
+    return (fract(52.9829189*fract(dot(fragPos,vec2(0.06711056,0.00583715))))-0.5)*(1.0/255.0);
 }
 
 vec3 midRgbAdaptive(vec2 q,vec2 delta,float wb){
@@ -954,7 +984,7 @@ void main(){
     float dFgSide=midDepth(vec2(xFgProbe,p.y),deltaWarp,wbWarp);
     float dBgSide=midDepth(vec2(xBgProbe,p.y),deltaWarp,wbWarp);
     float disoccSlope=dFgSide-dBgSide;
-    float lipSpan=2.0*probeStep*0.28/max(absOff,0.005);
+    float lipSpan=2.0*probeStep*0.42/max(absOff,0.005);
     float normSlope=disoccSlope/max(lipSpan,0.02);
     float slopeGate=smoothstep(0.055,0.125,disoccSlope);
     float disoccW=max(smoothstep(0.30,0.65,normSlope),stretchW*smoothstep(0.14,0.36,normSlope))*slopeGate;
@@ -1033,7 +1063,9 @@ void main(){
     float borderDist=(eye==0)?uv.x:(1.0-uv.x);
     float fwExcess=max(0.0,fwMargin-borderDist);
     float edgeMask=1.0-smoothstep(0.0,0.008,max(outside,fwExcess));
-    color=vec4(fg*edgeMask,1.);
+    vec3 outRgb=fg*edgeMask;
+    if(edgeMask>0.01) outRgb=clamp(outRgb+ignDither(floor(uv*vec2(textureSize(A,0)))),0.0,1.0);
+    color=vec4(outRgb,1.);
 }
 )glsl");
         auto uniform=[](GLuint p,const char* name){return glGetUniformLocation(p,name);};
@@ -1124,10 +1156,19 @@ void main(){
         glDeleteTextures(1,&input);
         for(int i=0;i<2;i++){glDeleteTextures(1,&rgb[i]);glDeleteTextures(1,&lum[i]);
             glDeleteTextures(1,&motionMap[i]);}
-        for(auto& frame:app.frames){
-            if(frame.fence)glDeleteSync(frame.fence);
-            if(frame.consumerFence)glDeleteSync(frame.consumerFence);
-            glDeleteTextures(1,&frame.tex);
+        {
+            std::vector<GLsync> fences;
+            std::vector<GLuint> textures;
+            {
+                std::lock_guard lock(app.frameMutex);
+                for(auto& frame:app.frames){
+                    if(frame.fence){fences.push_back(frame.fence);frame.fence=nullptr;}
+                    if(frame.consumerFence){fences.push_back(frame.consumerFence);frame.consumerFence=nullptr;}
+                    if(frame.tex){textures.push_back(frame.tex);frame.tex=0;}
+                }
+            }
+            for(auto f:fences)glDeleteSync(f);
+            for(auto t:textures)glDeleteTextures(1,&t);
         }
         glDeleteFramebuffers(1,&fbo);
         glDeleteTextures(1,&photoTexture);
@@ -1162,10 +1203,10 @@ void main(){
             if(photoTexture)glDeleteTextures(1,&photoTexture);
             photoTexture=makeTexture(w,h);photoW=w;photoH=h;
         }
+        glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D,photoTexture);
         glPixelStorei(GL_UNPACK_ALIGNMENT,1);
         glTexSubImage2D(GL_TEXTURE_2D,0,0,0,w,h,GL_RGBA,GL_UNSIGNED_BYTE,app.photoPixels.data());
-        glPixelStorei(GL_UNPACK_ALIGNMENT,4);
         photoUploaded=serial;
         return true;
     }
@@ -1259,6 +1300,7 @@ void main(){
             if(captionBox){
                 // QNN, temporal statistics and the GPU guide must all see the
                 // same cleaned input. The full-size movie texture stays intact.
+                glActiveTexture(GL_TEXTURE0);
                 glBindTexture(GL_TEXTURE_2D,zip.small);
                 glTexSubImage2D(GL_TEXTURE_2D,0,0,captionBox.top,zip.w,captionBox.bottom-captionBox.top,
                                 GL_RGBA,GL_UNSIGNED_BYTE,zip.rgba.data()+4*zip.w*captionBox.top);
@@ -1294,6 +1336,7 @@ void main(){
                 zip.stabilizer.processRGBA(zip.smooth.data(),zip.rgba.data(),cut);
             }
             const float* data=disparity.prepare(zip.smooth.data(),zip.w,zip.h,effectiveShift,aspect,1.f,zip.rgba.data());
+            glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D,zip.depth);
             glTexSubImage2D(GL_TEXTURE_2D,0,0,0,zip.w,zip.h,GL_RED,GL_FLOAT,data);
         }
@@ -1322,8 +1365,13 @@ void main(){
         glActiveTexture(GL_TEXTURE1);glBindTexture(GL_TEXTURE_2D,depthTex);
         glUniform1i(stereo2dMovie,0);
         glUniform1i(stereo2dDepth,1);
-        const float safeConv=computeSafeConv(convBase,shift,app.screen.width>0?app.screen.width*0.1f:5.2f,
-                                             app.screen.distance>0?app.screen.distance*0.1f:3.1f);
+        float scrW=5.2f, scrD=3.1f;
+        {
+            std::lock_guard lock(app.uiMutex);
+            if(app.screen.width>0) scrW=app.screen.width*0.1f;
+            if(app.screen.distance>0) scrD=app.screen.distance*0.1f;
+        }
+        const float safeConv=computeSafeConv(convBase,shift,scrW,scrD);
         glUniform1f(stereo2dConv,safeConv);
         glUniform1i(stereo2dSbs,sbs?1:0);
         const float sourceAspect=sbs?aspect*2.f:aspect;
@@ -1382,8 +1430,13 @@ void main(){
             glUniform1i(intermediateSamplers[k],k);}
         glUniform1i(intermediateMid,1);
         glUniform1f(intermediateOffset,shift);
-        const float safeConv=computeSafeConv(convBase,shift,app.screen.width>0?app.screen.width*0.1f:5.2f,
-                                             app.screen.distance>0?app.screen.distance*0.1f:3.1f);
+        float scrW=5.2f, scrD=3.1f;
+        {
+            std::lock_guard lock(app.uiMutex);
+            if(app.screen.width>0) scrW=app.screen.width*0.1f;
+            if(app.screen.distance>0) scrD=app.screen.distance*0.1f;
+        }
+        const float safeConv=computeSafeConv(convBase,shift,scrW,scrD);
         glUniform1f(intermediateConv,safeConv);
         for(int i=0;i<2;i++){glViewport(i*W+(slot-w)/2,(H-h)/2,w,h);glUniform1i(intermediateEye,i);glDrawArrays(GL_TRIANGLES,0,3);}
         if(inspection){

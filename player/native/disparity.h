@@ -63,7 +63,7 @@ inline float floatingWindowExcess(float uvX,int eye,float absShift,float effDisp
 // on dark/static scenes while still snapping immediately on scene cuts.
 inline float stepConvergence(float current,float target,bool hasHistory,bool sceneCut,
                              float alpha=0.08f,float deadband=0.002f,float maxStep=0.0045f){
-    if(!std::isfinite(target)) return std::clamp(current,0.04f,0.22f);
+    if(!std::isfinite(target)) return std::isfinite(current)?std::clamp(current,0.04f,0.22f):0.08f;
     target=std::clamp(target,0.04f,0.22f);
     if(!hasHistory||sceneCut||!std::isfinite(current)) return target;
     const float diff=target-current;
@@ -414,8 +414,27 @@ struct Disparity {
     }
 
     // Prepare the slope-bounded disparity surface for continuous inverse-warp rendering.
+    static constexpr float kLipDx=0.42f, kLipDy=0.52f, kLipDxShift=42.f, kLipDyShift=52.f;
+    static float computeFgScale(const float* source,int width,int height){
+        int64_t nearCnt=0,sampleCnt=0;
+        const int stepY=std::max(1,height/64);
+        const int stepX=std::max(1,width/96);
+        for(int y=0;y<height;y+=stepY){
+            const size_t row=size_t(y)*size_t(width);
+            for(int x=0;x<width;x+=stepX){
+                const float d=source[row+size_t(x)];
+                if(!std::isfinite(d)) continue;
+                ++sampleCnt;
+                if(d>0.65f) ++nearCnt;
+            }
+        }
+        const float fgFrac=(sampleCnt>0)?float(nearCnt)/float(sampleCnt):1.f;
+        const float fgT=std::clamp((fgFrac-0.005f)/(0.065f-0.005f),0.f,1.f);
+        const float fgSmooth=fgT*fgT*(3.f-2.f*fgT);
+        return 0.35f+0.65f*fgSmooth;
+    }
     const float* prepare(const float* depth,int width,int height,float shift,float aspect=16.f/9,float space=1.f,const unsigned char* guide=nullptr){
-        if(!depth||width<=0||height<=0||shift<=0.f) return depth;
+        if(!depth||width<=0||height<=0||!std::isfinite(shift)||shift<=0.f) return depth;
         if(!std::isfinite(aspect)||aspect<=0.f) aspect=float(width)/float(std::max(1,height));
         const int nPix=width*height;
         surface.resize(nPix);
@@ -467,8 +486,8 @@ struct Disparity {
         // Tighter foldover-safe binocular shear bounds (dx <= 0.42, dy <= 0.52):
         // well below the 0.55/0.80 inversion limit while halving the Lipschitz halo
         // width around small foreground subjects.
-        const float dx=std::min(.42f,42.f*shift)/(shift*width);
-        const float dy=std::min(.52f,52.f*shift)/(shift*height*aspect);
+        const float dx=std::min(kLipDx,kLipDxShift*shift)/(shift*width);
+        const float dy=std::min(kLipDy,kLipDyShift*shift)/(shift*height*aspect);
         const float halfLimit=std::min(.5f,.045f/std::max(shift,1.e-6f));
 
         for(int y=0;y<height;y++){

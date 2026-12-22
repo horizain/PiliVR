@@ -36,19 +36,23 @@ inline void buildU8InputLut(uint8_t lut[3][256], bool rawByte, bool imageNetNorm
         }
         return;
     }
-    const float invScale = (scale > 0.f) ? (1.f / scale) : 255.f;
-    const float bias = -static_cast<float>(offset) + 0.5f;
+    const double invScale = (std::isfinite(scale) && scale > 0.f) ? (1.0 / double(scale)) : 255.0;
+    const double bias = -double(offset) + 0.5;
+    auto clampU8 = [](double x) -> uint8_t {
+        if (!std::isfinite(x)) return 0;
+        return static_cast<uint8_t>(std::clamp(std::floor(x), 0.0, 255.0));
+    };
     if (imageNetNorm) {
         for (int c = 0; c < 3; ++c) {
             for (int v = 0; v < 256; ++v) {
-                const float f = (static_cast<float>(v) * (1.f / 255.f) - kImageNetMean[c]) / kImageNetStd[c];
-                lut[c][v] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::floor(f * invScale + bias)), 0, 255));
+                const double f = (double(v) * (1.0 / 255.0) - double(kImageNetMean[c])) / double(kImageNetStd[c]);
+                lut[c][v] = clampU8(f * invScale + bias);
             }
         }
     } else {
         for (int v = 0; v < 256; ++v) {
-            const float f = static_cast<float>(v) * (1.f / 255.f);
-            const uint8_t q = static_cast<uint8_t>(std::clamp(static_cast<int>(std::floor(f * invScale + bias)), 0, 255));
+            const double f = double(v) * (1.0 / 255.0);
+            const uint8_t q = clampU8(f * invScale + bias);
             lut[0][v] = lut[1][v] = lut[2][v] = q;
         }
     }
@@ -56,19 +60,23 @@ inline void buildU8InputLut(uint8_t lut[3][256], bool rawByte, bool imageNetNorm
 
 inline void buildU16InputLut(uint16_t lut[3][256], bool imageNetNorm,
                              float scale, int32_t offset) {
-    const float invScale = (scale > 0.f) ? (1.f / scale) : 65535.f;
-    const float bias = -static_cast<float>(offset) + 0.5f;
+    const double invScale = (std::isfinite(scale) && scale > 0.f) ? (1.0 / double(scale)) : 65535.0;
+    const double bias = -double(offset) + 0.5;
+    auto clampU16 = [](double x) -> uint16_t {
+        if (!std::isfinite(x)) return 0;
+        return static_cast<uint16_t>(std::clamp(std::floor(x), 0.0, 65535.0));
+    };
     if (imageNetNorm) {
         for (int c = 0; c < 3; ++c) {
             for (int v = 0; v < 256; ++v) {
-                const float f = (static_cast<float>(v) * (1.f / 255.f) - kImageNetMean[c]) / kImageNetStd[c];
-                lut[c][v] = static_cast<uint16_t>(std::clamp(static_cast<int>(std::floor(f * invScale + bias)), 0, 65535));
+                const double f = (double(v) * (1.0 / 255.0) - double(kImageNetMean[c])) / double(kImageNetStd[c]);
+                lut[c][v] = clampU16(f * invScale + bias);
             }
         }
     } else {
         for (int v = 0; v < 256; ++v) {
-            const float f = static_cast<float>(v) * (1.f / 255.f);
-            const uint16_t q = static_cast<uint16_t>(std::clamp(static_cast<int>(std::floor(f * invScale + bias)), 0, 65535));
+            const double f = double(v) * (1.0 / 255.0);
+            const uint16_t q = clampU16(f * invScale + bias);
             lut[0][v] = lut[1][v] = lut[2][v] = q;
         }
     }

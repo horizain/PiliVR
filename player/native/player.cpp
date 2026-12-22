@@ -54,7 +54,7 @@ JNI_FN(boot)(JNIEnv* env,jobject activity,jobject assets,jstring path,jint eye,j
     current->renderWidth=current->screen.eye;
     current->windowMm=std::clamp(int(windowMm),1550,3650);
     current->windowWidthMm=std::clamp(int(windowWidthMm),1650,4850);
-    const char* dir=env->GetStringUTFChars(path,nullptr);
+    const char* dir=env->GetStringUTFChars(path,nullptr); if(!dir)return;
     current->cachePath=std::string(dir)+"/zip-20261020-512.cache";
     env->ReleaseStringUTFChars(path,dir);
     std::thread(runSession,current).detach();
@@ -166,7 +166,8 @@ JNI_FN(photo)(JNIEnv* env,jobject self,jobject bitmap,jint stream,jfloat aspect,
     if(auto app=get(env,self)){
         AndroidBitmapInfo info{};
         if(!bitmap||AndroidBitmap_getInfo(env,bitmap,&info)!=ANDROID_BITMAP_RESULT_SUCCESS||
-           info.format!=ANDROID_BITMAP_FORMAT_RGBA_8888||info.width==0||info.height==0){
+           info.format!=ANDROID_BITMAP_FORMAT_RGBA_8888||info.width==0||info.height==0||
+           info.width>16384||info.height>16384||size_t(info.stride)<size_t(info.width)*4){
             LOGE("PHOTO bitmap rejected");return;
         }
         void* ptr=nullptr;
@@ -200,11 +201,13 @@ JNI_FN(panel)(JNIEnv* env,jobject self,jobject bitmap,jint kind,jintArray target
     if(!eyeSize(info.width)||int(info.height)!=panelPixels(info.width,kind)||info.format!=ANDROID_BITMAP_FORMAT_RGBA_8888){LOGI("PANEL reject kind=%d size=%ux%u expected=%d format=%d",kind,info.width,info.height,panelPixels(info.width,kind),info.format);return;}
     void* ptr=nullptr;
     if(AndroidBitmap_lockPixels(env,bitmap,&ptr)!=ANDROID_BITMAP_RESULT_SUCCESS||!ptr)return;
+    const size_t rowBytes=size_t(info.width)*4;
+    if(size_t(info.stride)<rowBytes){AndroidBitmap_unlockPixels(env,bitmap);LOGI("PANEL reject stride");return;}
     app->uiWidth=info.width;
-    app->ui.resize(info.width*info.height*4);
-    if(info.stride==info.width*4)std::memcpy(app->ui.data(),ptr,app->ui.size());
+    app->ui.resize(rowBytes*size_t(info.height));
+    if(size_t(info.stride)==rowBytes)std::memcpy(app->ui.data(),ptr,app->ui.size());
     else for(uint32_t row=0;row<info.height;row++)
-        std::memcpy(app->ui.data()+row*info.width*4,static_cast<unsigned char*>(ptr)+row*info.stride,info.width*4);
+        std::memcpy(app->ui.data()+size_t(row)*rowBytes,static_cast<unsigned char*>(ptr)+size_t(row)*size_t(info.stride),rowBytes);
     AndroidBitmap_unlockPixels(env,bitmap);
     if(targets){
         jsize n=env->GetArrayLength(targets);
