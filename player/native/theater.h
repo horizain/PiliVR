@@ -324,7 +324,7 @@ void main(){
         const int stream=app.stream;
         std::lock_guard lock(app.frameMutex);
         const uint64_t total=app.produced.load();
-        if(!total)return;
+        if(!total){slot=-1;app.reading=-1;return;}
         const int64_t period=app.outputPeriodNs.load();
         // Only re-anchor the presentation clock on stream change or a genuine >5%
         // cadence change (e.g. toggling interpolation). Small EMA jitter in frame
@@ -514,34 +514,41 @@ void main(){
             auto pose=pointing.film.pose(origin);
             if(slot>=0){
                 Frame& cur=app.frames[slot];
-                uint64_t curId=0;
+                Frame snap{};
                 {
                     std::lock_guard lock(app.frameMutex);
-                    curId=cur.id;
+                    snap.id=cur.id;
+                    snap.tex=cur.tex;
+                    snap.width=cur.width;
                 }
-                bool filmUpdated=false;
-                for(int i=0;i<2;i++){
-                    // Browsing pauses the movie. Keep the last film swapchain image
-                    // stable while the list UI is active so the two composition
-                    // layers cannot flash during UI repaints. Refresh it once when
-                    // the film swapchain is new.
-                    if(r.filmId==0||(!isBrowseKind(panelKind)&&r.filmId!=curId)||!sample.empty()){
-                        updateFilm(cur,i,sample);
-                        filmUpdated=true;
+                if(snap.id==0||snap.tex==0||snap.width<=0){
+                    slot=-1;
+                    app.reading=-1;
+                }else{
+                    bool filmUpdated=false;
+                    for(int i=0;i<2;i++){
+                        // Browsing pauses the movie. Keep the last film swapchain image
+                        // stable while the list UI is active so the two composition
+                        // layers cannot flash during UI repaints. Refresh it once when
+                        // the film swapchain is new.
+                        if(r.filmId==0||(!isBrowseKind(panelKind)&&r.filmId!=snap.id)||!sample.empty()){
+                            updateFilm(snap,i,sample);
+                            filmUpdated=true;
+                        }
+                        layers.quad(local,r.film[i],pose,pointing.film.width,visibility(i),false);
                     }
-                    layers.quad(local,r.film[i],pose,pointing.film.width,visibility(i),false);
-                }
-                r.filmId=curId;
-                if(filmUpdated){
-                    GLsync oldFence=nullptr;
-                    GLsync newFence=glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);
-                    {
-                        std::lock_guard lock(app.frameMutex);
-                        oldFence=cur.consumerFence;
-                        cur.consumerFence=newFence;
+                    r.filmId=snap.id;
+                    if(filmUpdated){
+                        GLsync newFence=glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);
+                        glFlush();
+                        GLsync oldFence=nullptr;
+                        {
+                            std::lock_guard lock(app.frameMutex);
+                            oldFence=cur.consumerFence;
+                            cur.consumerFence=newFence;
+                        }
+                        if(oldFence)glDeleteSync(oldFence);
                     }
-                    if(oldFence)glDeleteSync(oldFence);
-                    glFlush();
                 }
             }else{
                 for(int i=0;i<2;i++)
@@ -603,7 +610,7 @@ void main(){
                 fid=f.id;
                 latchedAt=f.latchedAt;
             }
-            if(fid!=submittedMovieId){
+            if(fid!=0&&fid!=submittedMovieId){
                 ++changes;
                 if(submittedMovieId&&fid>submittedMovieId+1)omitted+=fid-submittedMovieId-1;
                 submittedMovieId=fid;

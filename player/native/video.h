@@ -936,13 +936,16 @@ void main(){
     vec2 dTex=min(1.0/vec2(textureSize(DA,0)),2.0/vec2(textureSize(A,0)));
     float effS=s;
     float absOff=abs(effS);
-    vec2 delta=mid==0?vec2(0.):midDelta(p);
-    float wb=mid==0?0.0:flowBlendWeight(p,delta);
-    if(offset==0.){color=vec4(midRgb(p,delta,wb),1.);return;}
+    if(offset==0.){
+        vec2 delta=mid==0?vec2(0.):midDelta(p);
+        float wb=mid==0?0.0:flowBlendWeight(p,delta);
+        color=vec4(midRgb(p,delta,wb),1.);
+        return;
+    }
     float x=p.x;
     float d=0.5;
-    vec2 deltaWarp=delta;
-    float wbWarp=wb;
+    vec2 deltaWarp=vec2(0.0);
+    float wbWarp=0.0;
     for(int it=0;it<4;it++){
         vec2 qi=vec2(clamp(x,0.,1.),p.y);
         if(mid!=0){
@@ -998,9 +1001,11 @@ void main(){
     float probeStep=max(dTex.x*2.0,absOff*0.16);
     float xFgProbe=clamp(cx-bgDir*probeStep,0.0,1.0);
     float xBgProbe=clamp(cx+bgDir*probeStep,0.0,1.0);
+    vec2 fgDelta=(mid==0)?vec2(0.0):midDelta(vec2(xFgProbe,p.y));
+    float fgWb=(mid==0)?0.0:flowBlendWeight(vec2(xFgProbe,p.y),fgDelta);
     vec2 bgDelta=(mid==0)?vec2(0.0):midDelta(vec2(xBgProbe,p.y));
     float bgWb=(mid==0)?0.0:flowBlendWeight(vec2(xBgProbe,p.y),bgDelta);
-    float dFgSide=midDepth(vec2(xFgProbe,p.y),deltaWarp,wbWarp);
+    float dFgSide=midDepth(vec2(xFgProbe,p.y),fgDelta,fgWb);
     float dBgSide=midDepth(vec2(xBgProbe,p.y),bgDelta,bgWb);
     float disoccSlope=dFgSide-dBgSide;
     float lipSpan=2.0*probeStep*0.42/max(absOff,0.005);
@@ -1066,7 +1071,7 @@ void main(){
                     }
                 }
             }
-            vec3 cFg=midRgb(vec2(xFgProbe,p.y),deltaWarp,wbWarp);
+            vec3 cFg=midRgb(vec2(xFgProbe,p.y),fgDelta,fgWb);
             float dToFg=colorDist2(fg,cFg);
             float dToBg=colorDist2(fg,bgDonor);
             float spill=smoothstep(0.0,0.06,dToBg-dToFg);
@@ -1445,10 +1450,15 @@ void main(){
         if(!subtitleTexture||app.captionMode!=2)return;
         const auto version=app.subtitleSerial.load();
         if(version!=lastSubtitle){
-            lastSubtitle=version;
             glActiveTexture(GL_TEXTURE0);
-            hasSubtitle=ASurfaceTexture_updateTexImage(subtitleTexture)==0;
-            if(hasSubtitle)ASurfaceTexture_getTransformMatrix(subtitleTexture,subtitleTransform);
+            if(ASurfaceTexture_updateTexImage(subtitleTexture)==0){
+                lastSubtitle=version;
+                hasSubtitle=true;
+                ASurfaceTexture_getTransformMatrix(subtitleTexture,subtitleTransform);
+            }else{
+                hasSubtitle=false;
+                LOGE("subtitle updateTexImage failed");
+            }
         }
         if(hasSubtitle)captions.overlay(subtitleInput,subtitleTransform,W,H,w,h);
     }
@@ -1607,9 +1617,9 @@ void main(){
             lastInspect=inspect;
             if(reset){
                 captionBox={};
-                if(sourceChanged){
+                if(sourceChanged||captionsNow!=lastCaptionMode){
                     hasSubtitle=false;
-                    lastSubtitle=app.subtitleResetSerial.load();
+                    if(sourceChanged)lastSubtitle=app.subtitleResetSerial.load();
                 }
                 if(pending.valid){
                     rgbaReadback.cancel(pending.rgbaToken);

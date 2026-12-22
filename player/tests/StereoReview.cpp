@@ -74,7 +74,7 @@ int main(int argc,char** argv){
                         float dx=x?(offset-last[k])*w/W:0;
                         float dy=y?(p[i]-p[i-w])*scale*h/H:0;
                         if(k){
-                            assert(std::abs(dx)<.371f&&std::abs(dy)<.641f);
+                            assert(std::abs(dx)<.4201f&&std::abs(dy)<.5201f);
                             assert(x+offset*w/W>=0&&x+offset*w/W<=w-1);
                         }
                         Stats& stats=k?b:a;

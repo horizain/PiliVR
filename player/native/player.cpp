@@ -51,7 +51,14 @@ JNI_FN(boot)(JNIEnv* env,jobject activity,jobject assets,jstring path,jint eye,j
     if(!path)return;
     const char* dir=env->GetStringUTFChars(path,nullptr);
     if(!dir)return;
-    std::string cachePath=std::string(dir)+"/zip-20261020-512.cache";
+    std::string cachePath;
+    try{
+        cachePath=std::string(dir)+"/zip-20261020-512.cache";
+    }catch(const std::exception& e){
+        env->ReleaseStringUTFChars(path,dir);
+        LOGE("boot cachePath alloc failed: %s",e.what());
+        return;
+    }
     env->ReleaseStringUTFChars(path,dir);
     std::shared_ptr<App> next;
     try{
@@ -67,7 +74,14 @@ JNI_FN(boot)(JNIEnv* env,jobject activity,jobject assets,jstring path,jint eye,j
     current->windowMm=std::clamp(int(windowMm),1550,3650);
     current->windowWidthMm=std::clamp(int(windowWidthMm),1650,4850);
     current->cachePath=std::move(cachePath);
-    std::thread(runSession,current).detach();
+    try{
+        std::thread(runSession,current).detach();
+    }catch(const std::exception& e){
+        LOGE("boot thread launch failed: %s",e.what());
+        current->requestStop();
+        env->DeleteGlobalRef(current->activity);
+        current.reset();
+    }
 }
 JNI_FN(screen)(JNIEnv* env,jobject self,jint eye,jint width,jint distance){
     if(auto app=get(env,self)){
@@ -123,9 +137,13 @@ JNI_FN(proof)(JNIEnv* env,jobject self,jstring directory){
     if(auto app=get(env,self)){
         const char* s=env->GetStringUTFChars(directory,nullptr);
         if(!s)return;
-        std::lock_guard lock(app->uiMutex);
-        app->sampleDirectory=s;
-        app->sampleStream=app->stream.load();
+        try{
+            std::lock_guard lock(app->uiMutex);
+            app->sampleDirectory=s;
+            app->sampleStream=app->stream.load();
+        }catch(const std::exception& e){
+            LOGE("proof alloc failed: %s",e.what());
+        }
         env->ReleaseStringUTFChars(directory,s);
     }
 }
@@ -190,7 +208,8 @@ JNI_FN(photo)(JNIEnv* env,jobject self,jobject bitmap,jint stream,jfloat aspect,
         if(AndroidBitmap_lockPixels(env,bitmap,&ptr)!=ANDROID_BITMAP_RESULT_SUCCESS||!ptr){
             LOGE("PHOTO bitmap lock failed");return;
         }
-        {
+        bool ok=false;
+        try{
             std::lock_guard photoLock(app->photoMutex);
             app->photoWidth=int(info.width);app->photoHeight=int(info.height);
             app->photoPixels.resize(size_t(info.width)*info.height*4);
@@ -198,8 +217,12 @@ JNI_FN(photo)(JNIEnv* env,jobject self,jobject bitmap,jint stream,jfloat aspect,
                 std::memcpy(app->photoPixels.data()+size_t(row)*info.width*4,
                     static_cast<unsigned char*>(ptr)+size_t(row)*info.stride,info.width*4);
             app->photoSerial++;
+            ok=true;
+        }catch(const std::exception& e){
+            LOGE("PHOTO alloc failed: %s",e.what());
         }
         AndroidBitmap_unlockPixels(env,bitmap);
+        if(!ok)return;
         app->photoMode=true;app->photoSbs=sbs;app->videoSbs=false;
         app->aspect=(aspect>.05f&&aspect<20.f?aspect:16.f/9);
         app->stream=stream;
@@ -219,19 +242,33 @@ JNI_FN(panel)(JNIEnv* env,jobject self,jobject bitmap,jint kind,jintArray target
     if(AndroidBitmap_lockPixels(env,bitmap,&ptr)!=ANDROID_BITMAP_RESULT_SUCCESS||!ptr)return;
     const size_t rowBytes=size_t(info.width)*4;
     if(size_t(info.stride)<rowBytes){AndroidBitmap_unlockPixels(env,bitmap);LOGI("PANEL reject stride");return;}
-    app->uiWidth=info.width;
-    app->ui.resize(rowBytes*size_t(info.height));
-    if(size_t(info.stride)==rowBytes)std::memcpy(app->ui.data(),ptr,app->ui.size());
-    else for(uint32_t row=0;row<info.height;row++)
-        std::memcpy(app->ui.data()+size_t(row)*rowBytes,static_cast<unsigned char*>(ptr)+size_t(row)*size_t(info.stride),rowBytes);
+    bool ok=false;
+    try{
+        app->uiWidth=info.width;
+        app->ui.resize(rowBytes*size_t(info.height));
+        if(size_t(info.stride)==rowBytes)std::memcpy(app->ui.data(),ptr,app->ui.size());
+        else for(uint32_t row=0;row<info.height;row++)
+            std::memcpy(app->ui.data()+size_t(row)*rowBytes,static_cast<unsigned char*>(ptr)+size_t(row)*size_t(info.stride),rowBytes);
+        ok=true;
+    }catch(const std::exception& e){
+        LOGE("PANEL alloc failed: %s",e.what());
+        app->ui.clear();
+    }
     AndroidBitmap_unlockPixels(env,bitmap);
+    if(!ok)return;
     if(targets){
-        jsize n=env->GetArrayLength(targets);
-        std::vector<jint> v(n);
-        if(n)env->GetIntArrayRegion(targets,0,n,v.data());
-        for(int i=0;i+4<n;i+=5){
-            auto& out=v[i]<0?app->lenses:app->targets;
-            out.push_back({v[i],v[i+1],v[i+2],v[i+3],v[i+4]});
+        try{
+            jsize n=env->GetArrayLength(targets);
+            std::vector<jint> v(n);
+            if(n)env->GetIntArrayRegion(targets,0,n,v.data());
+            for(int i=0;i+4<n;i+=5){
+                auto& out=v[i]<0?app->lenses:app->targets;
+                out.push_back({v[i],v[i+1],v[i+2],v[i+3],v[i+4]});
+            }
+        }catch(const std::exception& e){
+            LOGE("PANEL targets alloc failed: %s",e.what());
+            app->targets.clear();app->lenses.clear();
+            return;
         }
     }
     app->previewShift=previewShift;

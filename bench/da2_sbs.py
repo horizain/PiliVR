@@ -72,6 +72,7 @@ def build(tmp):
     # Host lacks Android external image producers. Only change the overlay
     # sampler target. GL blend state and both viewports are shared with Android.
     layers = (NATIVE/"caption_gl.h").read_text()
+    layers = layers.replace('#include "common.h"', "")
     layers = layers.replace("#extension GL_OES_EGL_image_external_essl3 : require", "")
     layers = layers.replace("samplerExternalOES","sampler2D").replace("GL_TEXTURE_EXTERNAL_OES","GL_TEXTURE_2D")
     (tmp/"caption_gl.h").write_text(layers)
