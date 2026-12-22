@@ -36,7 +36,7 @@ struct DisparityGpu {
     struct TempLoc {
         GLint uW=-1, uH=-1, uGuide=-1, uReset=-1;
         GLint uFlow=-1, uFwd=-1, uRev=-1;
-        GLint uAffine=-1, uPhoto=-1, uStiff=-1, uDisocc=-1, uPersist=-1;
+        GLint uAffine=-1, uPhoto=-1, uStiff=-1, uDisocc=-1, uPersist=-1, uPersistMinMag=-1;
     } lTemp;
 
     // Ping-pong temporal state SSBOs (vec4: prevDepth, prevY, prevCb, prevCr)
@@ -61,7 +61,8 @@ struct DisparityGpu {
         GLuint s=glCreateShader(GL_COMPUTE_SHADER);
 #ifdef PILI_DA2_E8
         if(std::strcmp(name,"temporal")==0){
-            const char* parts[]={"#version 310 es\n#define DA2_FLOW 1\n",std::strchr(src,'\n')+1};
+            const char* nl=std::strchr(src,'\n');
+            const char* parts[]={"#version 310 es\n#define DA2_FLOW 1\n",nl?nl+1:src};
             glShaderSource(s,2,parts,nullptr);
         }else
 #endif
@@ -543,6 +544,7 @@ bool reproject(ivec2 xy, vec3 guide, float aligned, float exposure, float chroma
 // uDisocc:  (disoccDepthDrop, disoccEdgeGrad, disoccKeepScale, invFlatRef)
 // uPersist: (persistGain, persistDecay, persistRelease, staticMaxStep)
 uniform vec4 uAffine, uPhoto, uStiff, uDisocc, uPersist;
+uniform float uPersistMinMag;
 
 void main(){
     int x=int(gl_GlobalInvocationID.x);
@@ -616,7 +618,7 @@ void main(){
 #endif
     if(isDisocc){
         pState=-1.0;
-    }else if(absDelta > 0.014){
+    }else if(absDelta > uPersistMinMag){
         float dir=(delta>0.0)?1.0:-1.0;
         if(dir*pState >= 0.0){
             pState=clamp(pState+dir*uPersist.x,-1.0,1.0);
@@ -696,6 +698,7 @@ void main(){
             lTemp.uStiff=glGetUniformLocation(pTemporal,"uStiff");
             lTemp.uDisocc=glGetUniformLocation(pTemporal,"uDisocc");
             lTemp.uPersist=glGetUniformLocation(pTemporal,"uPersist");
+            lTemp.uPersistMinMag=glGetUniformLocation(pTemporal,"uPersistMinMag");
         }
         LOGI("DisparityGpu init %s (GLES %d.%d, GPU temporal=ON)",ok?"OK":"FAILED",maj,min);
         return ok;
@@ -790,6 +793,7 @@ void main(){
             glUniform4f(lTemp.uStiff, c.baseKeep, c.flatKeep, c.deadband, c.flatDeadband);
             glUniform4f(lTemp.uDisocc, c.disoccDepthDrop, c.disoccEdgeGrad, c.disoccKeepScale, invFlatRef);
             glUniform4f(lTemp.uPersist, c.persistGain, c.persistDecay, c.persistRelease, c.staticMaxStep);
+            glUniform1f(lTemp.uPersistMinMag, c.persistMinMag);
 
             glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bRaw);
             glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bTempState[prevIdx]);
@@ -890,8 +894,8 @@ void main(){
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
         // 8. relief + S-curve + remap + clamp -> bV (upper), bOut (surf)
-        const float dx=std::min(.42f,42.f*shift)/(shift*w);
-        const float dy=std::min(.52f,52.f*shift)/(shift*h*aspect);
+        const float dx=std::min(Disparity::kLipDx,Disparity::kLipDxShift*shift)/(shift*w);
+        const float dy=std::min(Disparity::kLipDy,Disparity::kLipDyShift*shift)/(shift*h*aspect);
         const float halfLimit=std::min(.5f,.045f/std::max(shift,1.e-6f));
         const float fgScale=Disparity::computeFgScale(rawDepth,w,h);
 

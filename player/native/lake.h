@@ -49,8 +49,8 @@ void main(){
     // Blend just the wrap seam. The horizon remains level with gravity.
     float dist=min(st.x,1.-st.x);
     rgb=mix(rgb,texture(lake,vec2(1.-st.x,st.y)).rgb,.5*(1.-smoothstep(0.,.028,dist)));
-    rgb*=.75;
     if(srgb)rgb=mix(rgb/12.92,pow((rgb+.055)/1.055,vec3(2.4)),greaterThan(rgb,vec3(.04045)));
+    rgb*=.75;
     color=vec4(rgb,1.);
 }
 )glsl");

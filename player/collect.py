@@ -65,7 +65,7 @@ def status():
         if not msg.startswith(("VIDEO stream=","DELIVERY samples=","XR focused=","WINDOW film=",
                                "DEPTH rendered=","HUD hidden","STATS stream=","IME inline","FOCUS ")):continue
         # Only print allowlisted counts, switches, durations and dimensions.
-        keys=set("stream mode level frames skipped fps avg max infer eye samples omitted latchToEndAvg p95 focused display newVideo HUD menu rate film resize width distance rendered view source paused lost shown played focus requested".split())
+        keys=set("stream mode level frames skipped fps avg max infer inferred ncnn mot dispHostMs pts misses scale eye samples omitted latchToEndAvg p95 focused display newVideo HUD menu rate film resize width distance rendered view source paused lost shown played focus requested".split())
         parts=[s for s in msg.split() if s.split("=")[0] in keys and
                re.fullmatch(r"\w+=(?:true|false|[0-9.]+(?:x\d+)?)",s)]
         label=msg.split()[0]

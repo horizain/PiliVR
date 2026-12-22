@@ -104,6 +104,7 @@ struct Zip {
     std::vector<float> smooth,lastLuma,previousDepth,previousLuma,motFwdF,motRevF;
     bool history=false;
     float loState=0.f,hiState=0.f,convState=0.080f,sceneScale=1.f;
+    float activeRect[4]={0.f,0.f,1.f,1.f};
     Zip(AAssetManager* assets,int width,int height,ncnn::PipelineCache* cache):w(width),h(height),n(w*h),
         rgba(n*4),smooth(n,.5f),lastLuma(n) {
         auto t=Clock::now();
@@ -262,7 +263,11 @@ struct Zip {
         ncnn::Mat output;
         const float* raw=nullptr;
         if(usingQnn){
-            require(qnn->infer(rgba.data(),qnnOut.data()),"QNN HTP inference failed");
+            if(!qnn->infer(rgba.data(),qnnOut.data())){
+                LOGE("QNN HTP inference failed transiently; falling back to flat depth");
+                flat();
+                return true;
+            }
             raw=qnnOut.data();
         } else {
             auto input=ncnn::Mat::from_pixels(rgba.data(),ncnn::Mat::PIXEL_RGBA2RGB,w,h);
@@ -280,6 +285,10 @@ struct Zip {
         // percentile normalization and scene-cut statistics so black bars never crush
         // dark-scene dynamic range or trigger depth breathing.
         const ActiveFrameRect active=detectActiveFrameRGBA(rgba.data(),w,h);
+        activeRect[0]=float(active.x0)/float(w);
+        activeRect[1]=float(active.y0)/float(h);
+        activeRect[2]=float(active.x1)/float(w);
+        activeRect[3]=float(active.y1)/float(h);
         const int activeN=active.width()*active.height();
         float lo=raw[active.y0*w+active.x0],hi=lo;
         int lumMin=255,lumMax=0,changed=0,sampled=0;
@@ -372,7 +381,7 @@ struct Zip {
         history=true;
         return finalCut;
     }
-    void flat(){std::fill(smooth.begin(),smooth.end(),.5f);history=false;loState=hiState=0.f;convState=0.080f;sceneScale=1.f;stabilizer.reset();lastTempParams=pilivr::TemporalFrameParams{};}
+    void flat(){std::fill(smooth.begin(),smooth.end(),.5f);history=false;loState=hiState=0.f;convState=0.080f;sceneScale=1.f;activeRect[0]=0.f;activeRect[1]=0.f;activeRect[2]=1.f;activeRect[3]=1.f;stabilizer.reset();lastTempParams=pilivr::TemporalFrameParams{};}
 };
 
 struct Movie {
@@ -387,8 +396,8 @@ struct Movie {
     int64_t photoTimestamp=0;
     GLint reduceTransform=-1,reduceMovie=-1,reduce2dSrc=-1,lumaSrc=-1;
     GLint stereoTransform=-1,stereoMovie=-1,stereoDepth=-1,stereoOffset=-1;
-    GLint stereo2dMovie=-1,stereo2dDepth=-1,stereo2dOffset=-1,stereo2dConv=-1,stereo2dSbs=-1,stereo2dEye=-1,stereo2dRect=-1;
-    GLint intermediateMid=-1,intermediateOffset=-1,intermediateConv=-1,intermediateEye=-1;
+    GLint stereo2dMovie=-1,stereo2dDepth=-1,stereo2dOffset=-1,stereo2dConv=-1,stereo2dSbs=-1,stereo2dEye=-1,stereo2dRect=-1,stereo2dActive=-1,stereo2dEyeOrigin=-1;
+    GLint intermediateMid=-1,intermediateOffset=-1,intermediateConv=-1,intermediateEye=-1,intermediateActive=-1,intermediateEyeOrigin=-1;
     std::array<GLint,6> intermediateSamplers{};
     GLint grayDepth=-1,grayPx=-1,grayInverse=-1,grayFpsReal=-1,grayFpsInterp=-1,grayInterpOn=-1;
     using MotionEstimate=void(*)(GLuint,GLuint,GLuint);
@@ -601,7 +610,8 @@ precision highp float;
 uniform highp sampler2D movie,depthMap;
 uniform float offset,convBase;
 uniform int sbs,eye;
-uniform vec4 sourceRect;
+uniform vec4 sourceRect,activeRect;
+uniform vec2 eyeOrigin;
 in vec2 uv;out vec4 color;
 
 // BT.709-weighted color distance squared for chroma-aware joint-bilateral alignment.
@@ -668,7 +678,7 @@ vec3 sampleAdaptive(vec2 q){
     float darkGate=smoothstep(0.025,0.12,mxL);
     float w=-min(lobe,0.10)*noiseGate*darkGate;
     vec3 sharp=(c+w*(l+r+t+b))/max(1.0+4.0*w,0.5);
-    return clamp(sharp,mn,mx);
+    return clamp(sharp,0.0,1.0);
 }
 
 // Interleaved Gradient Noise (1/255 amplitude) eliminates 8-bit sky/dark-wall banding.
@@ -701,23 +711,27 @@ void main(){
     // Order-independent smooth foreground-priority epipolar refinement:
     // compare strictly against immutable base d so L/R eyes stay symmetric
     // and silhouettes never snap or shimmer from binary thresholds.
-    float sumX=x, sumD=d, sumW=1.0;
-    float win=absOff*0.35;
+    float sumX=0.0, sumD=0.0, sumW=0.0, maxW=0.0;
+    float win=absOff*0.60;
     float errThresh=max(absOff*0.22,dTex.x*1.2);
     for(int j=-2;j<=2;j++){
         if(j==0) continue;
-        float xs=clamp(x+float(j)*0.5*win,0.,1.);
-        float ds=texture(depthMap,vec2(xs,y)).r;
-        float proj=xs-effOff*comfortableDisp(ds-.5-convBase,absOff);
+        float xsRaw=x+float(j)*0.5*win;
+        if(xsRaw<0.0||xsRaw>1.0) continue;
+        float ds=texture(depthMap,vec2(xsRaw,y)).r;
+        float proj=xsRaw-effOff*comfortableDisp(ds-.5-convBase,absOff);
         float err=abs(proj-uv.x);
         float wDepth=smoothstep(0.025,0.055,ds-d);
         float wErr=1.0-smoothstep(errThresh*0.6,errThresh,err);
         float w=wDepth*wErr*2.5;
-        sumX+=xs*w;
+        sumX+=xsRaw*w;
         sumD+=ds*w;
         sumW+=w;
+        maxW=max(maxW,w);
     }
-    float bestX=sumX/sumW, bestD=sumD/sumW;
+    float wSeed=1.0-smoothstep(0.15,0.85,maxW);
+    sumX+=x*wSeed; sumD+=d*wSeed; sumW+=wSeed;
+    float bestX=sumX/max(sumW,1e-4), bestD=sumD/max(sumW,1e-4);
     vec2 sharpInfo=sharpDepth(vec2(clamp(bestX,0.,1.),y),dTex);
     float snapLimit=mix(0.014,0.032,sharpInfo.y);
     float finalD=bestD+clamp(sharpInfo.x-bestD,-snapLimit,snapLimit);
@@ -744,7 +758,7 @@ void main(){
     float slopeGate=smoothstep(0.055,0.125,disoccSlope);
     float disoccW=max(smoothstep(0.30,0.65,normSlope),stretchW*smoothstep(0.14,0.36,normSlope))*slopeGate;
     float rampPos=clamp((dFgSide-finalD)/max(disoccSlope,0.001),0.0,1.0);
-    float bgRoom=(bgDir<0.0)?clampedX:(1.0-clampedX);
+    float bgRoom=(bgDir<0.0)?(clampedX-activeRect.x):(activeRect.z-clampedX);
     float borderSafe=smoothstep(probeStep*1.5,probeStep*3.5,bgRoom);
     float fillAlpha=disoccW*smoothstep(0.20,0.60,rampPos)*borderSafe;
     if(fillAlpha>0.002){
@@ -757,7 +771,7 @@ void main(){
         float bgStep=max(dTex.x*2.4,absOff*0.20);
         for(int k=1;k<=3;k++){
             float xkRaw=clampedX+bgDir*(probeStep*0.90+float(k)*bgStep);
-            if(xkRaw<0.0||xkRaw>1.0) continue;
+            if(xkRaw<activeRect.x||xkRaw>activeRect.z) continue;
             float dk=texture(depthMap,vec2(xkRaw,y)).r;
             float wLayer=1.0-smoothstep(0.012,0.042,dk-dBgSide);
             float dkNext=texture(depthMap,vec2(clamp(xkRaw+bgDir*dTex.x*1.5,0.0,1.0),y)).r;
@@ -779,7 +793,7 @@ void main(){
                 vec3 vSum=vec3(0.0);
                 float vW=0.0;
                 for(int dv=-1;dv<=1;dv+=2){
-                    float yv=clamp(y+float(dv)*dTex.y*1.2,0.0,1.0);
+                    float yv=clamp(y+float(dv)*dTex.y*1.2,activeRect.y,activeRect.w);
                     float dvDepth=texture(depthMap,vec2(bestXDonor,yv)).r;
                     float wV=1.0-smoothstep(0.012,0.038,abs(dvDepth-dBgSide));
                     if(wV>0.001){
@@ -806,7 +820,7 @@ void main(){
     float fwExcess=max(0.0,fwMargin-borderDist);
     float edgeMask=1.0-smoothstep(0.0,0.008,max(outside,fwExcess));
     vec3 outRgb=fg*edgeMask;
-    if(edgeMask>0.01) outRgb=clamp(outRgb+ignDither(floor(uv*vec2(textureSize(movie,0)))),0.0,1.0);
+    if(edgeMask>0.01) outRgb=clamp(outRgb+ignDither(floor(gl_FragCoord.xy-eyeOrigin))*edgeMask,0.0,1.0);
     color=vec4(outRgb,1.);
 }
 )glsl");
@@ -816,6 +830,8 @@ uniform highp sampler2D A,B,DA,DB,F,R;
 uniform int mid;
 uniform float offset,convBase;
 uniform int eye;
+uniform vec4 activeRect;
+uniform vec2 eyeOrigin;
 in vec2 uv;out vec4 color;
 
 float colorDist2(vec3 a,vec3 b){
@@ -846,7 +862,7 @@ float flowBlendWeight(vec2 q,vec2 delta){
     vec2 r=texture(R,clamp(q+delta,0.,1.)).rg;
     float err=length(f+r);
     float mag=length(f)+length(r);
-    float conf=clamp(1.0-err/(6.0+0.18*mag),0.0,1.0);
+    float conf=clamp(1.0-err/(2.5+0.08*mag),0.0,1.0);
     // When motion disagrees strongly, bias toward A rather than double-exposing A and B.
     return mix(0.0,0.5,conf);
 }
@@ -883,15 +899,17 @@ vec2 sharpDepthMid(vec2 q,vec2 dTex,vec2 delta,float wb){
     return vec2(dAvg,abs(wL-wR));
 }
 
-vec3 sampleTexAdaptive(highp sampler2D tex,vec2 q){
-    vec2 px=1.0/vec2(textureSize(tex,0));
-    vec3 c=texture(tex,q).rgb;
-    vec3 l=texture(tex,clamp(q-vec2(px.x,0.),0.,1.)).rgb;
-    vec3 r=texture(tex,clamp(q+vec2(px.x,0.),0.,1.)).rgb;
-    vec3 t=texture(tex,clamp(q-vec2(0.,px.y),0.,1.)).rgb;
-    vec3 b=texture(tex,clamp(q+vec2(0.,px.y),0.,1.)).rgb;
-    vec3 mn=min(c,min(min(l,r),min(t,b)));
-    vec3 mx=max(c,max(max(l,r),max(t,b)));
+float ignDither(vec2 fragPos){
+    return (fract(52.9829189*fract(dot(fragPos,vec2(0.06711056,0.00583715))))-0.5)*(1.0/255.0);
+}
+
+vec3 midRgbAdaptive(vec2 q,vec2 delta,float wb){
+    vec2 px=1.0/vec2(textureSize(A,0));
+    vec3 c=midRgb(q,delta,wb);
+    vec3 l=midRgb(clamp(q-vec2(px.x,0.),0.,1.),delta,wb);
+    vec3 r=midRgb(clamp(q+vec2(px.x,0.),0.,1.),delta,wb);
+    vec3 t=midRgb(clamp(q-vec2(0.,px.y),0.,1.),delta,wb);
+    vec3 b=midRgb(clamp(q+vec2(0.,px.y),0.,1.),delta,wb);
     const vec3 lumaW=vec3(0.2126,0.7152,0.0722);
     float lC=dot(c,lumaW),lL=dot(l,lumaW),lR=dot(r,lumaW),lT=dot(t,lumaW),lB=dot(b,lumaW);
     float mnL=min(lC,min(min(lL,lR),min(lT,lB)));
@@ -903,18 +921,7 @@ vec3 sampleTexAdaptive(highp sampler2D tex,vec2 q){
     float darkGate=smoothstep(0.025,0.12,mxL);
     float w=-min(lobe,0.10)*noiseGate*darkGate;
     vec3 sharp=(c+w*(l+r+t+b))/max(1.0+4.0*w,0.5);
-    return clamp(sharp,mn,mx);
-}
-
-float ignDither(vec2 fragPos){
-    return (fract(52.9829189*fract(dot(fragPos,vec2(0.06711056,0.00583715))))-0.5)*(1.0/255.0);
-}
-
-vec3 midRgbAdaptive(vec2 q,vec2 delta,float wb){
-    vec3 cA=sampleTexAdaptive(A,clamp(q-delta,0.,1.));
-    if(wb<=0.001) return cA;
-    vec3 cB=sampleTexAdaptive(B,clamp(q+delta,0.,1.));
-    return mix(cA,cB,wb);
+    return clamp(sharp,0.0,1.0);
 }
 
 void main(){
@@ -932,33 +939,31 @@ void main(){
     float wbWarp=wb;
     for(int it=0;it<4;it++){
         vec2 qi=vec2(clamp(x,0.,1.),p.y);
-        if(mid!=0){
-            deltaWarp=midDelta(qi);
-            wbWarp=flowBlendWeight(qi,deltaWarp);
-        }
         d=midDepth(qi,deltaWarp,wbWarp);
         x=p.x+effS*comfortableDisp(d-.5-convBase,absOff);
     }
-    float sumX=x, sumD=d, sumW=1.0;
-    float win=absOff*0.35;
+    float sumX=0.0, sumD=0.0, sumW=0.0, maxW=0.0;
+    float win=absOff*0.60;
     float errThresh=max(absOff*0.22,dTex.x*1.2);
     for(int j=-2;j<=2;j++){
         if(j==0) continue;
-        float xs=clamp(x+float(j)*0.5*win,0.,1.);
-        vec2 qs=vec2(xs,p.y);
-        vec2 dsDelta=mid==0?vec2(0.):midDelta(qs);
-        float dsWb=mid==0?0.0:flowBlendWeight(qs,dsDelta);
-        float ds=midDepth(qs,dsDelta,dsWb);
-        float proj=xs-effS*comfortableDisp(ds-.5-convBase,absOff);
+        float xsRaw=x+float(j)*0.5*win;
+        if(xsRaw<0.0||xsRaw>1.0) continue;
+        vec2 qs=vec2(xsRaw,p.y);
+        float ds=midDepth(qs,deltaWarp,wbWarp);
+        float proj=xsRaw-effS*comfortableDisp(ds-.5-convBase,absOff);
         float err=abs(proj-p.x);
         float wDepth=smoothstep(0.025,0.055,ds-d);
         float wErr=1.0-smoothstep(errThresh*0.6,errThresh,err);
         float w=wDepth*wErr*2.5;
-        sumX+=xs*w;
+        sumX+=xsRaw*w;
         sumD+=ds*w;
         sumW+=w;
+        maxW=max(maxW,w);
     }
-    float bestX=sumX/sumW, bestD=sumD/sumW;
+    float wSeed=1.0-smoothstep(0.15,0.85,maxW);
+    sumX+=x*wSeed; sumD+=d*wSeed; sumW+=wSeed;
+    float bestX=sumX/max(sumW,1e-4), bestD=sumD/max(sumW,1e-4);
     vec2 qWarp=vec2(clamp(bestX,0.,1.),p.y);
     if(mid!=0){
         deltaWarp=midDelta(qWarp);
@@ -989,12 +994,13 @@ void main(){
     float slopeGate=smoothstep(0.055,0.125,disoccSlope);
     float disoccW=max(smoothstep(0.30,0.65,normSlope),stretchW*smoothstep(0.14,0.36,normSlope))*slopeGate;
     float rampPos=clamp((dFgSide-finalD)/max(disoccSlope,0.001),0.0,1.0);
-    float bgRoom=(bgDir<0.0)?cx:(1.0-cx);
+    float bgRoom=(bgDir<0.0)?(cx-activeRect.x):(activeRect.z-cx);
     float borderSafe=smoothstep(probeStep*1.5,probeStep*3.5,bgRoom);
     float fillAlpha=disoccW*smoothstep(0.20,0.60,rampPos)*borderSafe;
     if(fillAlpha>0.002){
         vec2 bgDelta=(mid==0)?vec2(0.0):midDelta(vec2(xBgProbe,p.y));
         float bgWb=(mid==0)?0.0:flowBlendWeight(vec2(xBgProbe,p.y),bgDelta);
+        dBgSide=midDepth(vec2(xBgProbe,p.y),bgDelta,bgWb);
         vec3 bgPatch=vec3(0.0);
         float remaining=1.0;
         float bestXDonor=cx;
@@ -1002,7 +1008,7 @@ void main(){
         float bgStep=max(dTex.x*2.4,absOff*0.20);
         for(int k=1;k<=3;k++){
             float xkRaw=cx+bgDir*(probeStep*0.90+float(k)*bgStep);
-            if(xkRaw<0.0||xkRaw>1.0) continue;
+            if(xkRaw<activeRect.x||xkRaw>activeRect.z) continue;
             float dk=midDepth(vec2(xkRaw,p.y),bgDelta,bgWb);
             float wLayer=1.0-smoothstep(0.012,0.042,dk-dBgSide);
             float dkNext=midDepth(vec2(clamp(xkRaw+bgDir*dTex.x*1.5,0.0,1.0),p.y),bgDelta,bgWb);
@@ -1023,7 +1029,7 @@ void main(){
                 vec3 vSum=vec3(0.0);
                 float vW=0.0;
                 for(int dv=-1;dv<=1;dv+=2){
-                    float yv=clamp(p.y+float(dv)*dTex.y*1.2,0.0,1.0);
+                    float yv=clamp(p.y+float(dv)*dTex.y*1.2,activeRect.y,activeRect.w);
                     float dvDepth=midDepth(vec2(bestXDonor,yv),bgDelta,bgWb);
                     float wV=1.0-smoothstep(0.012,0.038,abs(dvDepth-dBgSide));
                     if(wV>0.001){
@@ -1064,7 +1070,7 @@ void main(){
     float fwExcess=max(0.0,fwMargin-borderDist);
     float edgeMask=1.0-smoothstep(0.0,0.008,max(outside,fwExcess));
     vec3 outRgb=fg*edgeMask;
-    if(edgeMask>0.01) outRgb=clamp(outRgb+ignDither(floor(uv*vec2(textureSize(A,0)))),0.0,1.0);
+    if(edgeMask>0.01) outRgb=clamp(outRgb+ignDither(floor(gl_FragCoord.xy-eyeOrigin))*edgeMask,0.0,1.0);
     color=vec4(outRgb,1.);
 }
 )glsl");
@@ -1077,11 +1083,13 @@ void main(){
         stereo2dOffset=uniform(stereo2d,"offset");stereo2dConv=uniform(stereo2d,"convBase");
         stereo2dSbs=uniform(stereo2d,"sbs");
         stereo2dEye=uniform(stereo2d,"eye");stereo2dRect=uniform(stereo2d,"sourceRect");
+        stereo2dActive=uniform(stereo2d,"activeRect");stereo2dEyeOrigin=uniform(stereo2d,"eyeOrigin");
         const char* samplerNames[]={"A","B","DA","DB","F","R"};
         for(int i=0;i<6;i++) intermediateSamplers[i]=uniform(intermediate,samplerNames[i]);
         intermediateMid=uniform(intermediate,"mid");intermediateOffset=uniform(intermediate,"offset");
         intermediateConv=uniform(intermediate,"convBase");
         intermediateEye=uniform(intermediate,"eye");
+        intermediateActive=uniform(intermediate,"activeRect");intermediateEyeOrigin=uniform(intermediate,"eyeOrigin");
         grayDepth=uniform(gray,"depthMap");grayPx=uniform(gray,"px");grayInverse=uniform(gray,"invGamma");
         grayFpsReal=uniform(gray,"fpsReal");grayFpsInterp=uniform(gray,"fpsInterp");grayInterpOn=uniform(gray,"interpOn");
 
@@ -1165,7 +1173,11 @@ void main(){
                     if(frame.fence){fences.push_back(frame.fence);frame.fence=nullptr;}
                     if(frame.consumerFence){fences.push_back(frame.consumerFence);frame.consumerFence=nullptr;}
                     if(frame.tex){textures.push_back(frame.tex);frame.tex=0;}
+                    frame.width=0;
                 }
+                app.latest=-1;
+                app.reading=-1;
+                app.produced=0;
             }
             for(auto f:fences)glDeleteSync(f);
             for(auto t:textures)glDeleteTextures(1,&t);
@@ -1295,7 +1307,7 @@ void main(){
         const bool useMotion=pending.temporalCandidate&&!cut;
         const bool gpuTemporal=!useMotion && disparityGpu.init();
         captionBox={};
-        if(app.captionMode==1 && !app.interpolate && zip.isDa2){
+        if(app.captionMode==1 && !(app.interpolate && motionReady) && zip.isDa2){
             captionBox=captionFilter.apply(zip.rgba.data(),zip.w,zip.h);
             if(captionBox){
                 // QNN, temporal statistics and the GPU guide must all see the
@@ -1379,9 +1391,17 @@ void main(){
         const float sourceW=std::min(1.f,sourceAspect/canvasAspect);
         const float sourceH=std::min(1.f,canvasAspect/sourceAspect);
         glUniform4f(stereo2dRect,(1.f-sourceW)*.5f,(1.f-sourceH)*.5f,sourceW,sourceH);
+        if(!sbs && pending.zip){
+            const auto& ar=pending.zip->activeRect;
+            glUniform4f(stereo2dActive,ar[0],ar[1],ar[2],ar[3]);
+        }else{
+            glUniform4f(stereo2dActive,0.f,0.f,1.f,1.f);
+        }
         for(int i=0;i<2;i++){
-            glViewport(i*W+(slot-w)/2,(H-h)/2,w,h);
+            const int vx=i*W+(slot-w)/2, vy=(H-h)/2;
+            glViewport(vx,vy,w,h);
             glUniform1i(stereo2dEye,i);
+            glUniform2f(stereo2dEyeOrigin,float(vx),float(vy));
             glUniform1f(stereo2dOffset,shift);
             glDrawArrays(GL_TRIANGLES,0,3);
         }
@@ -1396,6 +1416,7 @@ void main(){
             const float size=inspection==1?1.f:std::min(.298f*W/w,.342f*H/h);
             const int dw=std::max(1,int(std::lround(w*size))),dh=std::max(1,int(std::lround(h*size)));
             const int dx=inspection==1?slot+(slot-dw)/2:W-dw-W/55,dy=inspection==1?(H-dh)/2:H-dh-H/32;
+            glActiveTexture(GL_TEXTURE1);glBindTexture(GL_TEXTURE_2D,depthTex);
             glUseProgram(gray);glUniform1i(grayDepth,1);
             glUniform2f(grayPx,float(dw),float(dh));
             glUniform1f(grayInverse,shift>0.f?1.f/Disparity::Exponent:0.f);
@@ -1438,7 +1459,19 @@ void main(){
         }
         const float safeConv=computeSafeConv(convBase,shift,scrW,scrD);
         glUniform1f(intermediateConv,safeConv);
-        for(int i=0;i<2;i++){glViewport(i*W+(slot-w)/2,(H-h)/2,w,h);glUniform1i(intermediateEye,i);glDrawArrays(GL_TRIANGLES,0,3);}
+        if(pending.zip){
+            const auto& ar=pending.zip->activeRect;
+            glUniform4f(intermediateActive,ar[0],ar[1],ar[2],ar[3]);
+        }else{
+            glUniform4f(intermediateActive,0.f,0.f,1.f,1.f);
+        }
+        for(int i=0;i<2;i++){
+            const int vx=i*W+(slot-w)/2, vy=(H-h)/2;
+            glViewport(vx,vy,w,h);
+            glUniform1i(intermediateEye,i);
+            glUniform2f(intermediateEyeOrigin,float(vx),float(vy));
+            glDrawArrays(GL_TRIANGLES,0,3);
+        }
         if(inspection){
             const float size=inspection==1?1.f:std::min(.298f*W/w,.342f*H/h);
             const int dw=std::max(1,int(std::lround(w*size))),dh=std::max(1,int(std::lround(h*size)));
@@ -1632,9 +1665,13 @@ void main(){
                 LOGI("PIPE_TIMING width=%d processMs=%.4f dispHostMs=%.4f",pzip.w,millis(started),dispHostMs);
                 if(gpuSurface&&millis(stats)>3000){
                     const float effShift=shift*pzip.sceneScale;
-                    const float conv=computeSafeConv(pzip.convState,effShift,
-                        app.screen.width>0?app.screen.width*0.1f:5.2f,
-                        app.screen.distance>0?app.screen.distance*0.1f:3.1f);
+                    float scrW=5.2f, scrD=3.1f;
+                    {
+                        std::lock_guard lock(app.uiMutex);
+                        if(app.screen.width>0) scrW=app.screen.width*0.1f;
+                        if(app.screen.distance>0) scrD=app.screen.distance*0.1f;
+                    }
+                    const float conv=computeSafeConv(pzip.convState,effShift,scrW,scrD);
                     diag.schedule(disparityGpu.bOutLast,pzip.w,pzip.h,effShift,conv);
                 }
 #endif
@@ -1657,7 +1694,10 @@ void main(){
                     skips+=signal>got?int(signal-got-1):0;
                     got=signal;
                     glActiveTexture(GL_TEXTURE0);
-                    require(ASurfaceTexture_updateTexImage(texture)==0,"updateTexImage");
+                    if(ASurfaceTexture_updateTexImage(texture)!=0){
+                        LOGE("updateTexImage failed transiently; skipping frame");
+                        continue;
+                    }
                     ASurfaceTexture_getTransformMatrix(texture,transform);
                     const int64_t now=ASurfaceTexture_getTimestamp(texture);
                     if(latched&&!reset&&now>0&&now==timestamp) continue;
@@ -1693,7 +1733,8 @@ void main(){
                 frames++;++fpsRealCnt;++fpsOutCnt;flushFps(false);
                 if(havePrevious&&timestamp>previousPts){
                     const int64_t delta=timestamp-previousPts;
-                    sourcePeriod=sourcePeriod?std::llround(.8*double(sourcePeriod)+.2*double(delta)):delta;
+                    if(delta>=1000000LL&&delta<=200000000LL)
+                        sourcePeriod=sourcePeriod?std::llround(.8*double(sourcePeriod)+.2*double(delta)):delta;
                     app.outputPeriodNs=sourcePeriod;
                 }
                 previousIndex=cur;previousPts=timestamp;havePrevious=true;
@@ -1707,7 +1748,8 @@ void main(){
                 frames++;++fpsRealCnt;++fpsOutCnt;flushFps(false);
                 if(havePrevious&&timestamp>previousPts){
                     const int64_t delta=timestamp-previousPts;
-                    sourcePeriod=sourcePeriod?std::llround(.8*double(sourcePeriod)+.2*double(delta)):delta;
+                    if(delta>=1000000LL&&delta<=200000000LL)
+                        sourcePeriod=sourcePeriod?std::llround(.8*double(sourcePeriod)+.2*double(delta)):delta;
                     app.outputPeriodNs=sourcePeriod;
                 }
                 previousIndex=cur;previousPts=timestamp;havePrevious=true;

@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdlib>
 #include "controls.h"
 #include "refresh.h"
 
@@ -407,6 +408,7 @@ void main(){
         GLuint dest=sw.begin();
         bool copied=false;
         if(copyImage&&cur.width==sw.w){
+            while(glGetError()!=GL_NO_ERROR){}
             // Bitwise transfer. Input RGBA8 already contains display sRGB codes.
             copyImage(cur.tex,GL_TEXTURE_2D,0,i*cur.width,0,0,dest,GL_TEXTURE_2D,0,0,0,0,sw.w,sw.h,1);
             GLenum error=glGetError();

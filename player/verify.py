@@ -44,7 +44,7 @@ def package(path=None):
         if legacy:
             need(len({z.read(f"assets/zip_{w}.param") for w in WIDTHS})==len(WIDTHS),"duplicate input graphs")
         else:
-            for lib in ("libQnnHtp","libQnnHtpV69Stub","libQnnHtpV69Skel","libQnnSystem"):
+            for lib in ("libQnnHtp","libQnnHtpV69Stub","libQnnHtpV69Skel","libQnnHtpV69CalculatorStub","libCalculator_skel","libQnnSystem"):
                 need(z.getinfo(f"lib/arm64-v8a/{lib}.so").file_size>0,lib)
         native=z.read("lib/arm64-v8a/libpilivr.so")
         dex=z.read("classes.dex")

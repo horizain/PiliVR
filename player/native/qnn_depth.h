@@ -6,8 +6,10 @@
 #include <cmath>
 #include <chrono>
 #include "qnn_rgb.h"
+#include <cstdarg>
 #include <cstdlib>
 #include <cstdint>
+#include <mutex>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -142,7 +144,7 @@ public:
         }
         const QnnInterface_t** providers = nullptr;
         uint32_t numProviders = 0;
-        if (getProviders(&providers, &numProviders) != QNN_SUCCESS || numProviders == 0) {
+        if (getProviders(&providers, &numProviders) != QNN_SUCCESS || !providers || numProviders == 0 || !providers[0]) {
             PILIVR_QNN_LOGE("QNN getProviders failed");
             return;
         }
@@ -179,10 +181,16 @@ public:
             return;
         }
 
-        const float inScale = inMeta_.quant.scaleOffsetEncoding.scale;
-        const int32_t inOffset = inMeta_.quant.scaleOffsetEncoding.offset;
         const bool isUint8 = (inMeta_.dataType == QNN_DATATYPE_UINT_8);
         const bool isUfixed8 = (inMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_8);
+        const bool hasScaleOffset = (inMeta_.quant.quantizationEncoding == QNN_QUANTIZATION_ENCODING_SCALE_OFFSET);
+        if ((isUfixed8 || inMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_16) && !hasScaleOffset) {
+            PILIVR_QNN_LOGE("QNN missing SCALE_OFFSET quantization encoding for %s (enc=%u)",
+                            graphName.c_str(), (unsigned)inMeta_.quant.quantizationEncoding);
+            return;
+        }
+        const float inScale = hasScaleOffset ? inMeta_.quant.scaleOffsetEncoding.scale : 1.0f;
+        const int32_t inOffset = hasScaleOffset ? inMeta_.quant.scaleOffsetEncoding.offset : 0;
         if (isRawByteU8Quant(isUint8, isUfixed8, inScale, inOffset)) {
             inPackMode_ = InputPackMode::RawByteU8;
             inU8_.resize(inElems);
@@ -222,7 +230,7 @@ public:
     }
 
     ~QnnDepth() {
-        if (perfInfra_ && powerConfigId_ != 0 && perfInfra_->destroyPowerConfigId) {
+        if (perfInfra_ && hasPowerConfig_ && perfInfra_->destroyPowerConfigId) {
             perfInfra_->destroyPowerConfigId(powerConfigId_);
         }
         if (api_) {
@@ -350,7 +358,7 @@ private:
             m.quant = t.v2.quantizeParams;
             if (t.v2.dimensions && t.v2.rank > 0 && t.v2.rank <= 8)
                 m.dims.assign(t.v2.dimensions, t.v2.dimensions + t.v2.rank);
-        } else {
+        } else if (t.version == QNN_TENSOR_VERSION_1) {
             m.id = t.v1.id;
             m.name = t.v1.name ? t.v1.name : "";
             m.type = t.v1.type;
@@ -358,6 +366,8 @@ private:
             m.quant = t.v1.quantizeParams;
             if (t.v1.dimensions && t.v1.rank > 0 && t.v1.rank <= 8)
                 m.dims.assign(t.v1.dimensions, t.v1.dimensions + t.v1.rank);
+        } else {
+            PILIVR_QNN_LOGE("QNN unsupported tensor version=%u", (unsigned)t.version);
         }
         return m;
     }
@@ -373,7 +383,7 @@ private:
         if (!getSys) { dlclose(sysLib); return false; }
         const QnnSystemInterface_t** sysProviders = nullptr;
         uint32_t numSys = 0;
-        if (getSys(&sysProviders, &numSys) != QNN_SUCCESS || numSys == 0) {
+        if (getSys(&sysProviders, &numSys) != QNN_SUCCESS || !sysProviders || numSys == 0 || !sysProviders[0]) {
             dlclose(sysLib); return false;
         }
         const auto& sysApi = sysProviders[0]->QNN_SYSTEM_INTERFACE_VER_NAME;
@@ -438,6 +448,7 @@ private:
         perfInfra_ = &htpInfra->perfInfra;
         if (!perfInfra_->createPowerConfigId || !perfInfra_->setPowerConfig) return;
         if (perfInfra_->createPowerConfigId(0, 0, &powerConfigId_) != QNN_SUCCESS) return;
+        hasPowerConfig_ = true;
 
         QnnHtpPerfInfrastructure_PowerConfig_t dcvs{};
         dcvs.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3;
@@ -482,6 +493,7 @@ private:
     Qnn_GraphHandle_t graph_ = nullptr;
     const QnnHtpDevice_PerfInfrastructure_t* perfInfra_ = nullptr;
     uint32_t powerConfigId_ = 0;
+    bool hasPowerConfig_ = false;
     bool ok_ = false;
 };
 

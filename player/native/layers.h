@@ -106,6 +106,7 @@ struct RenderSet {
             glBindFramebuffer(GL_FRAMEBUFFER,highFbo);
             glViewport(0,0,size,size);
         }
+        glDisable(GL_SCISSOR_TEST);
         glClearColor(0,0,0,0);
         glClear(GL_COLOR_BUFFER_BIT);
     }

@@ -17,7 +17,7 @@ struct CaptionLayers {
         glDisable(GL_BLEND);
     }
     void protect(GLuint movie,const CaptionBox& box,int dw,int dh,float shift,int W,int H,int w,int h){
-        if(!box)return;
+        if(!box||dw<=0||dh<=0)return;
         if(!hard)hard=program(R"glsl(#version 300 es
 precision highp float;
 uniform highp sampler2D src;
@@ -38,10 +38,12 @@ void main(){
                     float(box.top)/dh,float(box.right)/dw+margin,float(box.bottom)/dh);
         const int y0=std::max(0,int((float(box.top)/dh-.024f)*h));
         const int y1=std::min(h,int((float(box.bottom)/dh+.024f)*h)+1);
+        if(y1<=y0)return;
+        const GLboolean hadScissor=glIsEnabled(GL_SCISSOR_TEST);
         glEnable(GL_SCISSOR_TEST);
         glScissor(0,(H-h)/2+h-y1,2*W,y1-y0);
         both(W,H,w,h);
-        glDisable(GL_SCISSOR_TEST);
+        if(!hadScissor)glDisable(GL_SCISSOR_TEST);
         glcheck("caption protection");
     }
     void overlay(GLuint layer,const float* transform,int W,int H,int w,int h){

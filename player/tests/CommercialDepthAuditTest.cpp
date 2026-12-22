@@ -37,7 +37,7 @@ int main(){
                     for(int x=0;x+1<W;x++){
                         const float slope=std::abs(out[y*W+x+1]-out[y*W+x])*shift*W;
                         maxDx=std::max(maxDx,slope);
-                        if(slope>0.5501f) inversions++;
+                        if(slope>0.4201f) inversions++;
                     }
                     // Endpoints anchored strictly at 0.5
                     assert(std::abs(out[y*W]-0.5f)<1e-6f);
@@ -47,7 +47,7 @@ int main(){
                     for(int x=0;x<W;x++){
                         const float slope=std::abs(out[(y+1)*W+x]-out[y*W+x])*shift*H*(16.f/9.f);
                         maxDy=std::max(maxDy,slope);
-                        if(slope>0.8001f) inversions++;
+                        if(slope>0.5201f) inversions++;
                     }
                 }
             }

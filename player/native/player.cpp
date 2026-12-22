@@ -48,15 +48,18 @@ static Screen screenSpec(int eye,int width,int distance){
 JNI_FN(boot)(JNIEnv* env,jobject activity,jobject assets,jstring path,jint eye,jint width,jint distance,jint windowMm,jint windowWidthMm){
     std::lock_guard lock(currentMutex);
     if(current && env->IsSameObject(current->activity,activity) && !current->quit)return;
+    if(!path)return;
+    const char* dir=env->GetStringUTFChars(path,nullptr);
+    if(!dir)return;
+    std::string cachePath=std::string(dir)+"/zip-20261020-512.cache";
+    env->ReleaseStringUTFChars(path,dir);
     if(current)current->requestStop();
     current=std::make_shared<App>(env,activity,assets);
     current->screen=screenSpec(eye,width,distance);
     current->renderWidth=current->screen.eye;
     current->windowMm=std::clamp(int(windowMm),1550,3650);
     current->windowWidthMm=std::clamp(int(windowWidthMm),1650,4850);
-    const char* dir=env->GetStringUTFChars(path,nullptr); if(!dir)return;
-    current->cachePath=std::string(dir)+"/zip-20261020-512.cache";
-    env->ReleaseStringUTFChars(path,dir);
+    current->cachePath=std::move(cachePath);
     std::thread(runSession,current).detach();
 }
 JNI_FN(screen)(JNIEnv* env,jobject self,jint eye,jint width,jint distance){
@@ -71,7 +74,7 @@ JNI_FN(shutdown)(JNIEnv* env,jobject self){
         // Java releases the SurfaceTexture immediately after this call. Wait
         // until Theater has joined the video worker and destroyed its GL use.
         std::unique_lock lock(app->lifecycleMutex);
-        app->lifecycleCv.wait(lock,[&]{return app->sessionDone;});
+        app->lifecycleCv.wait_for(lock,std::chrono::seconds(3),[&]{return app->sessionDone;});
     }
 }
 extern "C" JNIEXPORT jboolean JNICALL
@@ -83,7 +86,10 @@ JNI_FN(recenter)(JNIEnv* env,jobject self){
     if(auto app=get(env,self))app->center++;
 }
 JNI_FN(newFrame)(JNIEnv* env,jobject self){
-    if(auto app=get(env,self)) {app->signaled++;app->cv.notify_one();}
+    if(auto app=get(env,self)) {
+        {std::lock_guard lock(app->workMutex);app->signaled++;}
+        app->cv.notify_one();
+    }
 }
 JNI_FN(subtitles)(JNIEnv* env,jobject self,jint mode){
     if(auto app=get(env,self)){
@@ -105,8 +111,10 @@ JNI_FN(testAim)(JNIEnv* env,jobject self,jint x,jint y,jint click){
     }
 }
 JNI_FN(proof)(JNIEnv* env,jobject self,jstring directory){
+    if(!directory)return;
     if(auto app=get(env,self)){
         const char* s=env->GetStringUTFChars(directory,nullptr);
+        if(!s)return;
         std::lock_guard lock(app->uiMutex);
         app->sampleDirectory=s;
         app->sampleStream=app->stream.load();

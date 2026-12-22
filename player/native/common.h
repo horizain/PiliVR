@@ -118,6 +118,7 @@ void main(){
         if(!ok){
             char info[2048]{};
             glGetShaderInfoLog(sh,sizeof(info),nullptr,info);
+            glDeleteShader(sh);
             throw std::runtime_error(info);
         }
         return sh;
@@ -135,7 +136,8 @@ void main(){
     return p;
 }
 inline GLuint makeTexture(int w,int h,GLenum fmt=GL_RGBA8,bool external=false) {
-    GLuint tex;
+    GLuint tex=0;
+    glActiveTexture(GL_TEXTURE0);
     glGenTextures(1,&tex);
     GLenum target=external?GL_TEXTURE_EXTERNAL_OES:GL_TEXTURE_2D;
     glBindTexture(target,tex);
@@ -218,6 +220,8 @@ struct App {
         ready=env->GetMethodID(cls,"onReady","()V");
         failed=env->GetMethodID(cls,"onFailure","(Ljava/lang/String;)V");
         env->DeleteLocalRef(cls);
+        checkJNI(env);
+        require(command&&pointer&&eyes&&display&&focus&&makeSurface&&ready&&failed,"JNI callbacks");
     }
     void checkJNI(JNIEnv* env){
         if (env->ExceptionCheck()){
@@ -232,6 +236,6 @@ struct App {
         env->DeleteLocalRef(msg);
         if(env->ExceptionCheck()){ env->ExceptionDescribe(); env->ExceptionClear(); }
     }
-    void requestStop(){quit=true;cv.notify_all();}
-    void refresh(){revision++;cv.notify_all();}
+    void requestStop(){{std::lock_guard lock(workMutex);quit=true;}cv.notify_all();}
+    void refresh(){{std::lock_guard lock(workMutex);revision++;}cv.notify_all();}
 };

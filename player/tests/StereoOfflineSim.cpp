@@ -179,15 +179,22 @@ static Vec3 sampleAdaptive(const ImageRGB& movie, float qx, float qy) {
     const Vec3 r = movie.sample(clampf(qx + px, 0.f, 1.f), qy);
     const Vec3 t = movie.sample(qx, clampf(qy - py, 0.f, 1.f));
     const Vec3 b = movie.sample(qx, clampf(qy + py, 0.f, 1.f));
-    const Vec3 mn = {std::min({c.r, l.r, r.r, t.r, b.r}),
-                     std::min({c.g, l.g, r.g, t.g, b.g}),
-                     std::min({c.b, l.b, r.b, t.b, b.b})};
-    const Vec3 mx = {std::max({c.r, l.r, r.r, t.r, b.r}),
-                     std::max({c.g, l.g, r.g, t.g, b.g}),
-                     std::max({c.b, l.b, r.b, t.b, b.b})};
-    const Vec3 avg = (l + r + t + b) * 0.25f;
-    const Vec3 sh = c + (c - avg) * 0.20f;
-    return {clampf(sh.r, mn.r, mx.r), clampf(sh.g, mn.g, mx.g), clampf(sh.b, mn.b, mx.b)};
+    auto luma = [](const Vec3& v) { return 0.2126f * v.r + 0.7152f * v.g + 0.0722f * v.b; };
+    const float lC = luma(c), lL = luma(l), lR = luma(r), lT = luma(t), lB = luma(b);
+    const float mnL = std::min({lC, lL, lR, lT, lB});
+    const float mxL = std::max({lC, lL, lR, lT, lB});
+    const float hitMin = mnL / std::max(4.0f * mxL, 1e-4f);
+    const float hitMax = (1.0f - mxL) / std::max(4.0f * (1.0f - mnL), 1e-4f);
+    const float lobe = std::max(std::min(hitMin, hitMax), 0.0f);
+    const float noiseGate = smoothstep(0.015f, 0.065f, mxL - mnL);
+    const float darkGate = smoothstep(0.025f, 0.12f, mxL);
+    const float w = -std::min(lobe, 0.10f) * noiseGate * darkGate;
+    const float denom = std::max(1.0f + 4.0f * w, 0.5f);
+    return {
+        clampf((c.r + w * (l.r + r.r + t.r + b.r)) / denom, 0.0f, 1.0f),
+        clampf((c.g + w * (l.g + r.g + t.g + b.g)) / denom, 0.0f, 1.0f),
+        clampf((c.b + w * (l.b + r.b + t.b + b.b)) / denom, 0.0f, 1.0f),
+    };
 }
 
 struct EyeRender {
@@ -260,7 +267,7 @@ static EyeRender renderEyeStereo2D(const ImageRGB& movie, const ImageGray& depth
     // Pass 2: GAPW Jacobian + priority-cascade disocclusion fill + Floating Stereo Window.
     const float bgDir = (effOff < 0.0f) ? -1.0f : 1.0f;
     const float probeStep = std::max(dTexX * 2.0f, absOff * 0.16f);
-    const float lipSpan = 2.0f * probeStep * 0.28f / std::max(absOff, 0.005f);
+    const float lipSpan = 2.0f * probeStep * 0.42f / std::max(absOff, 0.005f);
     const float bgStep = std::max(dTexX * 2.4f, absOff * 0.20f);
 
     for (int iy = 0; iy < H; ++iy) {
@@ -592,7 +599,7 @@ static void runStressSuite(const std::string& dumpDir, int& fails) {
 int main(int argc, char** argv) {
     std::string rgbPath, depthPath, outPrefix, dumpDir;
     float offset = 0.045f;
-    float convBase = 0.0f;
+    float convBase = 0.06f;
     bool runTests = (argc == 1);
 
     for (int i = 1; i < argc; ++i) {

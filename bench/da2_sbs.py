@@ -61,7 +61,7 @@ def build(tmp):
     code += section(video, "    static float effectiveShift(", "    void draw2d(")
     # Run a separate diagnostic pass after the untouched app shader.
     fs = shader(video,"stereo2d")
-    audit = fs.replace("color=vec4(fg*edgeMask,1.);", """
+    audit = fs.replace("color=vec4(outRgb,1.);", """
     float code=floor(clamp(.5+10.*(finalX-uv.x),0.,1.)*65535.+.5);
     color=vec4(fillAlpha,floor(code/256.)/255.,mod(code,256.)/255.,edgeMask);
     """)

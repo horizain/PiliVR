@@ -115,8 +115,8 @@ static void stereoSurface(){
             for(int i=0;i<w*h;i++){
                 assert(d[i]>=0&&d[i]<=1);
                 if(i%w==0||i%w==w-1)assert(d[i]==.5f);
-                if(i%w)assert(std::abs(d[i]-d[i-1])*s*w<.5501f);
-                if(i>=w)assert(std::abs(d[i]-d[i-w])*s*h*aspect<.8001f);
+                if(i%w)assert(std::abs(d[i]-d[i-1])*s*w<.4201f);
+                if(i>=w)assert(std::abs(d[i]-d[i-w])*s*h*aspect<.5201f);
             }
         }
     }

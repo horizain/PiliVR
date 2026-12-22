@@ -230,13 +230,13 @@ int main() {
             const float dFgSide = sampleBilinear1D(dRow, W, xFgProbe);
             const float dBgSide = sampleBilinear1D(dRow, W, xBgProbe);
             const float disoccSlope = dFgSide - dBgSide;
-            const float lipSpan = 2.f * probeStep * 0.28f / std::max(absOff, 0.005f);
+            const float lipSpan = 2.f * probeStep * 0.42f / std::max(absOff, 0.005f);
             const float normSlope = disoccSlope / std::max(lipSpan, 0.02f);
             const float disoccW = smoothstepf(0.30f, 0.65f, normSlope);
             const float rampPos = std::clamp((dFgSide - d) / std::max(disoccSlope, 0.001f), 0.f, 1.f);
             const float bgRoom = (bgDir < 0.f) ? clampedX : (1.f - clampedX);
             const float borderSafe = smoothstepf(probeStep * 1.5f, probeStep * 3.5f, bgRoom);
-            const float fillAlpha = disoccW * smoothstepf(0.15f, 0.55f, rampPos) * borderSafe;
+            const float fillAlpha = disoccW * smoothstepf(0.20f, 0.60f, rampPos) * borderSafe;
             outDisoccSlope = disoccSlope;
             outFillAlpha = fillAlpha;
 
@@ -336,7 +336,9 @@ int main() {
                  "if(remaining<=0.02) break;",
                  "smoothstep(0.20,0.60,rampPos)",
                  "float borderSafe=smoothstep(probeStep*1.5,probeStep*3.5,bgRoom);",
-                 "if(xkRaw<0.0||xkRaw>1.0) continue;",
+                 "if(xkRaw<activeRect.x||xkRaw>activeRect.z) continue;",
+                 "return clamp(sharp,0.0,1.0);",
+                 "ignDither(floor(gl_FragCoord.xy-eyeOrigin))*edgeMask",
                  "float fwMargin=absOff*max(0.0,finalDisp);",
                  "float edgeMask=1.0-smoothstep(0.0,0.008,max(outside,fwExcess));"}) {
             assert(sStereo.find(token) != std::string::npos);
