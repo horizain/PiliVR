@@ -20,6 +20,7 @@
 #include "System/QnnSystemInterface.h"
 #include "HTP/QnnHtpDevice.h"
 #include "HTP/QnnHtpPerfInfrastructure.h"
+#include "qnn_io_pack.h"
 
 namespace pilivr_qnn {
 
@@ -134,44 +135,50 @@ public:
 
         const size_t inElems = inMeta_.elemCount();
         const size_t outElems = outMeta_.elemCount();
-        if (inMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_8) {
-            inU8_.resize(inElems);
-        } else if (inMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_16) {
-            inU16_.resize(inElems);
-        } else {
-            inF32_.resize(inElems);
+        if (!validateIoElemCounts(w_, h_, inElems, outElems)) {
+            PILIVR_QNN_LOGE("QNN tensor shape mismatch for %s: expected %dx%d (in=%zu out=%zu), got in=%zu out=%zu",
+                            graphName.c_str(), w_, h_, size_t(w_) * h_ * 3, size_t(w_) * h_, inElems, outElems);
+            return;
         }
+
+        const float inScale = inMeta_.quant.scaleOffsetEncoding.scale;
+        const int32_t inOffset = inMeta_.quant.scaleOffsetEncoding.offset;
+        const bool isUint8 = (inMeta_.dataType == QNN_DATATYPE_UINT_8);
+        const bool isUfixed8 = (inMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_8);
+        if (isRawByteU8Quant(isUint8, isUfixed8, inScale, inOffset)) {
+            inPackMode_ = InputPackMode::RawByteU8;
+            inU8_.resize(inElems);
+        } else if (isUfixed8) {
+            inPackMode_ = InputPackMode::QuantizedU8;
+            inU8_.resize(inElems);
+            buildU8InputLut(inU8Lut_, /*rawByte=*/false, imageNetNorm_, inScale, inOffset);
+        } else if (inMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_16) {
+            inPackMode_ = InputPackMode::QuantizedU16;
+            inU16_.resize(inElems);
+            buildU16InputLut(inU16Lut_, imageNetNorm_, inScale, inOffset);
+        } else if (inMeta_.dataType == QNN_DATATYPE_FLOAT_32) {
+            inPackMode_ = InputPackMode::Float32;
+            inF32_.resize(inElems);
+            buildF32InputLut(inF32Lut_, imageNetNorm_);
+        } else {
+            PILIVR_QNN_LOGE("QNN unsupported input dataType=0x%x for %s", (unsigned)inMeta_.dataType, graphName.c_str());
+            return;
+        }
+
         if (outMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_8) {
             outU8_.resize(outElems);
         } else if (outMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_16) {
             outU16_.resize(outElems);
+        } else if (outMeta_.dataType != QNN_DATATYPE_FLOAT_32) {
+            PILIVR_QNN_LOGE("QNN unsupported output dataType=0x%x for %s", (unsigned)outMeta_.dataType, graphName.c_str());
+            return;
         }
 
-        if (inMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_8) {
-            const float scale = inMeta_.quant.scaleOffsetEncoding.scale;
-            const int32_t offset = inMeta_.quant.scaleOffsetEncoding.offset;
-            const float invScale = (scale > 0.f) ? (1.f / scale) : 255.f;
-            const float bias = -float(offset) + 0.5f;
-            if (imageNetNorm_) {
-                static constexpr float kMean[3] = {0.485f, 0.456f, 0.406f};
-                static constexpr float kStd[3]  = {0.229f, 0.224f, 0.225f};
-                for (int c = 0; c < 3; ++c) {
-                    for (int v = 0; v < 256; ++v) {
-                        const float f = (float(v) * (1.f / 255.f) - kMean[c]) / kStd[c];
-                        inU8Lut_[c][v] = (uint8_t)std::clamp(int(std::floor(f * invScale + bias)), 0, 255);
-                    }
-                }
-            } else {
-                for (int v = 0; v < 256; ++v) {
-                    const uint8_t q = (uint8_t)std::clamp(int((float(v) * (1.f / 255.f)) * invScale + bias), 0, 255);
-                    inU8Lut_[0][v] = inU8Lut_[1][v] = inU8Lut_[2][v] = q;
-                }
-            }
-        }
         ok_ = true;
-        PILIVR_QNN_LOGI("QNN HTP V69 ready: %dx%d graph=%s in(id=%u,dt=0x%x) out(id=%u,dt=0x%x) (%.2f MB)",
+        PILIVR_QNN_LOGI("QNN HTP V69 ready: %dx%d graph=%s in(id=%u,dt=0x%x,scale=%.5f,off=%d,raw=%d) out(id=%u,dt=0x%x) (%.2f MB)",
                         w_, h_, graphName.c_str(),
-                        inMeta_.id, (unsigned)inMeta_.dataType,
+                        inMeta_.id, (unsigned)inMeta_.dataType, inScale, inOffset,
+                        inPackMode_ == InputPackMode::RawByteU8 ? 1 : 0,
                         outMeta_.id, (unsigned)outMeta_.dataType,
                         binSize / (1024.0 * 1024.0));
     }
@@ -197,42 +204,24 @@ public:
 
         Qnn_Tensor_t inT = QNN_TENSOR_INIT;
         fillTensorDesc(inT, inMeta_);
-        if (inMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_8) {
-            uint8_t* dst = inU8_.data();
-            for (size_t i = 0; i < n; ++i) {
-                const uint8_t* p = rgba + i * 4;
-                dst[i * 3 + 0] = inU8Lut_[0][p[0]];
-                dst[i * 3 + 1] = inU8Lut_[1][p[1]];
-                dst[i * 3 + 2] = inU8Lut_[2][p[2]];
-            }
+        if (inPackMode_ == InputPackMode::RawByteU8) {
+            packRgbaToRawRgbU8(rgba, inU8_.data(), n);
             if (inT.version == QNN_TENSOR_VERSION_2) { inT.v2.clientBuf.data = inU8_.data(); inT.v2.clientBuf.dataSize = (uint32_t)inU8_.size(); }
             else { inT.v1.clientBuf.data = inU8_.data(); inT.v1.clientBuf.dataSize = (uint32_t)inU8_.size(); }
-        } else if (inMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_16) {
-            const float scale = inMeta_.quant.scaleOffsetEncoding.scale;
-            const int32_t offset = inMeta_.quant.scaleOffsetEncoding.offset;
-            const float mul = (scale > 0.f) ? ((1.f / 255.f) / scale) : 257.f;
-            const float bias = -float(offset) + 0.5f;
-            uint16_t* dst = inU16_.data();
-            for (size_t i = 0; i < n; ++i) {
-                const uint8_t* p = rgba + i * 4;
-                dst[i * 3 + 0] = (uint16_t)std::clamp(int(p[0] * mul + bias), 0, 65535);
-                dst[i * 3 + 1] = (uint16_t)std::clamp(int(p[1] * mul + bias), 0, 65535);
-                dst[i * 3 + 2] = (uint16_t)std::clamp(int(p[2] * mul + bias), 0, 65535);
-            }
+        } else if (inPackMode_ == InputPackMode::QuantizedU8) {
+            packRgbaWithU8Lut(rgba, inU8_.data(), n, inU8Lut_);
+            if (inT.version == QNN_TENSOR_VERSION_2) { inT.v2.clientBuf.data = inU8_.data(); inT.v2.clientBuf.dataSize = (uint32_t)inU8_.size(); }
+            else { inT.v1.clientBuf.data = inU8_.data(); inT.v1.clientBuf.dataSize = (uint32_t)inU8_.size(); }
+        } else if (inPackMode_ == InputPackMode::QuantizedU16) {
+            packRgbaWithU16Lut(rgba, inU16_.data(), n, inU16Lut_);
             const uint32_t bytes = (uint32_t)(inU16_.size() * sizeof(uint16_t));
             if (inT.version == QNN_TENSOR_VERSION_2) { inT.v2.clientBuf.data = inU16_.data(); inT.v2.clientBuf.dataSize = bytes; }
             else { inT.v1.clientBuf.data = inU16_.data(); inT.v1.clientBuf.dataSize = bytes; }
         } else {
-            const float inv = 1.f / 255.f;
-            float* dst = inF32_.data();
-            for (size_t i = 0; i < n; ++i) {
-                const uint8_t* p = rgba + i * 4;
-                dst[i * 3 + 0] = p[0] * inv;
-                dst[i * 3 + 1] = p[1] * inv;
-                dst[i * 3 + 2] = p[2] * inv;
-            }
-            if (inT.version == QNN_TENSOR_VERSION_2) { inT.v2.clientBuf.data = inF32_.data(); inT.v2.clientBuf.dataSize = (uint32_t)(inF32_.size() * sizeof(float)); }
-            else { inT.v1.clientBuf.data = inF32_.data(); inT.v1.clientBuf.dataSize = (uint32_t)(inF32_.size() * sizeof(float)); }
+            packRgbaWithF32Lut(rgba, inF32_.data(), n, inF32Lut_);
+            const uint32_t bytes = (uint32_t)(inF32_.size() * sizeof(float));
+            if (inT.version == QNN_TENSOR_VERSION_2) { inT.v2.clientBuf.data = inF32_.data(); inT.v2.clientBuf.dataSize = bytes; }
+            else { inT.v1.clientBuf.data = inF32_.data(); inT.v1.clientBuf.dataSize = bytes; }
         }
 
         Qnn_Tensor_t outT = QNN_TENSOR_INIT;
@@ -256,19 +245,13 @@ public:
         }
 
         if (outMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_8) {
-            const float scale = outMeta_.quant.scaleOffsetEncoding.scale;
-            const int32_t offset = outMeta_.quant.scaleOffsetEncoding.offset;
-            const uint8_t* src = outU8_.data();
-            for (size_t i = 0; i < n; ++i) {
-                outDepth[i] = (float(src[i]) + float(offset)) * scale;
-            }
+            dequantizeU8(outU8_.data(), outDepth, n,
+                         outMeta_.quant.scaleOffsetEncoding.scale,
+                         outMeta_.quant.scaleOffsetEncoding.offset);
         } else if (outMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_16) {
-            const float scale = outMeta_.quant.scaleOffsetEncoding.scale;
-            const int32_t offset = outMeta_.quant.scaleOffsetEncoding.offset;
-            const uint16_t* src = outU16_.data();
-            for (size_t i = 0; i < n; ++i) {
-                outDepth[i] = (float(src[i]) + float(offset)) * scale;
-            }
+            dequantizeU16(outU16_.data(), outDepth, n,
+                          outMeta_.quant.scaleOffsetEncoding.scale,
+                          outMeta_.quant.scaleOffsetEncoding.offset);
         }
         return true;
     }
@@ -422,7 +405,10 @@ private:
 
     int w_ = 0, h_ = 0;
     bool imageNetNorm_ = false;
+    InputPackMode inPackMode_ = InputPackMode::Unsupported;
     uint8_t inU8Lut_[3][256]{};
+    uint16_t inU16Lut_[3][256]{};
+    float inF32Lut_[3][256]{};
     TensorMeta inMeta_, outMeta_;
     std::vector<uint8_t> inU8_, outU8_;
     std::vector<uint16_t> inU16_, outU16_;

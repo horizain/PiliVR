@@ -441,7 +441,7 @@ void main(){
 precision highp float;
 uniform highp sampler2D depthMap;
 uniform highp vec2 px;
-uniform highp float inverse;
+uniform highp float invGamma;
 uniform highp float fpsReal;
 uniform highp float fpsInterp;
 uniform int interpOn;
@@ -520,7 +520,7 @@ float drawFpsBadge(highp vec2 fragPx){
 
 void main(){
     float d=texture(depthMap,vec2(uv.x,1.-uv.y)).r;
-    if(inverse>0.)d=pow(max(d*2.-1.,1.e-6),inverse);
+    if(invGamma>0.)d=pow(max(d*2.-1.,1.e-6),invGamma);
     vec2 rim=min(uv,1.-uv)*px;
     vec3 col=vec3(min(rim.x,rim.y)<2.?0.89:d);
     if(px.x>=96.0&&px.y>=64.0){
@@ -998,7 +998,7 @@ void main(){
         intermediateMid=uniform(intermediate,"mid");intermediateOffset=uniform(intermediate,"offset");
         intermediateConv=uniform(intermediate,"convBase");
         intermediateEye=uniform(intermediate,"eye");
-        grayDepth=uniform(gray,"depthMap");grayPx=uniform(gray,"px");grayInverse=uniform(gray,"inverse");
+        grayDepth=uniform(gray,"depthMap");grayPx=uniform(gray,"px");grayInverse=uniform(gray,"invGamma");
         grayFpsReal=uniform(gray,"fpsReal");grayFpsInterp=uniform(gray,"fpsInterp");grayInterpOn=uniform(gray,"interpOn");
 
         pipelines=std::make_unique<ncnn::PipelineCache>(ncnn::get_gpu_device(0));
