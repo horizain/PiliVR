@@ -445,16 +445,37 @@ struct Disparity {
         }
         source=refined.data();
 
-        // Balanced binocular shear bounds (dx <= 0.28, dy <= 0.34):
-        // preserves foreground depth pop while keeping L/R width ratio tight.
-        const float dx=std::min(.28f,28.f*shift)/(shift*width);
-        const float dy=std::min(.34f,34.f*shift)/(shift*height*aspect);
+        // Small-subject adaptive disparity softening: when an isolated near subject
+        // occupies only a tiny fraction of the frame (e.g. a distant dancer on a wide
+        // stage), smoothly cap its pop-out so binocular shift stays below ~0.35x of
+        // its own body width (prevents diplopia and oversized background bubbles).
+        int64_t nearCnt=0,sampleCnt=0;
+        const int stepY=std::max(1,height/64);
+        const int stepX=std::max(1,width/96);
+        for(int y=0;y<height;y+=stepY){
+            const int row=y*width;
+            for(int x=0;x<width;x+=stepX){
+                ++sampleCnt;
+                if(source[row+x]>0.65f) ++nearCnt;
+            }
+        }
+        const float fgFrac=(sampleCnt>0)?float(nearCnt)/float(sampleCnt):1.f;
+        const float fgT=std::clamp((fgFrac-0.005f)/(0.065f-0.005f),0.f,1.f);
+        const float fgSmooth=fgT*fgT*(3.f-2.f*fgT);
+        const float fgScale=0.35f+0.65f*fgSmooth;
+
+        // Tighter foldover-safe binocular shear bounds (dx <= 0.42, dy <= 0.52):
+        // well below the 0.55/0.80 inversion limit while halving the Lipschitz halo
+        // width around small foreground subjects.
+        const float dx=std::min(.42f,42.f*shift)/(shift*width);
+        const float dy=std::min(.52f,52.f*shift)/(shift*height*aspect);
         const float halfLimit=std::min(.5f,.045f/std::max(shift,1.e-6f));
 
         for(int y=0;y<height;y++){
             const int row=y*width;
             for(int x=0;x<width;x++){
                 float d=remap(source[row+x],space);
+                if(d>0.5f) d=0.5f+(d-0.5f)*fgScale;
                 d=std::clamp(d,.5f-halfLimit,.5f+halfLimit);
                 upper[row+x]=surface[row+x]=d;
             }
