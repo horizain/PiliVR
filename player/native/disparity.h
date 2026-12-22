@@ -246,7 +246,7 @@ struct Disparity {
             const size_t row=size_t(y)*size_t(w);
             for(int x=0;x<w;x++){
                 const size_t i=row+size_t(x);
-                const float v=depth[i];
+                const float v=std::isfinite(depth[i])?depth[i]:0.5f;
                 float q[8];
                 int n=0,farCnt=0;
                 if(y>0&&y<h-1&&x>0&&x<w-1){
@@ -400,13 +400,15 @@ struct Disparity {
             float v[kLutN+1];
             PowLut(){ for(int i=0;i<=kLutN;i++) v[i]=.5f+.5f*std::pow(float(i)/float(kLutN),Exponent); }
         } lut;
+        if(!std::isfinite(depth)) return 0.5f;
         const float t=std::clamp(depth,0.f,1.f)*float(kLutN);
-        const int idx=int(t);
+        const int idx=std::clamp(int(t),0,kLutN);
         if(idx>=kLutN) return 1.f;
         const float f=t-float(idx);
         return std::clamp(lut.v[idx]+f*(lut.v[idx+1]-lut.v[idx]),0.f,1.f);
     }
     static float unmap(float disparity,float /*space*/=1.f){
+        if(!std::isfinite(disparity)) return 0.f;
         const float t=std::clamp(disparity*2.f-1.f,0.f,1.f);
         return std::pow(t,1.f/Exponent);
     }
@@ -432,8 +434,9 @@ struct Disparity {
         boxMean(source,gTmp.data(),width,height,7);
         refined.resize(nPix);
         for(int i=0;i<nPix;i++){
-            const float v=source[i];
-            float r=std::clamp(v+0.24f*(v-gTmp[i]),0.f,1.f);
+            const float v=std::isfinite(source[i])?source[i]:0.5f;
+            const float m=std::isfinite(gTmp[i])?gTmp[i]:v;
+            float r=std::clamp(v+0.24f*(v-m),0.f,1.f);
             // Gentle midground S-curve (smooth cubic) widens front/back separation
             // without clipping near/far plateaus or exceeding safe Panum disparity.
             const float c=r-0.5f;
