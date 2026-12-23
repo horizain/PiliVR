@@ -1,0 +1,7 @@
+mode,scenario,queued,prefetched,canceled,published,in_flight_at_exit
+0,early,181,180,0,180,1
+1,late,180,0,0,180,0
+2,duplicate_pts,180,150,0,180,0
+3,switch_tier,206,180,25,180,1
+4,interpolation,180,0,0,180,0
+5,queue_failure,181,158,0,180,1

@@ -1,0 +1,50 @@
+{
+  "PiliVR-3D.apk": {
+    "sha256": "10b203e7ddabce94bef7a0a2e55df785deeb1e3470c629ba99b8a9325a0ccf91",
+    "size": 137873556,
+    "native": "da6fee36d096c27a2e879fc3456849013d16e6a2041665674b770e1cb3851dd8",
+    "dex": "d408be2dd3a4d86add45759330e076e5fd48598420265710451b528c37f300c7",
+    "demo": "1efe23f7d304862b1c012ac58621d8d7553962921245d6ad63a1195cc5420599",
+    "variant": "da2-a16",
+    "contexts": {
+      "da2_448_a16_htp_v69.bin": "b59f8c128a546f12ad5e969ed8207997bd7d53e83a3d2493a3b3a276dae9d0f0",
+      "da2_518_a16_htp_v69.bin": "74da88dde1e9a131c48303852b6dea7377bd37f3031c09e993200b823f2166d7"
+    }
+  },
+  "DA2-e4-stageB.apk": {
+    "sha256": "d4a783a6ad52a1e12497a4dbcfc6aa8e46bd1803179c703da0a33603c2f9d3ff",
+    "size": 137881748,
+    "native": "56c1cd92cfeb95c25278f39abaa8e52b84f9f8f4e42bbc9daeec61f9689bb387",
+    "dex": "174a3a3073cbca405d6590c5974db7bb46caf4d404bba4c6f96245a36b7777a4",
+    "demo": "1efe23f7d304862b1c012ac58621d8d7553962921245d6ad63a1195cc5420599",
+    "variant": "da2-a16",
+    "contexts": {
+      "da2_448_a16_htp_v69.bin": "b59f8c128a546f12ad5e969ed8207997bd7d53e83a3d2493a3b3a276dae9d0f0",
+      "da2_518_a16_htp_v69.bin": "74da88dde1e9a131c48303852b6dea7377bd37f3031c09e993200b823f2166d7"
+    }
+  },
+  "PiliVR-E4-30fps.apk": {
+    "sha256": "0ba6a64ae55c77bb5b7c254981d7dfe498ba2c272f67f99505875373ec9e5b21",
+    "size": 157034644,
+    "native": "da6fee36d096c27a2e879fc3456849013d16e6a2041665674b770e1cb3851dd8",
+    "dex": "d408be2dd3a4d86add45759330e076e5fd48598420265710451b528c37f300c7",
+    "demo": "ed347b574def22a4bc9e44c5b63e108a5da470c065ab214817488f0bc156872c",
+    "variant": "da2-a16",
+    "contexts": {
+      "da2_448_a16_htp_v69.bin": "b59f8c128a546f12ad5e969ed8207997bd7d53e83a3d2493a3b3a276dae9d0f0",
+      "da2_518_a16_htp_v69.bin": "74da88dde1e9a131c48303852b6dea7377bd37f3031c09e993200b823f2166d7"
+    }
+  },
+  "PiliVR-E3-30fps.apk": {
+    "sha256": "edf3a24e9f3d9a202ab836feff006a23dd0f867340ba6e586e16508d0627c3e3",
+    "size": 155666578,
+    "native": "21112d3ce8159963490fe503f324ebc794f76e42b72436325ff4fa44ea9e5da2",
+    "dex": "d408be2dd3a4d86add45759330e076e5fd48598420265710451b528c37f300c7",
+    "demo": "ed347b574def22a4bc9e44c5b63e108a5da470c065ab214817488f0bc156872c",
+    "variant": "mp",
+    "contexts": {
+      "da2_448_mp_htp_v69.bin": "181ca1ee3890458b5bbe9f0408a7023211b6eaef505750872aff7999940d8be7",
+      "da2_518_mp_htp_v69.bin": "25face235eda9827233eda9dbe038b82801b8cb0aab15f13f25445816986840e"
+    }
+  }
+}

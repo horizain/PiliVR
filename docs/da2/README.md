@@ -4,6 +4,10 @@
 
 [模型与构建](../DA2_E4_BASELINE.md) · [双眼渲染及字幕复现](../DA2_SBS.md) · [实验数据](results/) · [已提交模型](../../player/assets/qnn/e4/)
 
+## 518 性能优化
+
+[优化与离线对照](perf518/README.md)比较了 `99d4f00` 和 `ee6397b`。518 档的 CPU 深度归一化与时序参数估计在 x86 主机上由 554.3 降至 387.9 微秒，51 帧双眼 RGB 全部一致。下一帧预读在头显上的收益待测。[计时数据](results/perf518/cpu.csv) · [无 ADB 时查看耗时](../DA2_E4_BASELINE.md#无-adb-时检查-518-档)
+
 ## 最新双眼渲染回归
 
 [人物轮廓透明带修复与真实视频对照](halo/README.md)记录了从 `db65a87` 到 `464a8c1` 的变化。行人和车流共 51 帧的全幅采样反转从 219,363 对降到 0。可直接查看[行人慢放](halo/walk-compare.mp4)、[车流慢放](halo/road-compare.mp4)和[逐帧证据](results/halo/)。

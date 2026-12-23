@@ -1,0 +1,22 @@
+[
+  {
+    "clip": "pedestrian_area",
+    "width": 518,
+    "first": 38,
+    "last": 63,
+    "matched_frames": 26,
+    "baseline_report": "walk-fixed-test.json",
+    "baseline_sha256": "5481841944f1b3952b249fcb44e3e125d848de496eae19958e07c04725a1f886",
+    "replay_sha256": "5481841944f1b3952b249fcb44e3e125d848de496eae19958e07c04725a1f886"
+  },
+  {
+    "clip": "rush_hour",
+    "width": 448,
+    "first": 52,
+    "last": 76,
+    "matched_frames": 25,
+    "baseline_report": "road-fixed-test.json",
+    "baseline_sha256": "408fc7fcd512cc84df9c423a9f786c2675684bba9732d60c9af65dc89ea366d4",
+    "replay_sha256": "408fc7fcd512cc84df9c423a9f786c2675684bba9732d60c9af65dc89ea366d4"
+  }
+]
