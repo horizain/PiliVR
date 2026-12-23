@@ -1,0 +1,4 @@
+key,matched_n,baseline_positive,baseline_negative,baseline_abs_residual_mean_px,baseline_abs_excess_mean_px,baseline_changed_now_frac,baseline_changed_prev_frac,baseline_changed_now_or_prev_frac,spatial_abs_residual_mean_px,spatial_abs_excess_mean_px,spatial_changed_now_frac,spatial_changed_prev_frac,spatial_changed_now_or_prev_frac,motion_abs_residual_mean_px,motion_abs_excess_mean_px,motion_changed_now_frac,motion_changed_prev_frac,motion_changed_now_or_prev_frac
+walk,758,27,731,2.254218,2.112915,0.000000,0.000000,0.000000,2.299374,1.766253,0.408971,0.410290,0.543536,2.254218,2.112915,0.000000,0.000000,0.000000
+bike,284,183,101,1.090672,1.329499,0.000000,0.000000,0.000000,0.836985,1.009687,0.373239,0.250000,0.496479,0.984462,1.197271,0.239437,0.063380,0.239437
+pooled,1042,210,832,1.937091,1.899392,0.000000,0.000000,0.000000,1.900796,1.560049,0.399232,0.366603,0.530710,1.908143,1.863353,0.065259,0.017274,0.065259

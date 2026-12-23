@@ -1,0 +1,5 @@
+market active 31 touch 301272 outside 0 max_px 0.9990387 cuts 0
+dancers active 19 touch 3985 outside 0 max_px 0.788098 cuts 0
+tango active 31 touch 113978 outside 0 max_px 0.9990387 cuts 0
+ritual active 31 touch 472374 outside 0 max_px 0.9990387 cuts 0
+crowd active 30 touch 10921 outside 0 max_px 0.9228656 cuts 0

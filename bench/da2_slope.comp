@@ -1,0 +1,53 @@
+#version 310 es
+layout(local_size_x=64,local_size_y=1,local_size_z=1) in;
+layout(std430,binding=0) buffer UpperB { float upperB[]; };
+layout(std430,binding=1) buffer SurfB { float surfB[]; };
+uniform int uW,uH;
+uniform float @UNIFORMS@;
+void main(){
+@SETUP@
+    float d=@STEP@;
+    float h=2.0*d;
+    int i=base;
+    float u=upperB[i];
+    float l=surfB[i];
+    for(int k=1;k<n;k++){
+        i=base+k*stride;
+        u=max(upperB[i],u-h);
+        l=min(surfB[i],l+h);
+        upperB[i]=u;
+        surfB[i]=l;
+    }
+    i=base+(n-1)*stride;
+    u=upperB[i];
+    l=surfB[i];
+    float q=0.5*(u+l);
+    float bu=q;
+    float bl=q;
+    upperB[i]=bu;
+    surfB[i]=bl;
+    for(int k=n-2;k>=0;k--){
+        i=base+k*stride;
+        u=max(upperB[i],u-h);
+        l=min(surfB[i],l+h);
+        q=0.5*(u+l);
+        bu=max(q,bu-d);
+        bl=min(q,bl+d);
+        upperB[i]=bu;
+        surfB[i]=bl;
+    }
+    i=base;
+    u=upperB[i];
+    l=surfB[i];
+    float mid=0.5*(u+l);
+    upperB[i]=mid;
+    surfB[i]=@OUT@;
+    for(int k=1;k<n;k++){
+        i=base+k*stride;
+        u=max(upperB[i],u-d);
+        l=min(surfB[i],l+d);
+        mid=0.5*(u+l);
+        upperB[i]=mid;
+        surfB[i]=@OUT@;
+    }
+}

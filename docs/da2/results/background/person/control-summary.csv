@@ -1,0 +1,9 @@
+key,arm,total_marks,touched_marks,touched_samples,new_marks_vs_auto,lost_marks_vs_auto
+walk,A,78,0,0,0,0
+walk,B,78,0,0,0,0
+walk,C,78,0,0,0,0
+walk,D,78,0,0,0,0
+bike,A,64,11,161,0,0
+bike,B,64,12,164,4,3
+bike,C,64,14,176,5,2
+bike,D,64,16,185,7,2
