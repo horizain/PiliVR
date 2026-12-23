@@ -44,7 +44,7 @@ def build(tmp):
     # Use exactly the app's full-screen triangle, sampler state and shaders.
     code = section(common, "inline void glcheck(", "struct Env {")
     code += section(common, "inline GLuint program(", '#include "panel_geometry.h"')
-    for name in ("reduce2d", "stereo2d"):
+    for name in ("reduce2d", "stereo2d", "intermediate"):
         code += f'const char* {name}Src=R"glsl({shader(video,name)})glsl";\n'
     # Extract the full player normalization and temporal state transitions.
     code += "struct OfflineZip { int w,h,n;\n"
@@ -62,10 +62,11 @@ def build(tmp):
     # Run a separate diagnostic pass after the untouched app shader.
     fs = shader(video,"stereo2d")
     audit = fs.replace("color=vec4(outRgb,1.);", """
+    float strain=abs(dFdx(finalX)/max(dFdx(uv.x),1.e-6)-1.);
     float code=floor(clamp(.5+10.*(finalX-uv.x),0.,1.)*65535.+.5);
-    color=vec4(fillAlpha,floor(code/256.)/255.,mod(code,256.)/255.,edgeMask);
+    color=vec4(strain,floor(code/256.)/255.,mod(code,256.)/255.,edgeMask);
     """)
-    if "color=vec4(fillAlpha" not in audit:
+    if "color=vec4(strain" not in audit:
         raise RuntimeError("Update stereo audit shader anchors")
     code += f'const char* auditSrc=R"glsl({audit})glsl";\n'
     (tmp / "generated.h").write_text(code)
@@ -87,6 +88,7 @@ def build(tmp):
     gl.protectText.argtypes = [ct.c_void_p,ct.c_int,ct.c_int,ct.c_void_p]
     gl.renderFrame.argtypes = [ct.c_void_p]*8
     gl.checkEyes.argtypes = []
+    gl.checkMidpoint.argtypes = []
     gl.stopReplay.restype = None
     if not gl.renderer():
         raise RuntimeError("GLES 3.1 context unavailable")
@@ -165,15 +167,15 @@ def measure(audit, frame, rgb, crop_path):
     h, full_w = audit.shape[:2]
     w = full_w // 2
     data = audit.reshape(h, 2, w, 4)
-    fill = data[...,0]
+    strain = data[...,0]
     code = data[...,1].astype("i")*256 + data[...,2]
     # 16-bit encoding of signed UV offsets in [-.05,.05]. Error <= .003 px at 1920.
     dx = np.diff(code, axis=2)*(w/655350.) + 1.
     visible = (data[...,3][:,:,:-1] == 255) & (data[...,3][:,:,1:] == 255)
     folds = (dx < -.005) & visible
     severe = ((dx < .5) | (dx > 2.)) & visible
-    # Highest concentration of fill in an interior window, separate from borders.
-    heat = fill.max(axis=1).copy()
+    # Highest concentration of horizontal distortion in an interior window, separate from borders.
+    heat = strain.max(axis=1).copy()
     heat[:, :w//24] = heat[:, -w//24:] = 0
     _, peak, _, (x,y) = cv.minMaxLoc(cv.boxFilter(heat, cv.CV_32F, (64,64)))
     x = int(np.clip(x,160,w-160))
@@ -192,8 +194,8 @@ def measure(audit, frame, rgb, crop_path):
             raise OSError(crop_path)
     inner = folds[:, :, w//20:-w//20]
     return dict(worst=[eye,xx,yy], inner_fold_pairs=int(inner.sum()), fold_pairs=int(folds.sum()), extreme_pairs=int(severe.sum()),
-                visible_pairs=int(visible.sum()), fill_over_10pct=int((fill>=26).sum()),
-                peak_fill=float(peak/255), crop=[x,y], min_dx=float(dx[visible].min()),
+                visible_pairs=int(visible.sum()), strain_over_10pct=int((strain>=26).sum()),
+                peak_strain=float(peak/255), crop=[x,y], min_dx=float(dx[visible].min()),
                 max_dx=float(dx[visible].max()))
 
 
@@ -309,7 +311,7 @@ def main():
     p.add_argument("--srt",type=Path, help="UTF-8 SubRip cues in original video time")
     p.add_argument("--font",type=Path,help="Font with the required glyphs for --srt")
     p.add_argument("--eye", type=int, choices=[960,1280,1920,2400], default=1920)
-    p.add_argument("--audit", action="store_true", help="Write per-frame warp metrics and worst-fill crops")
+    p.add_argument("--audit", action="store_true", help="Write per-frame warp metrics and worst-distortion crops")
     sub.add_parser("test")
     args = parser.parse_args()
     cv.setNumThreads(2)

@@ -169,7 +169,7 @@ struct App {
     JavaVM* vm=nullptr;
     jobject activity=nullptr;
     AAssetManager* assets=nullptr;
-    jmethodID command=nullptr,focus=nullptr,makeSurface=nullptr,ready=nullptr,failed=nullptr,pointer=nullptr,eyes=nullptr,display=nullptr;
+    jmethodID command=nullptr,focus=nullptr,makeSurface=nullptr,ready=nullptr,stopped=nullptr,failed=nullptr,pointer=nullptr,eyes=nullptr,display=nullptr;
     std::atomic<bool> quit{false},playing{false},preview{false},photoMode{false},photoSbs{false},videoSbs{false},interpolate{false},interpolationAvailable{false};
     std::atomic<int> captionMode{0};
     std::atomic<uint64_t> subtitleSerial{0},subtitleResetSerial{0};
@@ -189,9 +189,6 @@ struct App {
     std::atomic<bool> interpActive{false};
     std::mutex workMutex,frameMutex,uiMutex;
     std::condition_variable cv;
-    std::mutex lifecycleMutex;
-    std::condition_variable lifecycleCv;
-    bool sessionDone=false;
     std::array<Frame,10> frames{};
     int latest=-1,reading=-1;
     std::vector<uint8_t> ui;
@@ -221,10 +218,11 @@ struct App {
             focus=env->GetMethodID(cls,"onFocus","(Z)V");
             makeSurface=env->GetMethodID(cls,"makeTexture","(I)Landroid/graphics/SurfaceTexture;");
             ready=env->GetMethodID(cls,"onReady","()V");
+            stopped=env->GetMethodID(cls,"onSessionStopped","()V");
             failed=env->GetMethodID(cls,"onFailure","(Ljava/lang/String;)V");
             env->DeleteLocalRef(cls);
             checkJNI(env);
-            require(command&&pointer&&eyes&&display&&focus&&makeSurface&&ready&&failed,"JNI callbacks");
+            require(command&&pointer&&eyes&&display&&focus&&makeSurface&&ready&&stopped&&failed,"JNI callbacks");
         }catch(...){
             if(activity){env->DeleteGlobalRef(activity);activity=nullptr;}
             throw;

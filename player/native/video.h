@@ -104,7 +104,7 @@ struct Zip {
     std::vector<float> smooth,lastLuma,previousDepth,previousLuma,motFwdF,motRevF;
     bool history=false;
     float loState=0.f,hiState=0.f,convState=0.080f,sceneScale=1.f;
-    float activeRect[4]={0.f,0.f,1.f,1.f};
+
     Zip(AAssetManager* assets,int width,int height,ncnn::PipelineCache* cache):w(width),h(height),n(w*h),
         rgba(n*4),smooth(n,.5f),lastLuma(n) {
         auto t=Clock::now();
@@ -285,10 +285,6 @@ struct Zip {
         // percentile normalization and scene-cut statistics so black bars never crush
         // dark-scene dynamic range or trigger depth breathing.
         const ActiveFrameRect active=detectActiveFrameRGBA(rgba.data(),w,h);
-        activeRect[0]=float(active.x0)/float(w);
-        activeRect[1]=float(active.y0)/float(h);
-        activeRect[2]=float(active.x1)/float(w);
-        activeRect[3]=float(active.y1)/float(h);
         const int activeN=active.width()*active.height();
         float lo=raw[active.y0*w+active.x0],hi=lo;
         int lumMin=255,lumMax=0,changed=0,sampled=0;
@@ -381,7 +377,7 @@ struct Zip {
         history=true;
         return finalCut;
     }
-    void flat(){std::fill(smooth.begin(),smooth.end(),.5f);history=false;loState=hiState=0.f;convState=0.080f;sceneScale=1.f;activeRect[0]=0.f;activeRect[1]=0.f;activeRect[2]=1.f;activeRect[3]=1.f;stabilizer.reset();lastTempParams=pilivr::TemporalFrameParams{};}
+    void flat(){std::fill(smooth.begin(),smooth.end(),.5f);history=false;loState=hiState=0.f;convState=0.080f;sceneScale=1.f;stabilizer.reset();lastTempParams=pilivr::TemporalFrameParams{};}
 };
 
 struct Movie {
@@ -396,8 +392,8 @@ struct Movie {
     int64_t photoTimestamp=0;
     GLint reduceTransform=-1,reduceMovie=-1,reduce2dSrc=-1,lumaSrc=-1;
     GLint stereoTransform=-1,stereoMovie=-1,stereoDepth=-1,stereoOffset=-1;
-    GLint stereo2dMovie=-1,stereo2dDepth=-1,stereo2dOffset=-1,stereo2dConv=-1,stereo2dSbs=-1,stereo2dEye=-1,stereo2dRect=-1,stereo2dActive=-1,stereo2dEyeOrigin=-1;
-    GLint intermediateMid=-1,intermediateOffset=-1,intermediateConv=-1,intermediateEye=-1,intermediateActive=-1,intermediateEyeOrigin=-1;
+    GLint stereo2dMovie=-1,stereo2dDepth=-1,stereo2dOffset=-1,stereo2dConv=-1,stereo2dSbs=-1,stereo2dEye=-1,stereo2dRect=-1,stereo2dEyeOrigin=-1;
+    GLint intermediateMid=-1,intermediateOffset=-1,intermediateConv=-1,intermediateEye=-1,intermediateEyeOrigin=-1;
     std::array<GLint,6> intermediateSamplers{};
     GLint grayDepth=-1,grayPx=-1,grayInverse=-1,grayFpsReal=-1,grayFpsInterp=-1,grayInterpOn=-1;
     using MotionEstimate=void(*)(GLuint,GLuint,GLuint);
@@ -412,13 +408,16 @@ struct Movie {
     CaptionFilter captionFilter;
     CaptionLayers captions;
     CaptionBox captionBox;
-    ASurfaceTexture* subtitleTexture=nullptr;
+    // A partially constructed Movie also has to drop the first NDK handle
+    // if the activity is destroyed while creating the subtitle texture.
+    using SurfaceHandle=std::unique_ptr<ASurfaceTexture,decltype(&ASurfaceTexture_release)>;
+    SurfaceHandle subtitleTexture{nullptr,ASurfaceTexture_release};
     GLuint subtitleInput=0;
     uint64_t lastSubtitle=0;
     int subtitleRetries=0;
     bool hasSubtitle=false;
     float subtitleTransform[16]{};
-    ASurfaceTexture* texture=nullptr;
+    SurfaceHandle texture{nullptr,ASurfaceTexture_release};
     float transform[16]{};
     std::unique_ptr<ncnn::PipelineCache> pipelines;
     std::unique_ptr<Zip> z322,z448,z518,z644;
@@ -611,15 +610,9 @@ precision highp float;
 uniform highp sampler2D movie,depthMap;
 uniform float offset,convBase;
 uniform int sbs,eye;
-uniform vec4 sourceRect,activeRect;
+uniform vec4 sourceRect;
 uniform vec2 eyeOrigin;
 in vec2 uv;out vec4 color;
-
-// BT.709-weighted color distance squared for chroma-aware joint-bilateral alignment.
-float colorDist2(vec3 a,vec3 b){
-    vec3 d=a-b;
-    return dot(d*d,vec3(0.2126,0.7152,0.0722))*3.0;
-}
 
 // Comfortable C1-continuous nonlinear disparity compression (matches disparity.h).
 float comfortableDisp(float rawOffset,float absOff){
@@ -636,25 +629,6 @@ float comfortableDisp(float rawOffset,float absOff){
     if(rawOffset<=kNearKnee) return rawOffset;
     float excess=rawOffset-kNearKnee;
     return kNearKnee+nearHeadroom*excess/(nearHeadroom+excess);
-}
-
-// 5-tap cross (H+V) joint-bilateral depth alignment to 1080p RGB edges.
-// Returns vec2(alignedDepth, horizRgbEdgeConf) so sharp vertical silhouettes snap
-// horizontally without bloating flat/dark areas (zero extra texture taps).
-vec2 sharpDepth(vec2 q,vec2 dTex){
-    vec2 cq=clamp(q,0.,1.);
-    vec3 c0=texture(movie,cq).rgb;
-    float d0=texture(depthMap,cq).r;
-    vec2 qL=clamp(cq-vec2(dTex.x,0.),0.,1.),qR=clamp(cq+vec2(dTex.x,0.),0.,1.);
-    vec2 qU=clamp(cq-vec2(0.,dTex.y),0.,1.),qD=clamp(cq+vec2(0.,dTex.y),0.,1.);
-    float wL=exp(-colorDist2(texture(movie,qL).rgb,c0)*26.0);
-    float wR=exp(-colorDist2(texture(movie,qR).rgb,c0)*26.0);
-    float wU=exp(-colorDist2(texture(movie,qU).rgb,c0)*26.0)*0.7;
-    float wD=exp(-colorDist2(texture(movie,qD).rgb,c0)*26.0)*0.7;
-    float dL=texture(depthMap,qL).r,dR=texture(depthMap,qR).r;
-    float dU=texture(depthMap,qU).r,dD=texture(depthMap,qD).r;
-    float dAvg=(d0+wL*dL+wR*dR+wU*dU+wD*dD)/(1.+wL+wR+wU+wD);
-    return vec2(dAvg,abs(wL-wR));
 }
 
 // Ringing-free noise-gated RCAS (FSR 1 inspired) adaptive sharpening.
@@ -702,118 +676,19 @@ void main(){
     }
     if(offset==0.){color=vec4(texture(movie,vec2(uv.x,y)).rgb,1.);return;}
     float s=eye==0?-offset:offset;
-    vec2 dTex=min(1.0/vec2(textureSize(depthMap,0)),2.0/vec2(textureSize(movie,0)));
-    float effOff=s;
-    float absOff=abs(effOff);
-    float x=uv.x;
-    float d=0.5;
-    for(int it=0;it<4;it++){
-        d=texture(depthMap,vec2(clamp(x,0.,1.),y)).r;
-        x=uv.x+effOff*comfortableDisp(d-.5-convBase,absOff);
+    // The bounded surface has one inverse. A horizontal slope <= 0.42
+    // leaves 1 - 0.42/(1 - 0.42) > 0 even for the finite iteration.
+    // Every interior pixel has a source. Never replace that sample with
+    // a distant colour just because a smooth ramp stretches the image.
+    float absOff=abs(s);
+    float finalX=uv.x, finalDisp=0.0;
+    for(int it=0;it<5;it++){
+        float d=texture(depthMap,vec2(clamp(finalX,0.,1.),y)).r;
+        finalDisp=comfortableDisp(d-.5-convBase,absOff);
+        finalX=uv.x+s*finalDisp;
     }
-    // Order-independent smooth foreground-priority epipolar refinement:
-    // compare strictly against immutable base d so L/R eyes stay symmetric
-    // and silhouettes never snap or shimmer from binary thresholds.
-    float sumX=0.0, sumD=0.0, sumW=0.0, maxW=0.0;
-    float win=absOff*0.60;
-    float errThresh=max(absOff*0.22,dTex.x*1.2);
-    for(int j=-2;j<=2;j++){
-        if(j==0) continue;
-        float xsRaw=x+float(j)*0.5*win;
-        if(xsRaw<0.0||xsRaw>1.0) continue;
-        float ds=texture(depthMap,vec2(xsRaw,y)).r;
-        float proj=xsRaw-effOff*comfortableDisp(ds-.5-convBase,absOff);
-        float err=abs(proj-uv.x);
-        float wDepth=smoothstep(0.025,0.055,ds-d);
-        float wErr=1.0-smoothstep(errThresh*0.6,errThresh,err);
-        float w=wDepth*wErr*2.5;
-        sumX+=xsRaw*w;
-        sumD+=ds*w;
-        sumW+=w;
-        maxW=max(maxW,w);
-    }
-    float wSeed=1.0-smoothstep(0.15,0.85,maxW);
-    sumX+=x*wSeed; sumD+=d*wSeed; sumW+=wSeed;
-    float bestX=sumX/max(sumW,1e-4), bestD=sumD/max(sumW,1e-4);
-    vec2 sharpInfo=sharpDepth(vec2(clamp(bestX,0.,1.),y),dTex);
-    float snapLimit=mix(0.014,0.032,sharpInfo.y);
-    float finalD=bestD+clamp(sharpInfo.x-bestD,-snapLimit,snapLimit);
-    float finalDisp=comfortableDisp(finalD-.5-convBase,absOff);
-    float finalX=uv.x+effOff*finalDisp;
     float clampedX=clamp(finalX,0.,1.);
-    // GAPW Jacobian stretch detector (zero extra texture taps, computed on unclamped finalX).
-    float jac=dFdx(finalX)/max(dFdx(uv.x),1e-6);
-    float stretchW=smoothstep(0.84,0.42,jac);
     vec3 fg=sampleAdaptive(vec2(clampedX,y));
-
-    // Continuous 2-layer background-only disocclusion reconstruction & halo decontamination.
-    // Clean visible background always lies toward bgDir = sign(effOff) in both eyes;
-    // foreground plateau has rampPos ~ 0 so silhouettes keep 100% full width (zero leg thinning).
-    float bgDir=(effOff<0.0)?-1.0:1.0;
-    float probeStep=max(dTex.x*2.0,absOff*0.16);
-    float xFgProbe=clamp(clampedX-bgDir*probeStep,0.0,1.0);
-    float xBgProbe=clamp(clampedX+bgDir*probeStep,0.0,1.0);
-    float dFgSide=texture(depthMap,vec2(xFgProbe,y)).r;
-    float dBgSide=texture(depthMap,vec2(xBgProbe,y)).r;
-    float disoccSlope=dFgSide-dBgSide;
-    float lipSpan=2.0*probeStep*0.42/max(absOff,0.005);
-    float normSlope=disoccSlope/max(lipSpan,0.02);
-    float slopeGate=smoothstep(0.055,0.125,disoccSlope);
-    float disoccW=max(smoothstep(0.30,0.65,normSlope),stretchW*smoothstep(0.14,0.36,normSlope))*slopeGate;
-    float rampPos=clamp((dFgSide-finalD)/max(disoccSlope,0.001),0.0,1.0);
-    float bgRoom=(bgDir<0.0)?(clampedX-activeRect.x):(activeRect.z-clampedX);
-    float borderSafe=smoothstep(probeStep*1.5,probeStep*3.5,bgRoom);
-    float fillAlpha=disoccW*smoothstep(0.20,0.60,rampPos)*borderSafe;
-    if(fillAlpha>0.002){
-        // Priority-cascade equidistant background donor (preserves crisp high-frequency texture
-        // instead of multi-offset horizontal blur; exits early on clean background).
-        vec3 bgPatch=vec3(0.0);
-        float remaining=1.0;
-        float bestXDonor=clampedX;
-        float bestConf=0.0;
-        float bgStep=max(dTex.x*2.4,absOff*0.20);
-        for(int k=1;k<=3;k++){
-            float xkRaw=clampedX+bgDir*(probeStep*0.90+float(k)*bgStep);
-            if(xkRaw<activeRect.x||xkRaw>activeRect.z) continue;
-            float dk=texture(depthMap,vec2(xkRaw,y)).r;
-            float wLayer=1.0-smoothstep(0.012,0.042,dk-dBgSide);
-            float dkNext=texture(depthMap,vec2(clamp(xkRaw+bgDir*dTex.x*1.5,0.0,1.0),y)).r;
-            float wFlat=1.0-smoothstep(0.012,0.040,abs(dkNext-dk));
-            float support=wLayer*(0.30+0.70*wFlat);
-            float w=remaining*support;
-            if(w>0.001){
-                bgPatch+=texture(movie,vec2(xkRaw,y)).rgb*w;
-                remaining-=w;
-                if(w>bestConf){ bestConf=w; bestXDonor=xkRaw; }
-            }
-            if(remaining<=0.02) break;
-        }
-        float filled=1.0-remaining;
-        if(filled>0.05){
-            vec3 bgDonor=bgPatch/filled;
-            // Gentle depth-gated vertical anti-comb-streak stabilization at bestXDonor.
-            if(bestConf>0.20){
-                vec3 vSum=vec3(0.0);
-                float vW=0.0;
-                for(int dv=-1;dv<=1;dv+=2){
-                    float yv=clamp(y+float(dv)*dTex.y*1.2,activeRect.y,activeRect.w);
-                    float dvDepth=texture(depthMap,vec2(bestXDonor,yv)).r;
-                    float wV=1.0-smoothstep(0.012,0.038,abs(dvDepth-dBgSide));
-                    if(wV>0.001){
-                        vSum+=texture(movie,vec2(bestXDonor,yv)).rgb*wV;
-                        vW+=wV;
-                    }
-                }
-                if(vW>0.1) bgDonor=mix(bgDonor,vSum/vW,0.16);
-            }
-            vec3 cFg=texture(movie,vec2(xFgProbe,y)).rgb;
-            float dToFg=colorDist2(fg,cFg);
-            float dToBg=colorDist2(fg,bgDonor);
-            float spill=smoothstep(0.0,0.06,dToBg-dToFg);
-            float mixW=clamp(fillAlpha*(0.72+0.28*spill),0.0,0.92);
-            fg=mix(fg,bgDonor,mixW);
-        }
-    }
 
     // Dynamic Cinema Floating Stereo Window: prevent VR Stereo Window Violation
     // on near-protruding foreground touching outer eye borders without rubber squeezing.
@@ -833,14 +708,8 @@ uniform highp sampler2D A,B,DA,DB,F,R;
 uniform int mid;
 uniform float offset,convBase;
 uniform int eye;
-uniform vec4 activeRect;
 uniform vec2 eyeOrigin;
 in vec2 uv;out vec4 color;
-
-float colorDist2(vec3 a,vec3 b){
-    vec3 d=a-b;
-    return dot(d*d,vec3(0.2126,0.7152,0.0722))*3.0;
-}
 
 // Identical C1-continuous nonlinear disparity compression as stereo2d (prevents 25 Hz flicker).
 float comfortableDisp(float rawOffset,float absOff){
@@ -897,22 +766,6 @@ vec3 midRgb(vec2 q,vec2 delta,float wb){
     return mix(cA,cB,wb);
 }
 
-vec2 sharpDepthMid(vec2 q,vec2 dTex,vec2 delta,float wb){
-    vec2 cq=clamp(q,0.,1.);
-    vec3 c0=midRgb(cq,delta,wb);
-    float d0=midDepth(cq,delta,wb);
-    vec2 qL=clamp(cq-vec2(dTex.x,0.),0.,1.),qR=clamp(cq+vec2(dTex.x,0.),0.,1.);
-    vec2 qU=clamp(cq-vec2(0.,dTex.y),0.,1.),qD=clamp(cq+vec2(0.,dTex.y),0.,1.);
-    float wL=exp(-colorDist2(midRgb(qL,delta,wb),c0)*26.0);
-    float wR=exp(-colorDist2(midRgb(qR,delta,wb),c0)*26.0);
-    float wU=exp(-colorDist2(midRgb(qU,delta,wb),c0)*26.0)*0.7;
-    float wD=exp(-colorDist2(midRgb(qD,delta,wb),c0)*26.0)*0.7;
-    float dL=midDepth(qL,delta,wb),dR=midDepth(qR,delta,wb);
-    float dU=midDepth(qU,delta,wb),dD=midDepth(qD,delta,wb);
-    float dAvg=(d0+wL*dL+wR*dR+wU*dU+wD*dD)/(1.+wL+wR+wU+wD);
-    return vec2(dAvg,abs(wL-wR));
-}
-
 float ignDither(vec2 fragPos){
     return (fract(52.9829189*fract(dot(fragPos,vec2(0.06711056,0.00583715))))-0.5)*(1.0/255.0);
 }
@@ -951,156 +804,30 @@ void main(){
         return;
     }
     float s=eye==0?-offset:offset;
-    vec2 dTex=min(1.0/vec2(textureSize(DA,0)),2.0/vec2(textureSize(A,0)));
-    float effS=s;
-    float absOff=abs(effS);
-    float x=p.x;
-    float d=0.5;
-    vec2 deltaWarp=vec2(0.0);
-    float wbWarp=0.0;
-    for(int it=0;it<4;it++){
-        vec2 qi=vec2(clamp(x,0.,1.),p.y);
-        if(mid!=0){
-            deltaWarp=midDelta(qi);
-            wbWarp=flowBlendWeight(qi,deltaWarp);
-        }
-        d=midDepth(qi,deltaWarp,wbWarp);
-        x=p.x+effS*comfortableDisp(d-.5-convBase,absOff);
+    // Use the same inverse as stereo2d. Flow only supplies reprojected
+    // samples from the two real frames, never a spatial background patch.
+    float absOff=abs(s);
+    float finalX=p.x, finalDisp=0.0;
+    for(int it=0;it<5;it++){
+        vec2 q=vec2(clamp(finalX,0.,1.),p.y);
+        vec2 delta=mid==0?vec2(0.):midDelta(q);
+        float wb=mid==0?0.0:flowBlendWeight(q,delta);
+        float d=midDepth(q,delta,wb);
+        finalDisp=comfortableDisp(d-.5-convBase,absOff);
+        finalX=p.x+s*finalDisp;
     }
-    float sumX=0.0, sumD=0.0, sumW=0.0, maxW=0.0;
-    float win=absOff*0.60;
-    float errThresh=max(absOff*0.22,dTex.x*1.2);
-    for(int j=-2;j<=2;j++){
-        if(j==0) continue;
-        float xsRaw=x+float(j)*0.5*win;
-        if(xsRaw<0.0||xsRaw>1.0) continue;
-        vec2 qs=vec2(xsRaw,p.y);
-        vec2 dsDelta=(mid==0)?vec2(0.0):midDelta(qs);
-        float dsWb=(mid==0)?0.0:flowBlendWeight(qs,dsDelta);
-        float ds=midDepth(qs,dsDelta,dsWb);
-        float proj=xsRaw-effS*comfortableDisp(ds-.5-convBase,absOff);
-        float err=abs(proj-p.x);
-        float wDepth=smoothstep(0.025,0.055,ds-d);
-        float wErr=1.0-smoothstep(errThresh*0.6,errThresh,err);
-        float w=wDepth*wErr*2.5;
-        sumX+=xsRaw*w;
-        sumD+=ds*w;
-        sumW+=w;
-        maxW=max(maxW,w);
-    }
-    float wSeed=1.0-smoothstep(0.15,0.85,maxW);
-    sumX+=x*wSeed; sumD+=d*wSeed; sumW+=wSeed;
-    float bestX=sumX/max(sumW,1e-4), bestD=sumD/max(sumW,1e-4);
-    vec2 qWarp=vec2(clamp(bestX,0.,1.),p.y);
-    if(mid!=0){
-        deltaWarp=midDelta(qWarp);
-        wbWarp=flowBlendWeight(qWarp,deltaWarp);
-    }
-    vec2 sharpInfo=sharpDepthMid(qWarp,dTex,deltaWarp,wbWarp);
-    float snapLimit=mix(0.014,0.032,sharpInfo.y);
-    float finalD=bestD+clamp(sharpInfo.x-bestD,-snapLimit,snapLimit);
-    float finalDisp=comfortableDisp(finalD-.5-convBase,absOff);
-    float finalX=p.x+effS*finalDisp;
     float cx=clamp(finalX,0.,1.);
-    // GAPW Jacobian stretch detector (identical to stereo2d, computed on unclamped finalX).
-    float jac=dFdx(finalX)/max(dFdx(uv.x),1e-6);
-    float stretchW=smoothstep(0.84,0.42,jac);
-    vec2 deltaFinal=deltaWarp;
-    float wbFinal=wbWarp;
-    if(mid!=0&&abs(cx-qWarp.x)>dTex.x*0.25){
-        deltaFinal=midDelta(vec2(cx,p.y));
-        wbFinal=flowBlendWeight(vec2(cx,p.y),deltaFinal);
+    vec2 q=vec2(cx,p.y);
+    vec2 delta=mid==0?vec2(0.):midDelta(q);
+    float wb=mid==0?0.0:flowBlendWeight(q,delta);
+    // If flow lands on different layers, keep the reference frame
+    // instead of double-exposing a silhouette with the other layer.
+    if(wb>0.0){
+        float da=safeDepth(texture(DA,clamp(q-delta,0.,1.)).r);
+        float db=safeDepth(texture(DB,clamp(q+delta,0.,1.)).r);
+        wb*=1.0-smoothstep(0.015,0.045,abs(da-db));
     }
-    vec3 fg=midRgbAdaptive(vec2(cx,p.y),deltaFinal,wbFinal);
-
-    // Identical continuous 2-layer background-only disocclusion reconstruction as stereo2d
-    // plus temporal historical-background reprojection when motion reveals true background.
-    float bgDir=(effS<0.0)?-1.0:1.0;
-    float probeStep=max(dTex.x*2.0,absOff*0.16);
-    float xFgProbe=clamp(cx-bgDir*probeStep,0.0,1.0);
-    float xBgProbe=clamp(cx+bgDir*probeStep,0.0,1.0);
-    vec2 fgDelta=deltaWarp;
-    float fgWb=wbWarp;
-    if(mid!=0&&abs(xFgProbe-qWarp.x)>dTex.x*0.5){
-        fgDelta=midDelta(vec2(xFgProbe,p.y));
-        fgWb=flowBlendWeight(vec2(xFgProbe,p.y),fgDelta);
-    }
-    vec2 bgDelta=(mid==0)?vec2(0.0):midDelta(vec2(xBgProbe,p.y));
-    float bgWb=(mid==0)?0.0:flowBlendWeight(vec2(xBgProbe,p.y),bgDelta);
-    float dFgSide=midDepth(vec2(xFgProbe,p.y),fgDelta,fgWb);
-    float dBgSide=midDepth(vec2(xBgProbe,p.y),bgDelta,bgWb);
-    float disoccSlope=dFgSide-dBgSide;
-    float lipSpan=2.0*probeStep*0.42/max(absOff,0.005);
-    float normSlope=disoccSlope/max(lipSpan,0.02);
-    float slopeGate=smoothstep(0.055,0.125,disoccSlope);
-    float disoccW=max(smoothstep(0.30,0.65,normSlope),stretchW*smoothstep(0.14,0.36,normSlope))*slopeGate;
-    float rampPos=clamp((dFgSide-finalD)/max(disoccSlope,0.001),0.0,1.0);
-    float bgRoom=(bgDir<0.0)?(cx-activeRect.x):(activeRect.z-cx);
-    float borderSafe=smoothstep(probeStep*1.5,probeStep*3.5,bgRoom);
-    float fillAlpha=disoccW*smoothstep(0.20,0.60,rampPos)*borderSafe;
-    if(fillAlpha>0.002){
-        vec3 bgPatch=vec3(0.0);
-        float remaining=1.0;
-        float bestXDonor=cx;
-        float bestConf=0.0;
-        float bgStep=max(dTex.x*2.4,absOff*0.20);
-        for(int k=1;k<=3;k++){
-            float xkRaw=cx+bgDir*(probeStep*0.90+float(k)*bgStep);
-            if(xkRaw<activeRect.x||xkRaw>activeRect.z) continue;
-            float dk=midDepth(vec2(xkRaw,p.y),bgDelta,bgWb);
-            float wLayer=1.0-smoothstep(0.012,0.042,dk-dBgSide);
-            float dkNext=midDepth(vec2(clamp(xkRaw+bgDir*dTex.x*1.5,0.0,1.0),p.y),bgDelta,bgWb);
-            float wFlat=1.0-smoothstep(0.012,0.040,abs(dkNext-dk));
-            float support=wLayer*(0.30+0.70*wFlat);
-            float w=remaining*support;
-            if(w>0.001){
-                bgPatch+=midRgb(vec2(xkRaw,p.y),bgDelta,bgWb)*w;
-                remaining-=w;
-                if(w>bestConf){ bestConf=w; bestXDonor=xkRaw; }
-            }
-            if(remaining<=0.02) break;
-        }
-        float filled=1.0-remaining;
-        if(filled>0.05){
-            vec3 bgDonor=bgPatch/filled;
-            if(bestConf>0.20){
-                vec3 vSum=vec3(0.0);
-                float vW=0.0;
-                for(int dv=-1;dv<=1;dv+=2){
-                    float yv=clamp(p.y+float(dv)*dTex.y*1.2,activeRect.y,activeRect.w);
-                    float dvDepth=midDepth(vec2(bestXDonor,yv),bgDelta,bgWb);
-                    float wV=1.0-smoothstep(0.012,0.038,abs(dvDepth-dBgSide));
-                    if(wV>0.001){
-                        vSum+=midRgb(vec2(bestXDonor,yv),bgDelta,bgWb)*wV;
-                        vW+=wV;
-                    }
-                }
-                if(vW>0.1) bgDonor=mix(bgDonor,vSum/vW,0.16);
-            }
-            // Temporal historical-background reprojection: if moving foreground uncovered
-            // real background in frame A or B along background flow, blend real texture in.
-            if(mid!=0){
-                float flowConf=smoothstep(0.15,0.45,bgWb);
-                if(flowConf>0.02){
-                    vec2 qA=clamp(vec2(cx,p.y)-bgDelta,0.0,1.0);
-                    vec2 qB=clamp(vec2(cx,p.y)+bgDelta,0.0,1.0);
-                    float wA=1.0-smoothstep(0.015,0.045,abs(texture(DA,qA).r-dBgSide));
-                    float wB=1.0-smoothstep(0.015,0.045,abs(texture(DB,qB).r-dBgSide));
-                    float wTemp=max(wA,wB)*flowConf;
-                    if(wTemp>0.05){
-                        vec3 tempBg=(texture(A,qA).rgb*wA+texture(B,qB).rgb*wB)/max(wA+wB,1e-4);
-                        bgDonor=mix(bgDonor,tempBg,clamp(wTemp*0.85,0.0,0.85));
-                    }
-                }
-            }
-            vec3 cFg=midRgb(vec2(xFgProbe,p.y),fgDelta,fgWb);
-            float dToFg=colorDist2(fg,cFg);
-            float dToBg=colorDist2(fg,bgDonor);
-            float spill=smoothstep(0.0,0.06,dToBg-dToFg);
-            float mixW=clamp(fillAlpha*(0.72+0.28*spill),0.0,0.92);
-            fg=mix(fg,bgDonor,mixW);
-        }
-    }
+    vec3 fg=midRgbAdaptive(q,delta,wb);
 
     float outside=abs(finalX-cx);
     float fwMargin=absOff*max(0.0,finalDisp);
@@ -1121,13 +848,13 @@ void main(){
         stereo2dOffset=uniform(stereo2d,"offset");stereo2dConv=uniform(stereo2d,"convBase");
         stereo2dSbs=uniform(stereo2d,"sbs");
         stereo2dEye=uniform(stereo2d,"eye");stereo2dRect=uniform(stereo2d,"sourceRect");
-        stereo2dActive=uniform(stereo2d,"activeRect");stereo2dEyeOrigin=uniform(stereo2d,"eyeOrigin");
+        stereo2dEyeOrigin=uniform(stereo2d,"eyeOrigin");
         const char* samplerNames[]={"A","B","DA","DB","F","R"};
         for(int i=0;i<6;i++) intermediateSamplers[i]=uniform(intermediate,samplerNames[i]);
         intermediateMid=uniform(intermediate,"mid");intermediateOffset=uniform(intermediate,"offset");
         intermediateConv=uniform(intermediate,"convBase");
         intermediateEye=uniform(intermediate,"eye");
-        intermediateActive=uniform(intermediate,"activeRect");intermediateEyeOrigin=uniform(intermediate,"eyeOrigin");
+        intermediateEyeOrigin=uniform(intermediate,"eyeOrigin");
         grayDepth=uniform(gray,"depthMap");grayPx=uniform(gray,"px");grayInverse=uniform(gray,"invGamma");
         grayFpsReal=uniform(gray,"fpsReal");grayFpsInterp=uniform(gray,"fpsInterp");grayInterpOn=uniform(gray,"interpOn");
 
@@ -1174,9 +901,9 @@ void main(){
         auto st=env->CallObjectMethod(app.activity,app.makeSurface,jint(input));
         app.checkJNI(env);
         require(st,"SurfaceTexture creation");
-        texture=ASurfaceTexture_fromSurfaceTexture(env,st);
+        texture.reset(ASurfaceTexture_fromSurfaceTexture(env,st));
         env->DeleteLocalRef(st);
-        require(texture,"ASurfaceTexture");
+        require(texture!=nullptr,"ASurfaceTexture");
         // The producer is attached only when an embedded track is requested.
         // Create the external texture on its owning GL thread before onReady.
         {
@@ -1188,17 +915,17 @@ void main(){
             auto layer=env->CallObjectMethod(app.activity,make,jint(subtitleInput));
             app.checkJNI(env);
             require(layer,"Subtitle SurfaceTexture creation");
-            subtitleTexture=ASurfaceTexture_fromSurfaceTexture(env,layer);
+            subtitleTexture.reset(ASurfaceTexture_fromSurfaceTexture(env,layer));
             env->DeleteLocalRef(layer);
-            require(subtitleTexture,"Subtitle ASurfaceTexture");
+            require(subtitleTexture!=nullptr,"Subtitle ASurfaceTexture");
         }
         env->CallVoidMethod(app.activity,app.ready);
         app.checkJNI(env);
     }
     ~Movie(){
-        if(subtitleTexture)ASurfaceTexture_release(subtitleTexture);
+        subtitleTexture.reset();
         if(subtitleInput)glDeleteTextures(1,&subtitleInput);
-        if(texture)ASurfaceTexture_release(texture);
+        texture.reset();
         glDeleteTextures(1,&input);
         for(int i=0;i<2;i++){glDeleteTextures(1,&rgb[i]);glDeleteTextures(1,&lum[i]);
             glDeleteTextures(1,&motionMap[i]);}
@@ -1431,12 +1158,6 @@ void main(){
         const float sourceW=std::min(1.f,sourceAspect/canvasAspect);
         const float sourceH=std::min(1.f,canvasAspect/sourceAspect);
         glUniform4f(stereo2dRect,(1.f-sourceW)*.5f,(1.f-sourceH)*.5f,sourceW,sourceH);
-        if(!sbs && pending.zip){
-            const auto& ar=pending.zip->activeRect;
-            glUniform4f(stereo2dActive,ar[0],ar[1],ar[2],ar[3]);
-        }else{
-            glUniform4f(stereo2dActive,0.f,0.f,1.f,1.f);
-        }
         for(int i=0;i<2;i++){
             const int vx=i*W+(slot-w)/2, vy=(H-h)/2;
             glViewport(vx,vy,w,h);
@@ -1473,12 +1194,12 @@ void main(){
         const auto version=app.subtitleSerial.load();
         if(version!=lastSubtitle){
             glActiveTexture(GL_TEXTURE0);
-            const int rc=ASurfaceTexture_updateTexImage(subtitleTexture);
+            const int rc=ASurfaceTexture_updateTexImage(subtitleTexture.get());
             if(rc==0){
                 lastSubtitle=version;
                 subtitleRetries=0;
                 hasSubtitle=true;
-                ASurfaceTexture_getTransformMatrix(subtitleTexture,subtitleTransform);
+                ASurfaceTexture_getTransformMatrix(subtitleTexture.get(),subtitleTransform);
             }else{
                 hasSubtitle=false;
                 if(++subtitleRetries>=8){
@@ -1511,12 +1232,6 @@ void main(){
         }
         const float safeConv=computeSafeConv(convBase,shift,scrW,scrD);
         glUniform1f(intermediateConv,safeConv);
-        if(pending.zip){
-            const auto& ar=pending.zip->activeRect;
-            glUniform4f(intermediateActive,ar[0],ar[1],ar[2],ar[3]);
-        }else{
-            glUniform4f(intermediateActive,0.f,0.f,1.f,1.f);
-        }
         for(int i=0;i<2;i++){
             const int vx=i*W+(slot-w)/2, vy=(H-h)/2;
             glViewport(vx,vy,w,h);
@@ -1756,12 +1471,12 @@ void main(){
                     skips+=signal>got?int(signal-got-1):0;
                     got=signal;
                     glActiveTexture(GL_TEXTURE0);
-                    if(ASurfaceTexture_updateTexImage(texture)!=0){
+                    if(ASurfaceTexture_updateTexImage(texture.get())!=0){
                         LOGE("updateTexImage failed transiently; skipping frame");
                         continue;
                     }
-                    ASurfaceTexture_getTransformMatrix(texture,transform);
-                    const int64_t now=ASurfaceTexture_getTimestamp(texture);
+                    ASurfaceTexture_getTransformMatrix(texture.get(),transform);
+                    const int64_t now=ASurfaceTexture_getTimestamp(texture.get());
                     if(latched&&!reset&&now>0&&now==timestamp) continue;
                     timestamp=now;latched=true;fresh=true;
                 }else if(changed&&latched&&!sourceChanged){

@@ -31,6 +31,10 @@ static void runSession(std::shared_ptr<App> a) {
                 theater.pump();
             }
         }catch(const std::exception& e){a->fail(j.e,e.what());}
+        // Theater has joined the video worker, including on exception paths.
+        // Signal the owning activity even if another session replaced current.
+        j.e->CallVoidMethod(a->activity,a->stopped);
+        if(j.e->ExceptionCheck()){j.e->ExceptionDescribe();j.e->ExceptionClear();}
         LOGI("Session shutdown");
         jobject ref=nullptr;
         {
@@ -45,11 +49,6 @@ static void runSession(std::shared_ptr<App> a) {
         std::lock_guard lock(currentMutex);
         if(current==a)current.reset();
     }
-    {
-        std::lock_guard lock(a->lifecycleMutex);
-        a->sessionDone=true;
-    }
-    a->lifecycleCv.notify_all();
 }
 
 #define JNI_FN(name) extern "C" JNIEXPORT void JNICALL Java_dev_pilivr_zipplayer_MainActivity_##name
@@ -101,14 +100,8 @@ JNI_FN(screen)(JNIEnv* env,jobject self,jint eye,jint width,jint distance){
     }
 }
 JNI_FN(shutdown)(JNIEnv* env,jobject self){
-    if(auto app=get(env,self)){
-        app->requestStop();
-        // Java releases the SurfaceTexture immediately after this call. Wait
-        // until Theater has joined the video worker and destroyed its GL use.
-        std::unique_lock lock(app->lifecycleMutex);
-        if(!app->lifecycleCv.wait_for(lock,std::chrono::seconds(3),[&]{return app->sessionDone;}))
-            LOGE("shutdown timed out after 3s waiting for session exit");
-    }
+    // Never block the UI thread while OpenXR or the decoder drains.
+    if(auto app=get(env,self))app->requestStop();
 }
 extern "C" JNIEXPORT jboolean JNICALL
 Java_dev_pilivr_zipplayer_MainActivity_interpolationCapability(JNIEnv* env,jobject self){

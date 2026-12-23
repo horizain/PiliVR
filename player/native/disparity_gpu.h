@@ -469,6 +469,13 @@ layout(std430,binding=0) buffer UpperB { float upperB[]; };
 layout(std430,binding=1) buffer SurfB { float surfB[]; };
 uniform int uW,uH;
 uniform float uDx,uDy;
+// Same non-expansive blend as Disparity::combineEnvelopes.
+float combineEnvelopes(float upper,float lower){
+    const float knee=0.42;
+    float gap=max(0.0,upper-lower);
+    float t=min(gap,knee);
+    return lower+(gap-t)+t*t*(0.5/knee);
+}
 void main(){
     int x=int(gl_GlobalInvocationID.x);
     if(x>=uW) return;
@@ -484,14 +491,14 @@ void main(){
     u=upperB[(uH-1)*uW+x];
     s=surfB[(uH-1)*uW+x];
     float room=uDx*float(min(x,uW-1-x));
-    float val=clamp(0.55*u+0.45*s,0.5-room,0.5+room);
+    float val=clamp(combineEnvelopes(u,s),0.5-room,0.5+room);
     surfB[(uH-1)*uW+x]=val;
     for(int y=uH-2;y>=0;y--){
         int i=y*uW+x;
         u=max(upperB[i],u-uDy);
         s=min(surfB[i],s+uDy);
         upperB[i]=u;
-        val=clamp(0.55*u+0.45*s,0.5-room,0.5+room);
+        val=clamp(combineEnvelopes(u,s),0.5-room,0.5+room);
         surfB[i]=val;
     }
 }

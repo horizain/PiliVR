@@ -31,9 +31,9 @@ hr{border:0;border-top:1px solid #354253;margin:28px 0}a{color:#88dfd4}
 <p id="info"></p>
 <section id="audit">
 <div class="control"><button id="fill">补洞密集区</button><button id="edge">最小映射步长</button><button id="peak">跳到反转最多的一帧</button></div>
-<div class="labels"><span>原图</span><span>左眼</span><span>右眼</span><span>补洞权重</span></div>
+<div class="labels"><span>原图</span><span>左眼</span><span>右眼</span><span id="metric">水平变形</span></div>
 <img id="crop" alt="当前帧局部对照">
-<p>热图显示两眼中较高的补洞权重。采样反转表示相邻可见像素的横向映射顺序反转，不能直接推断可见重影。中央区域排除左右各 5%。</p>
+<p>热图显示两眼中较高的局部数值。采样反转表示相邻可见像素的横向映射顺序反转，不能直接推断可见重影。中央区域排除左右各 5%。</p>
 </section>
 <p id="err"></p>
 <footer id="foot"></footer>
@@ -47,6 +47,9 @@ function show(k){
  $("status").textContent=(idx+1)+" / "+clip.frames.length+"　源帧 "+r.index+"　"+clip.fps+" fps";
  $("audit").hidden=!clip.audit;
  if(clip.audit){
+   const strain="peak_strain" in r;
+   $("metric").textContent=strain?"水平变形":"补洞权重";
+   $("fill").textContent=strain?"变形密集区":"补洞密集区";
    $("info").textContent="采样反转 "+r.fold_pairs+" 对　中央区域 "+r.inner_fold_pairs+" 对　最小步长 "+r.min_dx.toFixed(3)+" px　最大步长 "+r.max_dx.toFixed(3)+" px";
    $("crop").src=encodeURIComponent(clip.name)+".crops/"+String(idx).padStart(5,"0")+(edge?".edge.png":".png");
  }else{

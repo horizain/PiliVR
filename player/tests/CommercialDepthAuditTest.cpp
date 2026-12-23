@@ -106,7 +106,7 @@ int main(){
     assert(std::isfinite(edgeDiff)&&edgeDiff>0.1f);
     std::cout<<"PASS [4] chroma-aware guidedRGB: isoluminant edge jump="<<edgeDiff<<"\n";
 
-    // 5. Dual-leg narrow-gap preservation (0.55/0.45 vs old 0.80/0.20)
+    // 5. Dual-leg narrow-gap preservation
     std::vector<float> zLegs(W*H,0.0f);
     for(int y=60;y<200;y++){
         for(int x=140;x<175;x++) zLegs[y*W+x]=1.0f; // Left leg
@@ -124,13 +124,13 @@ int main(){
     assert(dm.p95Pct>dm.p5Pct && dm.spanPct>0.5f);
     std::cout<<"PASS [6] measure(): p5="<<dm.p5Pct<<"% p50="<<dm.p50Pct<<"% p95="<<dm.p95Pct<<"% span="<<dm.spanPct<<"%\n";
 
-    // 7. 4-step contractive inverse warp foreground width preservation check
+    // 7. 5-step contractive inverse warp foreground width preservation check
     const float shift=0.048f,conv=0.06f;
     auto solveInv=[&](float u,float s,float y)->float{
         float x=u;
-        for(int it=0;it<4;it++){
+        for(int it=0;it<5;it++){
             const float d=sampleBilinear(legsOut,W,H,std::clamp(x,0.f,1.f),y);
-            x=u+s*(d-0.5f-conv);
+            x=u+s*comfortableDisparityOffset(d-0.5f-conv,shift);
         }
         return x;
     };
@@ -138,10 +138,10 @@ int main(){
     const float xR=solveInv(157.f/W,+shift,130.f/H);
     const float dCheckL=sampleBilinear(legsOut,W,H,xL,130.f/H);
     const float dCheckR=sampleBilinear(legsOut,W,H,xR,130.f/H);
-    const float fwdErrL=std::abs((xL+shift*(dCheckL-0.5f-conv))-(157.f/W));
-    const float fwdErrR=std::abs((xR-shift*(dCheckR-0.5f-conv))-(157.f/W));
+    const float fwdErrL=std::abs((xL+shift*comfortableDisparityOffset(dCheckL-0.5f-conv,shift))-(157.f/W));
+    const float fwdErrR=std::abs((xR-shift*comfortableDisparityOffset(dCheckR-0.5f-conv,shift))-(157.f/W));
     assert(fwdErrL<5e-4f && fwdErrR<5e-4f);
-    std::cout<<"PASS [7] 4-step inverse warp fixed-point error: L="<<fwdErrL<<" R="<<fwdErrR<<"\n";
+    std::cout<<"PASS [7] 5-step inverse warp fixed-point error: L="<<fwdErrL<<" R="<<fwdErrR<<"\n";
 
     std::cout<<"ALL 7 COMMERCIAL AUDIT TESTS PASSED\n";
     return 0;

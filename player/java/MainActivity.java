@@ -62,6 +62,8 @@ public final class MainActivity extends Activity {
     Hud hud;
     Surface surface;
     volatile SurfaceTexture texture,subtitleTexture;
+    // Guard creation and both sides of teardown with the activity monitor.
+    private boolean nativeUsesTextures, releaseRequested;
     Surface subtitleSurface;
     volatile boolean dead;
     boolean booted,resumed,focused,ready,paused,menu,hidden,picking,ended,muted;
@@ -224,26 +226,41 @@ public final class MainActivity extends Activity {
         dead=true;ui.removeCallbacksAndMessages(null);
         if(video!=null)video.release();
         browser.close();
-        if(texture!=null)texture.setOnFrameAvailableListener(null);
-        if(subtitleTexture!=null)subtitleTexture.setOnFrameAvailableListener(null);
-        frames.quitSafely();
         shutdown();
         if(surface!=null)surface.release();
-        if(texture!=null)texture.release();
         if(subtitleSurface!=null)subtitleSurface.release();
-        if(subtitleTexture!=null)subtitleTexture.release();
+        synchronized(this){
+            if(texture!=null)texture.setOnFrameAvailableListener(null);
+            if(subtitleTexture!=null)subtitleTexture.setOnFrameAvailableListener(null);
+            frames.quitSafely();
+            releaseRequested=true;
+            releaseTexturesIfIdle();
+        }
         super.onDestroy();
     }
+    // Called after the GL worker exits. Either side may finish first.
+    @SuppressWarnings("unused") private synchronized void onSessionStopped(){
+        nativeUsesTextures=false;
+        releaseTexturesIfIdle();
+    }
+    private void releaseTexturesIfIdle(){
+        if(nativeUsesTextures||!releaseRequested)return;
+        if(texture!=null){texture.release();texture=null;}
+        if(subtitleTexture!=null){subtitleTexture.release();subtitleTexture=null;}
+    }
     // Called synchronously with the video EGL context current, never from the UI thread.
-    @SuppressWarnings("unused") private SurfaceTexture makeTexture(int id) {
+    @SuppressWarnings("unused") private synchronized SurfaceTexture makeTexture(int id){
+        if(dead)return null;
         SurfaceTexture st=new SurfaceTexture(id);
         st.setDefaultBufferSize(1920,1080);
         // Keep draining output across a decoder handover, including VLC's final clear frame.
         // Replacing the listener can strand a buffer and suppress future frame notifications.
         st.setOnFrameAvailableListener(t->{if(!dead)newFrame();},new Handler(frames.getLooper()));
+        nativeUsesTextures=true;
         texture=st;return st;
     }
-    @SuppressWarnings("unused") private SurfaceTexture makeSubtitleTexture(int id){
+    @SuppressWarnings("unused") private synchronized SurfaceTexture makeSubtitleTexture(int id){
+        if(dead)return null;
         SurfaceTexture st=new SurfaceTexture(id);
         st.setDefaultBufferSize(1920,1080);
         st.setOnFrameAvailableListener(t->{if(!dead)newSubtitle();},new Handler(frames.getLooper()));

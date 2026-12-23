@@ -35,15 +35,6 @@ static Vec3 sampleBilinearRGB(const std::vector<Vec3>& row, int w, float u) {
     };
 }
 
-static float colorDist2(Vec3 a, Vec3 b) {
-    const float dr = a.r - b.r, dg = a.g - b.g, db = a.b - b.b;
-    return (dr * dr * 0.2126f + dg * dg * 0.7152f + db * db * 0.0722f) * 3.f;
-}
-
-static Vec3 mix3(Vec3 a, Vec3 b, float t) {
-    return {a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t};
-}
-
 int main() {
     // -------------------------------------------------------------------------
     // [1] Letterbox & Pillarbox detection + dark-scene & fade-to-black safety
@@ -182,7 +173,7 @@ int main() {
     }
 
     // -------------------------------------------------------------------------
-    // [5] 2-Layer Background-Only Disocclusion Fill & Zero Foreground Thinning
+    // [5] Single-surface inverse and silhouette preservation
     // -------------------------------------------------------------------------
     {
         constexpr int W = 448, H = 252;
@@ -210,103 +201,30 @@ int main() {
         const float* surf = disp.prepare(rawD.data(), W, H, shift, 16.f / 9.f, 1.f, rgba.data());
         const float* dRow = surf + (H / 2) * W;
 
-        auto evalPixel = [&](float uvX, int eye, float& outFillAlpha, float& outDisoccSlope) -> Vec3 {
-            const float effOff = (eye == 0) ? -shift : shift;
-            const float absOff = std::abs(effOff);
-            const float dTexX = 1.f / float(W);
-            float x = uvX, d = 0.5f;
-            for (int it = 0; it < 4; ++it) {
-                d = sampleBilinear1D(dRow, W, std::clamp(x, 0.f, 1.f));
-                x = uvX + effOff * comfortableDisparityOffset(d - 0.5f - conv, absOff);
-            }
-            const float finalDisp = comfortableDisparityOffset(d - 0.5f - conv, absOff);
-            const float clampedX = std::clamp(uvX + effOff * finalDisp, 0.f, 1.f);
-            Vec3 fg = sampleBilinearRGB(rgbRow, W, clampedX);
-
-            const float bgDir = (effOff < 0.f) ? -1.f : 1.f;
-            const float probeStep = std::max(dTexX * 2.f, absOff * 0.16f);
-            const float xFgProbe = std::clamp(clampedX - bgDir * probeStep, 0.f, 1.f);
-            const float xBgProbe = std::clamp(clampedX + bgDir * probeStep, 0.f, 1.f);
-            const float dFgSide = sampleBilinear1D(dRow, W, xFgProbe);
-            const float dBgSide = sampleBilinear1D(dRow, W, xBgProbe);
-            const float disoccSlope = dFgSide - dBgSide;
-            const float lipSpan = 2.f * probeStep * 0.42f / std::max(absOff, 0.005f);
-            const float normSlope = disoccSlope / std::max(lipSpan, 0.02f);
-            const float disoccW = smoothstepf(0.30f, 0.65f, normSlope);
-            const float rampPos = std::clamp((dFgSide - d) / std::max(disoccSlope, 0.001f), 0.f, 1.f);
-            const float bgRoom = (bgDir < 0.f) ? clampedX : (1.f - clampedX);
-            const float borderSafe = smoothstepf(probeStep * 1.5f, probeStep * 3.5f, bgRoom);
-            const float fillAlpha = disoccW * smoothstepf(0.20f, 0.60f, rampPos) * borderSafe;
-            outDisoccSlope = disoccSlope;
-            outFillAlpha = fillAlpha;
-
-            if (fillAlpha > 0.002f) {
-                Vec3 bgPatch{0.f, 0.f, 0.f};
-                float remaining = 1.f;
-                const float bgStep = std::max(dTexX * 2.4f, absOff * 0.20f);
-                for (int k = 1; k <= 3; ++k) {
-                    const float xkRaw = clampedX + bgDir * (probeStep * 0.90f + float(k) * bgStep);
-                    if (xkRaw < 0.f || xkRaw > 1.f) continue;
-                    const float dk = sampleBilinear1D(dRow, W, xkRaw);
-                    const float wLayer = 1.f - smoothstepf(0.012f, 0.042f, dk - dBgSide);
-                    const float dkNext = sampleBilinear1D(dRow, W, std::clamp(xkRaw + bgDir * dTexX * 1.5f, 0.f, 1.f));
-                    const float wFlat = 1.f - smoothstepf(0.012f, 0.040f, std::abs(dkNext - dk));
-                    const float support = wLayer * (0.30f + 0.70f * wFlat);
-                    const float w = remaining * support;
-                    if (w > 0.001f) {
-                        const Vec3 ck = sampleBilinearRGB(rgbRow, W, xkRaw);
-                        bgPatch.r += ck.r * w; bgPatch.g += ck.g * w; bgPatch.b += ck.b * w;
-                        remaining -= w;
-                    }
-                    if (remaining <= 0.02f) break;
+        for (float sign : {-1.f, 1.f}) {
+            float prev = -1.f;
+            int red = 0, transitions = 0;
+            bool inside = false;
+            for (int x=0; x<W; ++x) {
+                const float u=(x+.5f)/W;
+                float sample=u;
+                for (int k=0; k<5; ++k) {
+                    const float d=sampleBilinear1D(dRow,W,sample);
+                    sample=u+sign*shift*comfortableDisparityOffset(d-.5f-conv,shift);
                 }
-                const float filled = 1.f - remaining;
-                if (filled > 0.05f) {
-                    const Vec3 bgDonor{bgPatch.r / filled, bgPatch.g / filled, bgPatch.b / filled};
-                    const Vec3 cFg = sampleBilinearRGB(rgbRow, W, xFgProbe);
-                    const float dToFg = colorDist2(fg, cFg);
-                    const float dToBg = colorDist2(fg, bgDonor);
-                    const float spill = smoothstepf(0.f, 0.06f, dToBg - dToFg);
-                    const float mixW = std::clamp(fillAlpha * (0.72f + 0.28f * spill), 0.f, 0.92f);
-                    fg = mix3(fg, bgDonor, mixW);
-                }
+                assert(sample>prev);
+                prev=sample;
+                const Vec3 c=sampleBilinearRGB(rgbRow,W,sample);
+                const bool now=c.r>.5f;
+                transitions+=inside!=now;
+                inside=now;
+                red+=now;
             }
-            return fg;
-        };
-
-        // Center of foreground pillar: zero fillAlpha, pure foreground red preserved
-        float alphaCenter = -1.f, slopeCenter = 0.f;
-        const Vec3 colCenter = evalPixel(0.50f, 0, alphaCenter, slopeCenter);
-        assert(alphaCenter == 0.f && colCenter.r > 0.90f && colCenter.b < 0.12f);
-
-        // Outer screen borders (Lipschitz border cone): borderSafe suppresses false border smearing
-        float alphaBorderL = -1.f, slopeBorderL = 0.f, alphaBorderR = -1.f, slopeBorderR = 0.f;
-        evalPixel(0.003f, 0, alphaBorderL, slopeBorderL);
-        evalPixel(0.997f, 1, alphaBorderR, slopeBorderR);
-        assert(alphaBorderL == 0.f && alphaBorderR == 0.f);
-
-        // Scan across left edge (disocclusion for eye=0, occlusion for eye=1)
-        int disoccHitsL = 0, occHitsR = 0;
-        float maxBgRecovery = 0.f;
-        for (int x = W / 3 - 20; x <= W / 3 + 20; ++x) {
-            const float u = (float(x) + 0.5f) / float(W);
-            float aL = 0.f, sL = 0.f, aR = 0.f, sR = 0.f;
-            const Vec3 cL = evalPixel(u, 0, aL, sL);
-            evalPixel(u, 1, aR, sR);
-            if (aL > 0.2f) {
-                ++disoccHitsL;
-                maxBgRecovery = std::max(maxBgRecovery, cL.b);
-            }
-            if (aR > 0.05f) ++occHitsR;
+            assert(transitions==2 && std::abs(red-W/3)<=2);
         }
-        assert(disoccHitsL >= 3);
-        assert(occHitsR == 0); // occlusion side must NEVER trigger background fill
-        assert(maxBgRecovery > 0.70f); // background blue cleanly recovered, no red halo
-        std::cout << "PASS [5] 2-layer disocclusion fill: disoccHitsL=" << disoccHitsL
-                  << " occHitsR=" << occHitsR << " maxBgBlue=" << maxBgRecovery << "\n";
+        std::cout << "PASS [5] monotone inverse and intact pillar in both eyes\n";
     }
 
-    // -------------------------------------------------------------------------
     // [6] stereo2d & intermediate shader parity check (prevents 25 Hz flicker)
     // -------------------------------------------------------------------------
     {
@@ -326,17 +244,10 @@ int main() {
 
         for (const char* token : {
                  "float comfortableDisp(float rawOffset,float absOff)",
-                 "float snapLimit=mix(0.014,0.032,sharpInfo.y);",
-                 "float jac=dFdx(finalX)/max(dFdx(uv.x),1e-6);",
-                 "float slopeGate=smoothstep(0.055,0.125,disoccSlope);",
-                 "float disoccW=max(smoothstep(0.30,0.65,normSlope),stretchW*smoothstep(0.14,0.36,normSlope))*slopeGate;",
-                 "float lobe=max(min(hitMin,hitMax),0.0);", 
-                 "float lipSpan=2.0*probeStep*0.42/max(absOff,0.005);", 
+                 "for(int it=0;it<5;it++)",
+                 "finalDisp=comfortableDisp(d-.5-convBase,absOff);",
+                 "float lobe=max(min(hitMin,hitMax),0.0);",
                  "float ignDither(vec2 fragPos)",
-                 "if(remaining<=0.02) break;",
-                 "smoothstep(0.20,0.60,rampPos)",
-                 "float borderSafe=smoothstep(probeStep*1.5,probeStep*3.5,bgRoom);",
-                 "if(xkRaw<activeRect.x||xkRaw>activeRect.z) continue;",
                  "return clamp(sharp,0.0,1.0);",
                  "ignDither(floor(gl_FragCoord.xy-eyeOrigin))*edgeMask",
                  "float fwMargin=absOff*max(0.0,finalDisp);",
@@ -356,108 +267,45 @@ int main() {
             }
             assert(brace == 0 && paren == 0);
         };
-        assert(sInter.find("vec2 bgDelta=(mid==0)?vec2(0.0):midDelta(vec2(xBgProbe,p.y));") != std::string::npos);
-        checkBalanced(sStereo);
-        checkBalanced(sInter);
-        std::cout << "PASS [6] stereo2d & intermediate shader parity + balanced GLSL structure\n";
-    }
-
-    // -------------------------------------------------------------------------
-    // [7] High-frequency background sharpness (priority-cascade vs multi-tap blur)
-    // -------------------------------------------------------------------------
-    {
-        constexpr int W = 448;
-        std::vector<Vec3> stripeBg(W);
-        std::vector<float> flatD(W, 0.50f);
-        for (int x = 0; x < W; ++x) {
-            // High-frequency 4-texel alternating bright/dark vertical stripes
-            const float v = ((x / 4) & 1) ? 0.90f : 0.15f;
-            stripeBg[x] = {v, v, v};
+        for(const auto& src : {sStereo,sInter}){
+            checkBalanced(src);
+            assert(src.find("smoothstep(0.84,0.42")==std::string::npos);
+            assert(src.find("wSeed")==std::string::npos);
+            assert(src.find("bgDonor")==std::string::npos);
         }
-        const float dTexX = 1.f / float(W), absOff = 0.030f, bgDir = -1.f;
-        const float probeStep = std::max(dTexX * 2.f, absOff * 0.16f);
-        const float bgStep = std::max(dTexX * 2.4f, absOff * 0.20f);
-        float minCas = 1.f, maxCas = 0.f, minAvg = 1.f, maxAvg = 0.f;
-        for (int x = 140; x < 164; ++x) {
-            const float cx = (float(x) + 0.5f) / float(W);
-            // New priority cascade
-            float rem = 1.f, pVal = 0.f;
-            for (int k = 1; k <= 3; ++k) {
-                const float xk = cx + bgDir * (probeStep * 0.90f + float(k) * bgStep);
-                const float w = rem * 1.f;
-                pVal += sampleBilinearRGB(stripeBg, W, xk).r * w;
-                rem -= w;
-                if (rem <= 0.02f) break;
-            }
-            const float cas = pVal / (1.f - rem);
-            minCas = std::min(minCas, cas); maxCas = std::max(maxCas, cas);
-            // Old 3-tap average
-            float aSum = 0.f, aW = 0.f;
-            for (int k = 1; k <= 3; ++k) {
-                const float xk = cx + bgDir * (probeStep * 0.85f + float(k) * std::max(dTexX * 2.2f, absOff * 0.16f));
-                aSum += sampleBilinearRGB(stripeBg, W, xk).r / float(k);
-                aW += 1.f / float(k);
-            }
-            const float avg = aSum / aW;
-            minAvg = std::min(minAvg, avg); maxAvg = std::max(maxAvg, avg);
+        assert(sInter.find("wb*=1.0-smoothstep(0.015,0.045,abs(da-db))")!=std::string::npos);
+        std::cout << "PASS [6] regular and interpolated shader invariants\n";
+    }
+    // [7] Envelope blend must preserve flat layers and both slope bounds.
+    for(int i=0;i<=500;++i){
+        float lower=.5f, upper=lower+i*.001f;
+        float d=Disparity::combineEnvelopes(upper,lower);
+        assert(d>=lower && d<=upper+.000001f);
+        if(!i)assert(d==lower);
+        for(float next : {Disparity::combineEnvelopes(upper+.001f,lower),
+                          Disparity::combineEnvelopes(upper,lower+.001f)}){
+            assert(next>=d-1e-6f && next<=d+.001001f);
         }
-        const float casContrast = maxCas - minCas;
-        const float avgContrast = maxAvg - minAvg;
-        assert(casContrast > 0.70f); // preserves >93% of 0.75 original stripe contrast
-        assert(casContrast > avgContrast + 0.25f);
-        std::cout << "PASS [7] high-freq texture sharpness: cascadeContrast=" << casContrast
-                  << " vs old3TapBlur=" << avgContrast << "\n";
     }
-
-    // -------------------------------------------------------------------------
-    // [8] GAPW Jacobian stretch boost + RGB-edge-adaptive horizontal snap
-    // -------------------------------------------------------------------------
+    std::cout << "PASS [7] envelope monotonicity and slope bounds\n";
+    // [8] Width of background displaced by over one source pixel on a step.
     {
-        // Flat surface: jac=1.0 -> stretchW=0.0
-        assert(smoothstepf(0.84f, 0.42f, 1.0f) == 0.f);
-        // Occlusion: jac=1.35 -> stretchW=0.0
-        assert(smoothstepf(0.84f, 0.42f, 1.35f) == 0.f);
-        // Disocclusion stretch: jac=0.50 -> stretchW > 0.85
-        const float sw = smoothstepf(0.84f, 0.42f, 0.50f);
-        assert(sw > 0.85f);
-        // RGB-edge-adaptive snapLimit: 0.014 on flat wall (edgeConf=0), 0.032 on sharp edge (edgeConf=1)
-        const float flatSnap = 0.014f + (0.032f - 0.014f) * 0.f;
-        const float edgeSnap = 0.014f + (0.032f - 0.014f) * 1.f;
-        assert(std::abs(flatSnap - 0.014f) < 1e-6f && std::abs(edgeSnap - 0.032f) < 1e-6f);
-        std::cout << "PASS [8] GAPW Jacobian stretchW(0.50)=" << sw
-                  << " + adaptive snapLimit [0.014..0.032]\n";
+        int before=0, after=0;
+        for(int x=0;x<120;++x){
+            const float upper=std::max(.5f,1.f-x*Disparity::kLipDx/(1920*.03f));
+            before+=.55f*(upper-.5f)*1920*.03f>1.f;
+            after+=(Disparity::combineEnvelopes(upper,.5f)-.5f)*1920*.03f>1.f;
+        }
+        assert(after<before && after>0);
+        std::cout << "PASS [8] step background width " << before << " -> " << after << "\n";
     }
-
-    // -------------------------------------------------------------------------
-    // [9] Temporal historical-background reprojection in intermediate
-    // -------------------------------------------------------------------------
-    {
-        // Moving foreground uncovered true background (green-gold [0.2, 0.85, 0.3]) in frame A
-        // while frame B has foreground (depth 0.90) at qB; static spatial fallback is [0.1, 0.4, 0.8].
-        const float dBgSide = 0.50f;
-        const float dA = 0.50f, dB = 0.90f; // A sees real background, B sees foreground
-        const float bgWb = 0.48f;           // high optical flow confidence
-        const float flowConf = smoothstepf(0.15f, 0.45f, bgWb);
-        const float wA = 1.f - smoothstepf(0.015f, 0.045f, std::abs(dA - dBgSide));
-        const float wB = 1.f - smoothstepf(0.015f, 0.045f, std::abs(dB - dBgSide));
-        const float wTemp = std::max(wA, wB) * flowConf;
-        assert(wA > 0.99f && wB == 0.f && wTemp > 0.99f);
-        const Vec3 spatialBg{0.10f, 0.40f, 0.80f};
-        const Vec3 realBgA{0.20f, 0.85f, 0.30f};
-        const Vec3 fgB{0.95f, 0.10f, 0.10f};
-        const Vec3 tempBg{(realBgA.r * wA + fgB.r * wB) / (wA + wB),
-                          (realBgA.g * wA + fgB.g * wB) / (wA + wB),
-                          (realBgA.b * wA + fgB.b * wB) / (wA + wB)};
-        const Vec3 finalBg = mix3(spatialBg, tempBg, std::clamp(wTemp * 0.85f, 0.f, 0.85f));
-        assert(finalBg.g > 0.78f && finalBg.r < 0.25f); // recovers real frame-A background, zero fg red
-
-        // Static scene where neither A nor B saw background at (cx,y): wTemp == 0 -> pure spatial fallback
-        const float wA_stat = 1.f - smoothstepf(0.015f, 0.045f, std::abs(0.75f - dBgSide));
-        const float wB_stat = 1.f - smoothstepf(0.015f, 0.045f, std::abs(0.75f - dBgSide));
-        assert(wA_stat == 0.f && wB_stat == 0.f);
-        std::cout << "PASS [9] temporal historical-bg reprojection: recoveredG=" << finalBg.g
-                  << " (static fallback clean)\n";
-    }
+    // [9] A motion match on another layer cannot contribute a ghost.
+    auto temporalWeight=[](float diff){
+        return .5f*(1.f-smoothstepf(.015f,.045f,std::abs(diff)));
+    };
+    assert(temporalWeight(.40f)==0.f && temporalWeight(-.40f)==0.f);
+    assert(temporalWeight(0.f)==.5f);
+    std::cout << "PASS [9] reject occluded motion samples\n";
 
     std::cout << "ALL 9 STAGE B COMMERCIAL-GRADE QUALITY & SYMMETRY TESTS PASSED\n";
     return 0;

@@ -31,7 +31,7 @@ inline float computeSafeConv(float convBase,float shift,float screenWidthM=5.2f,
 }
 
 // Comfortable nonlinear disparity offset compression (C1-continuous at both knees,
-// strictly monotonic with derivative in (0, 1] so 4-step inverse warp stays contractive).
+// strictly monotonic with derivative in (0, 1] so the inverse warp stays contractive).
 // Preserves 100% linear 3D pop in midground/normal foreground [-0.12, +0.22] while
 // softly compressing extreme near protrusion and far divergence into Panum's fusion zone.
 inline float comfortableDisparityOffset(float rawOffset,float absShift){
@@ -415,6 +415,16 @@ struct Disparity {
 
     // Prepare the slope-bounded disparity surface for continuous inverse-warp rendering.
     static constexpr float kLipDx=0.42f, kLipDy=0.52f, kLipDxShift=42.f, kLipDyShift=52.f;
+    // Match disparity_gpu.h. At a silhouette, the upper envelope extends
+    // onto the background. Fade that excess quadratically near its toe.
+    // Both partial derivatives are in [0,1] and sum to one, so combining
+    // the two bounded surfaces cannot increase either slope bound.
+    static float combineEnvelopes(float upper,float lower){
+        constexpr float knee=0.42f;
+        const float gap=std::max(0.f,upper-lower);
+        const float t=std::min(gap,knee);
+        return lower+(gap-t)+t*t*(0.5f/knee);
+    }
     static float computeFgScale(const float* source,int width,int height){
         int64_t nearCnt=0,sampleCnt=0;
         const int stepY=std::max(1,height/64);
@@ -484,7 +494,7 @@ struct Disparity {
         const float fgScale=0.35f+0.65f*fgSmooth;
 
         // Tighter foldover-safe binocular shear bounds (dx <= 0.42, dy <= 0.52):
-        // well below the 0.55/0.80 inversion limit while halving the Lipschitz halo
+        // bound the inverse iteration and limit the transition
         // width around small foreground subjects.
         const float dx=std::min(kLipDx,kLipDxShift*shift)/(shift*width);
         const float dy=std::min(kLipDy,kLipDyShift*shift)/(shift*height*aspect);
@@ -522,9 +532,7 @@ struct Disparity {
             for(int x=0;x<width;x++){
                 const int i=row+x;
                 const float room=dx*std::min(x,width-1-x);
-                // Near-symmetric 0.55/0.45 envelope: restores foreground depth height
-                // without dilating wide skirts onto the background.
-                surface[i]=std::clamp(.55f*upper[i]+.45f*surface[i],.5f-room,.5f+room);
+                surface[i]=std::clamp(combineEnvelopes(upper[i],surface[i]),.5f-room,.5f+room);
             }
         }
         return surface.data();

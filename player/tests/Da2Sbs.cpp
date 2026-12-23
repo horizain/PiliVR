@@ -72,7 +72,6 @@ struct Replay {
         glUniform1f(glGetUniformLocation(stereo,"convBase"),conv);
         glUniform1i(glGetUniformLocation(stereo,"sbs"),0);
         glUniform4f(glGetUniformLocation(stereo,"sourceRect"),0,0,1,1);
-        glUniform4f(glGetUniformLocation(stereo,"activeRect"),zip.activeRect[0],zip.activeRect[1],zip.activeRect[2],zip.activeRect[3]);
         glUniform1f(glGetUniformLocation(stereo,"offset"),shift);
         for(int eye=0;eye<2;eye++){
             glViewport(eye*W,0,W,H);
@@ -170,3 +169,47 @@ extern "C" void protectText(uint8_t* input,int w,int h,int* box){
     box[0]=b.left;box[1]=b.top;box[2]=b.right;box[3]=b.bottom;
     if(b)pilivr_qnn::packRgb(pixels.data(),input,w*h,pilivr_qnn::RgbLayout::NHWC);
 }
+
+// Exercise the actual interpolation shader with deterministic zero flow.
+// A red sample can blend with blue on the same surface, never across a cut in depth.
+extern "C" int checkMidpoint() try {
+    const GLuint shader=program(intermediateSrc);
+    GLuint fbo=0, textures[7]{};
+    glGenFramebuffers(1,&fbo);
+    textures[6]=makeTexture(32,32);
+    attach(fbo,textures[6]);
+    glUseProgram(shader);
+    const char* names[]={"A","B","DA","DB","F","R"};
+    uint8_t texels[6][4]={{255,0,0,255},{0,0,255,255},{180},{180},{0},{0}};
+    for(int i=0;i<6;i++){
+        textures[i]=makeTexture(1,1);
+        glTexSubImage2D(GL_TEXTURE_2D,0,0,0,1,1,GL_RGBA,GL_UNSIGNED_BYTE,texels[i]);
+        glUniform1i(glGetUniformLocation(shader,names[i]),i);
+    }
+    for(int i=0;i<6;i++){
+        glActiveTexture(GL_TEXTURE0+i);
+        glBindTexture(GL_TEXTURE_2D,textures[i]);
+    }
+    glViewport(0,0,32,32);
+    glUniform1i(glGetUniformLocation(shader,"mid"),1);
+    glUniform1f(glGetUniformLocation(shader,"offset"),.03f);
+    for(int depth : {180,245,130}){
+        glActiveTexture(GL_TEXTURE3);
+        texels[3][0]=uint8_t(depth);
+        glTexSubImage2D(GL_TEXTURE_2D,0,0,0,1,1,GL_RGBA,GL_UNSIGNED_BYTE,texels[3]);
+        for(int eye=0;eye<2;eye++){
+            glUniform1i(glGetUniformLocation(shader,"eye"),eye);
+            glDrawArrays(GL_TRIANGLES,0,3);
+            uint8_t rgba[4]{};
+            glReadPixels(16,16,1,1,GL_RGBA,GL_UNSIGNED_BYTE,rgba);
+            require(depth==180 ? (std::abs(rgba[0]-128)<=1 && std::abs(rgba[2]-128)<=1)
+                               : (rgba[0]>=254 && rgba[2]<=1), "Midpoint layer rejection");
+        }
+    }
+    glActiveTexture(GL_TEXTURE0);
+    glDeleteProgram(shader);
+    glDeleteTextures(7,textures);
+    glDeleteFramebuffers(1,&fbo);
+    glcheck("midpoint");
+    return 0;
+} catch(const std::exception& e){LOGE("%s",e.what());return -1;}
