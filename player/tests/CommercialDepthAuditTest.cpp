@@ -143,6 +143,49 @@ int main(){
     assert(fwdErrL<5e-4f && fwdErrR<5e-4f);
     std::cout<<"PASS [7] 5-step inverse warp fixed-point error: L="<<fwdErrL<<" R="<<fwdErrR<<"\n";
 
-    std::cout<<"ALL 7 COMMERCIAL AUDIT TESTS PASSED\n";
+    // 8. Narrow high-cliff foreground (e.g. raised foot/limb in portrait) must preserve
+    //    its foreground plateau and binocular width without bloating wide foregrounds.
+    {
+        constexpr int NW=518, NH=294;
+        std::vector<float> zNarrow(NW*NH,0.08f);
+        for(int y=40;y<250;y++){
+            for(int x=250;x<270;x++) zNarrow[y*NW+x]=0.55f; // 20px narrow limb
+            for(int x=340;x<460;x++) zNarrow[y*NW+x]=0.80f; // 120px wide torso
+        }
+        const float nShift=0.032f, nConv=0.08f, nAsp=9.f/16.f;
+        Disparity dn;
+        const float* nOut=dn.prepare(zNarrow.data(),NW,NH,nShift,nAsp,1.f);
+        // Narrow limb edges must remain near peak plateau (not eroded down to wall).
+        const float nCenter=nOut[145*NW+260];
+        const float nEdgeL=nOut[145*NW+251];
+        const float nEdgeR=nOut[145*NW+268];
+        assert(nCenter-nEdgeL<0.02f && nCenter-nEdgeR<0.02f);
+        // Binocular width symmetry on bright right half of narrow limb (x=255..269).
+        auto countEye=[&](float s){
+            int cnt=0;
+            for(int x=0;x<NW;x++){
+                const float u=(x+0.5f)/NW;
+                float q=u;
+                for(int it=0;it<5;it++){
+                    const float d=sampleBilinear(nOut,NW,NH,std::clamp(q,0.f,1.f),145.f/NH);
+                    q=u+s*comfortableDisparityOffset(d-0.5f-nConv,nShift);
+                }
+                const float px=q*NW;
+                if(px>=255.f && px<=269.f) cnt++;
+            }
+            return cnt;
+        };
+        const int wL=countEye(-nShift), wR=countEye(+nShift);
+        assert(std::abs(wL-wR)<=1);
+        // Strict slope bounds still hold everywhere on 9:16 portrait too.
+        for(int y=0;y<NH;y++) for(int x=0;x+1<NW;x++)
+            assert(std::abs(nOut[y*NW+x+1]-nOut[y*NW+x])*nShift*NW<=0.4201f);
+        for(int y=0;y+1<NH;y++) for(int x=0;x<NW;x++)
+            assert(std::abs(nOut[(y+1)*NW+x]-nOut[y*NW+x])*nShift*NH*nAsp<=0.5201f);
+        std::cout<<"PASS [8] narrow-foreground plateau & binocular width symmetry: center="<<nCenter
+                 <<" edges=("<<nEdgeL<<","<<nEdgeR<<") eyeW=("<<wL<<","<<wR<<")\n";
+    }
+
+    std::cout<<"ALL 8 COMMERCIAL AUDIT TESTS PASSED\n";
     return 0;
 }

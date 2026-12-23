@@ -35,9 +35,13 @@ struct DisparityGpu {
     GLuint pBox7H=0,pBox7V=0;
     GLuint pReliefRemap=0;
     GLuint pLipH=0,pLipV=0;
+    GLuint pNarrowErode=0,pNarrowProtect=0,pLipProtH=0,pLipProtV=0;
+    GLuint pStoreImg=0;
+    ProgLoc lStoreImg;
 
     ProgLoc lDespike, lGuidedInit, lBoxR2H4, lBoxR2V4, lGuidedAB, lBoxR2H2, lBoxR2V2;
     ProgLoc lChromaDist, lChromaBlend, lChromaBilat, lBox7H, lBox7V, lReliefRemap, lLipH, lLipV;
+    ProgLoc lNarrowErode, lNarrowProtect, lLipProtH, lLipProtV;
     struct TempLoc {
         GLint uW=-1, uH=-1, uGuide=-1, uReset=-1;
         GLint uFlow=-1, uFwd=-1, uRev=-1;
@@ -504,6 +508,147 @@ void main(){
 }
 )glsl","lipV");
 
+        // 9c. Multi-scale 1D horizontal flat erosion (shared-memory tiled; also preserves remapped d_rem copy)
+        pNarrowErode=compileCompute(R"glsl(#version 310 es
+layout(local_size_x=64,local_size_y=1,local_size_z=1) in;
+layout(std430,binding=0) readonly buffer InRem { float inRem[]; };
+layout(std430,binding=1) writeonly buffer ErodeB { vec4 erode4[]; };
+layout(std430,binding=2) writeonly buffer CopyRem { float remB[]; };
+uniform int uW,uH;
+uniform ivec4 uRadii;
+shared float sRem[144];
+void main(){
+    int y=int(gl_GlobalInvocationID.y);
+    if(y>=uH) return;
+    int rMax=uRadii.w;
+    int baseX=int(gl_WorkGroupID.x)*64;
+    int lx=int(gl_LocalInvocationID.x);
+    int row=y*uW;
+    int tileN=64+2*rMax;
+    for(int idx=lx;idx<tileN;idx+=64){
+        int gx=clamp(baseX+idx-rMax,0,uW-1);
+        sRem[idx]=inRem[row+gx];
+    }
+    barrier();
+    int x=baseX+lx;
+    if(x>=uW) return;
+    int cx=lx+rMax;
+    float mn=sRem[cx];
+    int i=row+x;
+    remB[i]=mn;
+    vec4 res=vec4(mn);
+    for(int k=1;k<=rMax;k++){
+        mn=min(mn,min(sRem[cx-k],sRem[cx+k]));
+        if(k==uRadii.x) res.x=mn;
+        if(k==uRadii.y) res.y=mn;
+        if(k==uRadii.z) res.z=mn;
+        if(k==uRadii.w) res.w=mn;
+    }
+    erode4[i]=res;
+}
+)glsl","narrowErode");
+
+        // 9d. Multi-scale 1D flat dilation + top-hat narrow-foreground lift target (shared-memory tiled)
+        pNarrowProtect=compileCompute(R"glsl(#version 310 es
+layout(local_size_x=64,local_size_y=1,local_size_z=1) in;
+layout(std430,binding=0) readonly buffer RemB { float remB[]; };
+layout(std430,binding=1) readonly buffer BaseB { float baseB[]; };
+layout(std430,binding=2) readonly buffer ErodeB { vec4 erode4[]; };
+layout(std430,binding=3) writeonly buffer ProtB { float protB[]; };
+uniform int uW,uH;
+uniform ivec4 uRadii;
+shared vec4 sErode[144];
+float smoothTopHat(float th){
+    float t=clamp((th-0.055)*(1.0/0.075),0.0,1.0);
+    return t*t*(3.0-2.0*t);
+}
+void main(){
+    int y=int(gl_GlobalInvocationID.y);
+    if(y>=uH) return;
+    int rMax=uRadii.w;
+    int baseX=int(gl_WorkGroupID.x)*64;
+    int lx=int(gl_LocalInvocationID.x);
+    int row=y*uW;
+    int tileN=64+2*rMax;
+    for(int idx=lx;idx<tileN;idx+=64){
+        int gx=clamp(baseX+idx-rMax,0,uW-1);
+        sErode[idx]=erode4[row+gx];
+    }
+    barrier();
+    int x=baseX+lx;
+    if(x>=uW) return;
+    int cx=lx+rMax;
+    vec4 mx=sErode[cx];
+    for(int k=1;k<=rMax;k++){
+        vec4 eM=max(sErode[cx-k],sErode[cx+k]);
+        if(k<=uRadii.x) mx.x=max(mx.x,eM.x);
+        if(k<=uRadii.y) mx.y=max(mx.y,eM.y);
+        if(k<=uRadii.z) mx.z=max(mx.z,eM.z);
+        mx.w=max(mx.w,eM.w);
+    }
+    int i=row+x;
+    float d=remB[i];
+    float alpha=0.25*(smoothTopHat(max(0.0,d-mx.x))
+                     +smoothTopHat(max(0.0,d-mx.y))
+                     +smoothTopHat(max(0.0,d-mx.z))
+                     +smoothTopHat(max(0.0,d-mx.w)));
+    float sb=baseB[i];
+    protB[i]=sb+alpha*max(0.0,d-sb);
+}
+)glsl","narrowProtect");
+
+        // 9e. Horizontal Lipschitz Upper on narrow-foreground protected target
+        pLipProtH=compileCompute(R"glsl(#version 310 es
+layout(local_size_x=64,local_size_y=1,local_size_z=1) in;
+layout(std430,binding=0) buffer ProtB { float protB[]; };
+uniform int uW,uH;
+uniform float uDx;
+void main(){
+    int y=int(gl_GlobalInvocationID.x);
+    if(y>=uH) return;
+    int row=y*uW;
+    float u=protB[row];
+    for(int x=1;x<uW;x++){
+        u=max(protB[row+x],u-uDx);
+        protB[row+x]=u;
+    }
+    u=protB[row+uW-1];
+    for(int x=uW-2;x>=0;x--){
+        u=max(protB[row+x],u-uDx);
+        protB[row+x]=u;
+    }
+}
+)glsl","lipProtH");
+
+        // 9f. Vertical Lipschitz Upper + merge max(s_base, u_prot) with border clamp
+        pLipProtV=compileCompute(R"glsl(#version 310 es
+layout(local_size_x=64,local_size_y=1,local_size_z=1) in;
+layout(std430,binding=0) buffer ProtB { float protB[]; };
+layout(std430,binding=1) buffer SurfB { float surfB[]; };
+uniform int uW,uH;
+uniform float uDx,uDy;
+void main(){
+    int x=int(gl_GlobalInvocationID.x);
+    if(x>=uW) return;
+    float u=protB[x];
+    for(int y=1;y<uH;y++){
+        int i=y*uW+x;
+        u=max(protB[i],u-uDy);
+        protB[i]=u;
+    }
+    int last=(uH-1)*uW+x;
+    u=protB[last];
+    float room=uDx*float(min(x,uW-1-x));
+    surfB[last]=clamp(max(surfB[last],u),0.5-room,0.5+room);
+    for(int y=uH-2;y>=0;y--){
+        int i=y*uW+x;
+        u=max(protB[i],u-uDy);
+        protB[i]=u;
+        surfB[i]=clamp(max(surfB[i],u),0.5-room,0.5+room);
+    }
+}
+)glsl","lipProtV");
+
         // 0. Temporal anti-flicker & zero-ghosting compute pass (Stage 3-4 on GPU)
         pTemporal=compileCompute(R"glsl(#version 310 es
 layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
@@ -673,7 +818,8 @@ void main(){
 
         ok = pTemporal && pDespike && pGuidedInit && pBoxR2H4 && pBoxR2V4 && pGuidedAB
           && pBoxR2H2 && pBoxR2V2 && pChromaDist && pChromaBlend && pChromaBilat
-          && pBox7H && pBox7V && pReliefRemap && pLipH && pLipV;
+          && pBox7H && pBox7V && pReliefRemap && pLipH && pLipV
+          && pNarrowErode && pNarrowProtect && pLipProtH && pLipProtV;
         if(ok){
             auto cacheLoc=[](GLuint p,const char* e1=nullptr,const char* e2=nullptr){
                 ProgLoc l;
@@ -699,6 +845,10 @@ void main(){
             lReliefRemap=cacheLoc(pReliefRemap,"uHalfLimit","uFgScale");
             lLipH=cacheLoc(pLipH,"uDx");
             lLipV=cacheLoc(pLipV,"uDx","uDy");
+            lNarrowErode=cacheLoc(pNarrowErode,"uRadii");
+            lNarrowProtect=cacheLoc(pNarrowProtect,"uRadii");
+            lLipProtH=cacheLoc(pLipProtH,"uDx");
+            lLipProtV=cacheLoc(pLipProtV,"uDx","uDy");
 
             lTemp.uW=glGetUniformLocation(pTemporal,"uW");
             lTemp.uH=glGetUniformLocation(pTemporal,"uH");
@@ -715,8 +865,24 @@ void main(){
             lTemp.uDisocc=glGetUniformLocation(pTemporal,"uDisocc");
             lTemp.uPersist=glGetUniformLocation(pTemporal,"uPersist");
             lTemp.uPersistMinMag=glGetUniformLocation(pTemporal,"uPersistMinMag");
+
+            // Pure compute imageStore (SSBO -> GL_RGBA16F image2D): avoids both
+            // Adreno's synchronous PBO unpack stall on non-aligned widths (e.g. 518)
+            // and TBDR fragment-SSBO coherency artifacts.
+            pStoreImg=compileCompute(R"glsl(#version 310 es
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+layout(std430,binding=0) readonly buffer SurfB { float surfB[]; };
+layout(rgba16f,binding=0) writeonly uniform highp image2D uOutImg;
+uniform int uW,uH;
+void main(){
+    int x=int(gl_GlobalInvocationID.x), y=int(gl_GlobalInvocationID.y);
+    if(x>=uW||y>=uH) return;
+    imageStore(uOutImg, ivec2(x,y), vec4(surfB[y*uW+x],0.0,0.0,1.0));
+}
+)glsl","storeImg");
+            if(pStoreImg) lStoreImg=cacheLoc(pStoreImg);
         }
-        LOGI("DisparityGpu init %s (GLES %d.%d, GPU temporal=ON)",ok?"OK":"FAILED",maj,min);
+        LOGI("DisparityGpu init %s (GLES %d.%d, GPU temporal=ON, imgStore=%s)",ok?"OK":"FAILED",maj,min,pStoreImg?"ON":"OFF");
         return ok;
     }
 
@@ -748,7 +914,8 @@ void main(){
 
     bool run(const float* rawDepth,GLuint guideTex,GLuint outDepthTex,int w,int h,float shift,float aspect,
              const pilivr::TemporalFrameParams* temporal=nullptr,
-             [[maybe_unused]] GLuint forward=0, [[maybe_unused]] GLuint reverse=0){
+             [[maybe_unused]] GLuint forward=0, [[maybe_unused]] GLuint reverse=0,
+             bool outRgba16f=false){
         if(!init()||!rawDepth||w<=0||h<=0||!std::isfinite(shift)||shift<=0.f) return false;
         if(!std::isfinite(aspect)||aspect<=0.f) aspect=float(w)/float(std::max(1,h));
         ensureSize(w,h);
@@ -925,6 +1092,18 @@ void main(){
         glDispatchCompute(gx,gy,1);
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
+        // 8b. Multi-scale 1D flat erosion + copy remapped depth into bBoxTmp
+        // (keeps bClean/bUpper intact and runs before pLipH modifies bV).
+        int rads[4];
+        Disparity::narrowProtectRadii(dx,w,rads);
+        bindProg(pNarrowErode,lNarrowErode);
+        glUniform4i(lNarrowErode.uExtra1,rads[0],rads[1],rads[2],rads[3]);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bV);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bVec4);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,2,bBoxTmp);
+        glDispatchCompute(gw,GLuint(h),1);
+        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+
         // 9a. Lipschitz Horizontal (1 thread per row)
         bindProg(pLipH,lLipH);
         glUniform1f(lLipH.uExtra1,dx);
@@ -933,20 +1112,56 @@ void main(){
         glDispatchCompute(gh,1,1);
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
-        // 9b. Lipschitz Vertical + Combine + PBO -> zip.depth (GL_R16F)
+        // 9b. Lipschitz Vertical + Combine -> bOut (s_base)
         bindProg(pLipV,lLipV);
         glUniform1f(lLipV.uExtra1,dx);
         glUniform1f(lLipV.uExtra2,dy);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bV);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bOut);
         glDispatchCompute(gw,1,1);
+        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+
+        // 9c. Multi-scale 1D flat dilation + top-hat narrow-foreground lift target -> bV
+        bindProg(pNarrowProtect,lNarrowProtect);
+        glUniform4i(lNarrowProtect.uExtra1,rads[0],rads[1],rads[2],rads[3]);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bBoxTmp);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bOut);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,2,bVec4);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,3,bV);
+        glDispatchCompute(gw,GLuint(h),1);
+        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+
+        // 9d. Horizontal Lipschitz Upper on protected target (bV)
+        bindProg(pLipProtH,lLipProtH);
+        glUniform1f(lLipProtH.uExtra1,dx);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bV);
+        glDispatchCompute(gh,1,1);
+        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+
+        // 9e. Vertical Lipschitz Upper + merge max(s_base, u_prot) -> bOut
+        bindProg(pLipProtV,lLipProtV);
+        glUniform1f(lLipProtV.uExtra1,dx);
+        glUniform1f(lLipProtV.uExtra2,dy);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bV);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bOut);
+        glDispatchCompute(gw,1,1);
         glMemoryBarrier(GL_PIXEL_BUFFER_BARRIER_BIT|GL_SHADER_STORAGE_BARRIER_BIT);
 
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER,0);
-        glBindBuffer(GL_PIXEL_UNPACK_BUFFER,bOut);
-        glBindTexture(GL_TEXTURE_2D,outDepthTex);
-        glTexSubImage2D(GL_TEXTURE_2D,0,0,0,w,h,GL_RED,GL_FLOAT,nullptr);
-        glBindBuffer(GL_PIXEL_UNPACK_BUFFER,0);
+        if(outRgba16f&&pStoreImg){
+            bindProg(pStoreImg,lStoreImg);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bOut);
+            glBindImageTexture(0,outDepthTex,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA16F);
+            glDispatchCompute(gx,gy,1);
+            glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT|GL_SHADER_STORAGE_BARRIER_BIT);
+            glBindImageTexture(0,0,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA16F);
+            glBindBuffer(GL_SHADER_STORAGE_BUFFER,0);
+        }else{
+            glBindBuffer(GL_SHADER_STORAGE_BUFFER,0);
+            glBindBuffer(GL_PIXEL_UNPACK_BUFFER,bOut);
+            glBindTexture(GL_TEXTURE_2D,outDepthTex);
+            glTexSubImage2D(GL_TEXTURE_2D,0,0,0,w,h,GL_RED,GL_FLOAT,nullptr);
+            glBindBuffer(GL_PIXEL_UNPACK_BUFFER,0);
+        }
         return true;
     }
 
@@ -967,7 +1182,8 @@ void main(){
 
     ~DisparityGpu(){
         GLuint progs[]={pTemporal,pDespike,pGuidedInit,pBoxR2H4,pBoxR2V4,pGuidedAB,pBoxR2H2,pBoxR2V2,
-                        pChromaDist,pChromaBlend,pChromaBilat,pBox7H,pBox7V,pReliefRemap,pLipH,pLipV};
+                        pChromaDist,pChromaBlend,pChromaBilat,pBox7H,pBox7V,pReliefRemap,pLipH,pLipV,
+                        pNarrowErode,pNarrowProtect,pLipProtH,pLipProtV,pStoreImg};
         for(GLuint p:progs) if(p) glDeleteProgram(p);
         for(GLuint b:bRawRing) if(b) glDeleteBuffers(1,&b);
         for(GLuint b:bOutRing) if(b) glDeleteBuffers(1,&b);

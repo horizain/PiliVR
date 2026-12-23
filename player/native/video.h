@@ -158,7 +158,7 @@ struct Zip {
             require(net.load_model(assets,"zip.bin")==0 && net.opt.use_vulkan_compute,"ZipDepth weights / Vulkan");
         }
         small=makeTexture(w,h);
-        depth=makeTexture(w,h,GL_R16F);
+        depth=makeTexture(w,h,GL_RGBA16F);
         infer();
         history=false;loState=hiState=0.f;sceneScale=1.f;stabilizer.reset();
         LOGI("ZipDepth %dx%d %s ready %.0f ms",w,h,usingQnn?"QNN-HTP-V69":"Vulkan",millis(t));
@@ -175,7 +175,7 @@ struct Zip {
     void rotateDepthTexture(){
         // Only a midpoint consumes two surfaces. The first frame and cuts
         // seed depth directly, with no second texture until the first pair.
-        if(!priorDepthTex)priorDepthTex=makeTexture(w,h,GL_R16F);
+        if(!priorDepthTex)priorDepthTex=makeTexture(w,h,GL_RGBA16F);
         std::swap(depth,priorDepthTex);
     }
     static float luma709(const uint8_t* p){
@@ -1188,7 +1188,7 @@ void main(){
 #endif
         const bool gpuOk=disparityGpu.run(zip.smooth.data(),zip.small,zip.depth,zip.w,zip.h,effectiveShift,aspect,
                              runGpuTemp ? &zip.lastTempParams : nullptr,
-                             pending.reproject ? motionMap[0] : 0, pending.reproject ? motionMap[1] : 0);
+                             pending.reproject ? motionMap[0] : 0, pending.reproject ? motionMap[1] : 0, true);
 #if PILI_TEST
         diag.end(gpuOk);
         gpuSurface=gpuOk;
@@ -1198,9 +1198,18 @@ void main(){
                 zip.stabilizer.processRGBA(zip.smooth.data(),zip.rgba.data(),cut);
             }
             const float* data=disparity.prepare(zip.smooth.data(),zip.w,zip.h,effectiveShift,aspect,1.f,zip.rgba.data());
+            const size_t nPix=size_t(zip.w)*size_t(zip.h);
+            static std::vector<float> depthRgba;
+            depthRgba.resize(nPix*4);
+            for(size_t i=0;i<nPix;++i){
+                depthRgba[i*4]=data[i];
+                depthRgba[i*4+1]=0.f;
+                depthRgba[i*4+2]=0.f;
+                depthRgba[i*4+3]=1.f;
+            }
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D,zip.depth);
-            glTexSubImage2D(GL_TEXTURE_2D,0,0,0,zip.w,zip.h,GL_RED,GL_FLOAT,data);
+            glTexSubImage2D(GL_TEXTURE_2D,0,0,0,zip.w,zip.h,GL_RGBA,GL_FLOAT,depthRgba.data());
         }
         dispHostMs=millis(tDisp);
         aiMs=millis(t);

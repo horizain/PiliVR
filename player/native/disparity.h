@@ -160,6 +160,7 @@ struct Disparity {
     std::vector<float> surface,upper,clean,refined;
     // Reusable per-instance scratch buffers (thread-safe, zero per-frame allocations).
     std::vector<float> gL,gMeanP,gCorrL,gCorrLP,gA,gBcoef,gMA,gMB,gTmp,gBoxTmp,gRowSum;
+    std::vector<float> remCopy,protBuf,erodeBuf[4];
 
     // Horizontal-memory-order separable box mean (cache-friendly, thread-safe).
     void boxMean(const float* in,float* out,int w,int h,int r){
@@ -425,6 +426,21 @@ struct Disparity {
         const float t=std::min(gap,knee);
         return lower+(gap-t)+t*t*(0.5f/knee);
     }
+    // Multi-scale horizontal flat-opening radii scaled to the 1-sided Lipschitz ramp
+    // width (0.25/dx). Detects narrow high-cliff foregrounds (e.g. raised limbs, feet,
+    // hands, poles) eroded from both sides while leaving wider objects bit-exact.
+    static void narrowProtectRadii(float dx,int w,int outR[4]){
+        const float rLip=0.25f/std::max(dx,1.e-6f);
+        constexpr float kMults[4]={1.3f,1.8f,2.3f,2.8f};
+        const int maxR=std::min(40,std::max(2,(w-1)/4));
+        for(int k=0;k<4;k++){
+            outR[k]=std::clamp(int(std::lround(rLip*kMults[k])),2,maxR);
+        }
+    }
+    static float smoothTopHat(float th){
+        const float t=std::clamp((th-0.055f)*(1.f/0.075f),0.f,1.f);
+        return t*t*(3.f-2.f*t);
+    }
     static float computeFgScale(const float* source,int width,int height){
         int64_t nearCnt=0,sampleCnt=0;
         const int stepY=std::max(1,height/64);
@@ -500,13 +516,14 @@ struct Disparity {
         const float dy=std::min(kLipDy,kLipDyShift*shift)/(shift*height*aspect);
         const float halfLimit=std::min(.5f,.045f/std::max(shift,1.e-6f));
 
+        remCopy.resize(nPix);
         for(int y=0;y<height;y++){
             const int row=y*width;
             for(int x=0;x<width;x++){
                 float d=remap(source[row+x],space);
                 if(d>0.5f) d=0.5f+(d-0.5f)*fgScale;
                 d=std::clamp(d,.5f-halfLimit,.5f+halfLimit);
-                upper[row+x]=surface[row+x]=d;
+                upper[row+x]=surface[row+x]=remCopy[row+x]=d;
             }
             for(int i=row+1;i<row+width;i++){
                 upper[i]=std::max(upper[i],upper[i-1]-dx);
@@ -533,6 +550,83 @@ struct Disparity {
                 const int i=row+x;
                 const float room=dx*std::min(x,width-1-x);
                 surface[i]=std::clamp(combineEnvelopes(upper[i],surface[i]),.5f-room,.5f+room);
+            }
+        }
+
+        // Narrow-foreground plateau protection: flat 1D horizontal morphological opening
+        // preserves wide foregrounds and backgrounds identically (top-hat == 0), while
+        // lifting narrow high-cliff ridges via LipUpper(P). Pointwise max of two
+        // (dx, dy)-Lipschitz surfaces strictly preserves both slope bounds everywhere.
+        int rads[4];
+        narrowProtectRadii(dx,width,rads);
+        const int rMax=rads[3];
+        protBuf.resize(nPix);
+        for(int m=0;m<4;m++) erodeBuf[m].resize(nPix);
+        for(int y=0;y<height;y++){
+            const int row=y*width;
+            const float* __restrict srcRow=remCopy.data()+row;
+            float* __restrict e0=erodeBuf[0].data()+row;
+            float* __restrict e1=erodeBuf[1].data()+row;
+            float* __restrict e2=erodeBuf[2].data()+row;
+            float* __restrict e3=erodeBuf[3].data()+row;
+            for(int x=0;x<width;x++){
+                float mn=srcRow[x];
+                float r0=mn,r1=mn,r2=mn,r3=mn;
+                for(int k=1;k<=rMax;k++){
+                    const float vL=srcRow[x-k<0?0:x-k];
+                    const float vR=srcRow[x+k>=width?width-1:x+k];
+                    mn=std::min(mn,std::min(vL,vR));
+                    if(k==rads[0]) r0=mn;
+                    if(k==rads[1]) r1=mn;
+                    if(k==rads[2]) r2=mn;
+                    if(k==rads[3]) r3=mn;
+                }
+                e0[x]=r0; e1[x]=r1; e2[x]=r2; e3[x]=r3;
+            }
+        }
+        for(int y=0;y<height;y++){
+            const int row=y*width;
+            const float* __restrict srcRow=remCopy.data()+row;
+            const float* __restrict baseRow=surface.data()+row;
+            const float* __restrict e0=erodeBuf[0].data()+row;
+            const float* __restrict e1=erodeBuf[1].data()+row;
+            const float* __restrict e2=erodeBuf[2].data()+row;
+            const float* __restrict e3=erodeBuf[3].data()+row;
+            float* __restrict dstRow=protBuf.data()+row;
+            for(int x=0;x<width;x++){
+                float m0=e0[x],m1=e1[x],m2=e2[x],m3=e3[x];
+                for(int k=1;k<=rMax;k++){
+                    const int xl=x-k<0?0:x-k;
+                    const int xr=x+k>=width?width-1:x+k;
+                    if(k<=rads[0]) m0=std::max(m0,std::max(e0[xl],e0[xr]));
+                    if(k<=rads[1]) m1=std::max(m1,std::max(e1[xl],e1[xr]));
+                    if(k<=rads[2]) m2=std::max(m2,std::max(e2[xl],e2[xr]));
+                    m3=std::max(m3,std::max(e3[xl],e3[xr]));
+                }
+                const float d=srcRow[x];
+                const float alpha=0.25f*(smoothTopHat(std::max(0.f,d-m0))
+                                        +smoothTopHat(std::max(0.f,d-m1))
+                                        +smoothTopHat(std::max(0.f,d-m2))
+                                        +smoothTopHat(std::max(0.f,d-m3)));
+                const float sb=baseRow[x];
+                dstRow[x]=sb+alpha*std::max(0.f,d-sb);
+            }
+            for(int x=1;x<width;x++) dstRow[x]=std::max(dstRow[x],dstRow[x-1]-dx);
+            for(int x=width-2;x>=0;x--) dstRow[x]=std::max(dstRow[x],dstRow[x+1]-dx);
+        }
+        for(int i=width;i<nPix;i++) protBuf[i]=std::max(protBuf[i],protBuf[i-width]-dy);
+        for(int x=0;x<width;x++){
+            const int i=(height-1)*width+x;
+            const float room=dx*std::min(x,width-1-x);
+            surface[i]=std::clamp(std::max(surface[i],protBuf[i]),.5f-room,.5f+room);
+        }
+        for(int y=height-2;y>=0;y--){
+            const int row=y*width;
+            for(int x=0;x<width;x++){
+                const int i=row+x;
+                protBuf[i]=std::max(protBuf[i],protBuf[i+width]-dy);
+                const float room=dx*std::min(x,width-1-x);
+                surface[i]=std::clamp(std::max(surface[i],protBuf[i]),.5f-room,.5f+room);
             }
         }
         return surface.data();
