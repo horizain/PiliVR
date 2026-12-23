@@ -36,6 +36,11 @@ class SbsRegression(unittest.TestCase):
     def test_midpoint_occlusion(self):
         self.assertEqual(self.gl.checkMidpoint(),0)
 
+    def test_luma_history(self):
+        for w,h in sbs.TIERS.items():
+            with self.subTest(width=w):
+                self.assertEqual(self.gl.checkLumaHistory(w,h),0)
+
     def test_edge_locality(self):
         # A continuous surface must not paint a second, remote colour on
         # either side of the silhouette. Include full-strength step edges

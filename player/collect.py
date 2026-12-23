@@ -65,7 +65,7 @@ def status():
         if not msg.startswith(("VIDEO stream=","DELIVERY samples=","XR focused=","WINDOW film=",
                                "DEPTH rendered=","HUD hidden","STATS stream=","IME inline","FOCUS ")):continue
         # Only print allowlisted counts, switches, durations and dimensions.
-        keys=set("stream mode level frames skipped fps avg max infer inferred ncnn mot dispHostMs pts misses scale eye samples omitted latchToEndAvg p95 focused display newVideo HUD menu rate film resize width distance rendered view source paused lost shown played focus requested".split())
+        keys=set("stream mode level frames skipped fps avg max infer inferred ncnn mot dispHostMs pts misses waits prefetched trackFps signalFps graphMs scale eye samples omitted latchToEndAvg p95 focused display newVideo HUD menu rate film resize width distance rendered view source paused lost shown played focus requested".split())
         parts=[s for s in msg.split() if s.split("=")[0] in keys and
                re.fullmatch(r"\w+=(?:true|false|[0-9.]+(?:x\d+)?)",s)]
         label=msg.split()[0]
@@ -79,26 +79,30 @@ def timing_summary(text,width):
     times separate from QNN CPU-side calls and real video frame cadence."""
     calls=[]
     windows=[]
-    stages={name:[] for name in ("processMs","dispHostMs","dispGpuMs","flowGpuMs")}
-    for line in text.splitlines():
-        sample=re.search(r"QNN_TIMING width=(\d+) packMs=([\d.]+) executeMs=([\d.]+) totalMs=([\d.]+)",line)
-        if sample and windows and int(sample[1])==width:
-            calls.append(tuple(map(float,sample.groups()[1:])))
-        if windows and "GPU_TIMING " in line:
-            gpu=re.search(r"GPU_TIMING width=(\d+) stage=(disp|flow) gpuMs=([\d.]+)",line)
-            if gpu and int(gpu[1])==width:
-                stages[gpu[2]+"GpuMs"].append(float(gpu[3]))
-        if windows and "PIPE_TIMING " in line:
-            host=re.search(r"PIPE_TIMING width=(\d+) processMs=([\d.]+) dispHostMs=([\d.]+)",line)
-            if host and int(host[1])==width:
-                stages["processMs"].append(float(host[2]))
-                stages["dispHostMs"].append(float(host[3]))
+    host_stages=("processMs","dispHostMs","captureMs","postMs","slotMs")
+    stages={name:[] for name in (*host_stages,"dispGpuMs","flowGpuMs","stereoGpuMs")}
+    lines=text.splitlines()
+    for i,line in enumerate(lines):
         if "VIDEO stream=" in line:
             fields=dict(re.findall(r"(\w+)=([\d.]+)",line))
             if int(fields.get("mode",-1))==width:
-                windows.append(fields)
+                windows.append((i,fields))
     if len(windows)<2:
         raise ValueError("Missing steady-state video windows at requested resolution")
+    # Keep the stage samples aligned with the complete windows used for fps.
+    for line in lines[windows[0][0]+1:windows[-1][0]]:
+        sample=re.search(r"QNN_TIMING width=(\d+) packMs=([\d.]+) executeMs=([\d.]+) totalMs=([\d.]+)",line)
+        if sample and int(sample[1])==width:
+            calls.append(tuple(map(float,sample.groups()[1:])))
+        if "GPU_TIMING " in line:
+            gpu=re.search(r"GPU_TIMING width=(\d+) stage=(disp|flow|stereo) gpuMs=([\d.]+)",line)
+            if gpu and int(gpu[1])==width:
+                stages[gpu[2]+"GpuMs"].append(float(gpu[3]))
+        if "PIPE_TIMING " in line:
+            fields=dict(re.findall(r"(\w+)=([\d.]+)",line))
+            if int(fields.get("width",-1))==width:
+                for name in host_stages:
+                    if name in fields:stages[name].append(float(fields[name]))
     result={"width":width,"windows":len(windows)-1,"qnn_samples":len(calls)}
     result["stage_samples"]={name:len(series) for name,series in stages.items()}
     stages.update(zip(("packMs","executeMs","totalMs"),zip(*calls)))
@@ -106,11 +110,17 @@ def timing_summary(text,width):
         if not series:continue
         ordered=sorted(series)
         result[name]={f"p{q}":ordered[math.ceil(len(ordered)*q/100)-1] for q in (50,95)}
-    stable=windows[1:]
+    result["over_30fps_budget"]={name:sum(value>1000/30 for value in stages[name])
+                                  for name in ("executeMs","processMs") if stages.get(name)}
+    stable=[row for _,row in windows[1:]]
     if any(int(row["inferred"])!=int(row["frames"]) for row in stable):
         raise ValueError("Expected one inference per frame with interpolation off")
     result["window_fps"]=[float(row["fps"]) for row in stable]
     result["skipped"]=sum(int(row["skipped"]) for row in stable)
+    for name in ("misses","waits","prefetched"):
+        if all(name in row for row in stable):result[name]=sum(int(row[name]) for row in stable)
+    for name in ("trackFps","signalFps"):
+        if all(name in row for row in stable):result[name]=[float(row[name]) for row in stable]
     return result
 
 def run(name,plan,slot=-1,eye=2400,width=518,variant=None):

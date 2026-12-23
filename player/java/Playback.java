@@ -188,6 +188,7 @@ final class Playback {
         if(player==null)return;
         IMedia.VideoTrack t=player.getCurrentVideoTrack();
         if(t!=null){
+            app.trackRate(stream,t.frameRateDen>0?(float)t.frameRateNum/t.frameRateDen:0.f);
             boolean detected=false;
             if(!fullSbs && looksLikeFullSbs(t.width,t.height)){
                 fullSbs=true;

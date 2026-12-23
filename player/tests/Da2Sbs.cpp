@@ -96,6 +96,36 @@ extern "C" int startReplay(int w,int h,int W,int audit) try{
 } catch(const std::exception& e){LOGE("%s",e.what());return -1;}
 extern "C" void stopReplay(){delete replay;replay=nullptr;}
 
+// Exercise the actual player normalization with and without keeping the dense
+// motion history. The grid is continuous across rows (518 % 16 != 0).
+extern "C" int checkLumaHistory(int w,int h) try {
+    OfflineZip compact(w,h),full(w,h);
+    std::vector<float> raw(w*h);
+    for(int frame=0;frame<12;++frame){
+        const int barX=(frame%3)*12,barY=(frame%4)*10;
+        for(int i=0;i<w*h;++i){
+            const int x=i%w,y=i/w;
+            const bool bar=x<barX||x>=w-barX||y<barY||y>=h-barY;
+            raw[i]=float((7*x+3*y+frame)%401)/400.f;
+            for(int c=0;c<3;++c)
+                compact.rgba[4*i+c]=bar?0:32+(x+y+3*c+frame)%90+(frame>=5?100:0);
+        }
+        if(frame==7)raw[0]=NAN; // invalid prediction hidden under the bars
+        full.rgba=compact.rgba;
+        const bool cut=compact.normalize(raw.data());
+        require(cut==full.normalize(raw.data(),false,false,true,true),"scene-cut mismatch");
+        require(full.smooth==compact.smooth&&full.convState==compact.convState&&
+                full.sceneScale==compact.sceneScale,"normalization mismatch");
+        if(frame==7){
+            require(cut&&!compact.history&&!full.history,"invalid depth retained history");
+            continue;
+        }
+        for(int i=0;i<w*h;i+=16)
+            require(compact.lastLuma[i/16]==full.lastLuma[i],"luma sample drift");
+    }
+    return 0;
+} catch(const std::exception& e){LOGE("%s",e.what());return -1;}
+
 extern "C" int renderFrame(const uint8_t* rgb,const uint8_t* input,const float* raw,
                             uint8_t* result,uint8_t* audit,float* values,
                             const int* bounds,const uint8_t* layer) try {

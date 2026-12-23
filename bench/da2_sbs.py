@@ -54,10 +54,9 @@ def build(tmp):
     code += """    OfflineZip(int width,int height):w(width),h(height),n(w*h),
         stabilizer(w,h,pilivr::TemporalDepthConfig::forViTW8A8()),
         rgba(4*n),smooth(n,.5f),lastLuma(n){}
-    bool normalize(const float* raw){
-        constexpr bool useMotionPrior=false,externalCut=false,skipCpuTemporal=true;
+    bool normalize(const float* raw){return normalize(raw,false,false,true,false);}
 """
-    code += section(video, "        for(int i=0;i<n;i++){\n            if(!std::isfinite(raw[i]))", "struct Movie {")
+    code += section(video, "    bool normalize(const float* raw,", "struct Movie {")
     code += section(video, "    static float effectiveShift(", "    void draw2d(")
     # Run a separate diagnostic pass after the untouched app shader.
     fs = shader(video,"stereo2d")
@@ -88,6 +87,7 @@ def build(tmp):
     gl.protectText.argtypes = [ct.c_void_p,ct.c_int,ct.c_int,ct.c_void_p]
     gl.renderFrame.argtypes = [ct.c_void_p]*8
     gl.checkEyes.argtypes = []
+    gl.checkLumaHistory.argtypes = [ct.c_int, ct.c_int]
     gl.checkMidpoint.argtypes = []
     gl.stopReplay.restype = None
     if not gl.renderer():

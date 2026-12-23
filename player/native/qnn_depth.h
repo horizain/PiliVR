@@ -169,7 +169,7 @@ public:
             return;
         }
 
-        enableBurstPerf();
+        if (!enableBurstPerf()) PILIVR_QNN_LOGI("QNN burst request unavailable, using device policy");
 
         if (api_->contextCreateFromBinary(backend_, device_, nullptr,
                                           binBuf.data(), (Qnn_ContextBinarySize_t)binBuf.size(),
@@ -267,15 +267,16 @@ public:
     }
 
     bool ok() const { return ok_; }
+    double executeMs() const { return executeMs_; }
+    double callMs() const { return callMs_; }
 
     bool infer(const uint8_t* rgba, float* outDepth) {
+        executeMs_=callMs_=-1.;
         if (!ok_ || !rgba || !outDepth) return false;
         const size_t n = size_t(w_) * h_;
 
-#if PILI_TEST
         using Timer = std::chrono::steady_clock;
         const auto start = Timer::now();
-#endif
         Qnn_Tensor_t inT = QNN_TENSOR_INIT;
         fillTensorDesc(inT, inMeta_);
         if (inPackMode_ == InputPackMode::RawByteU8) {
@@ -315,21 +316,20 @@ public:
             else { outT.v1.clientBuf.data = outDepth; outT.v1.clientBuf.dataSize = (uint32_t)(n * sizeof(float)); }
         }
 
-#if PILI_TEST
         const auto packed = Timer::now();
-#endif
         auto err = api_->graphExecute(graph_, &inT, 1, &outT, 1, nullptr, nullptr);
-#if PILI_TEST
         const auto end = Timer::now();
         using Ms = std::chrono::duration<double, std::milli>;
-        if (err == QNN_SUCCESS)
-            PILIVR_QNN_LOGI("QNN_TIMING width=%d packMs=%.4f executeMs=%.4f totalMs=%.4f",
-                            w_, Ms(packed-start).count(), Ms(end-packed).count(), Ms(end-start).count());
-#endif
         if (err != QNN_SUCCESS) {
             PILIVR_QNN_LOGE("QNN graphExecute failed: %lu", (unsigned long)err);
             return false;
         }
+        executeMs_=Ms(end-packed).count();
+        callMs_=Ms(end-start).count();
+#if PILI_TEST
+        PILIVR_QNN_LOGI("QNN_TIMING width=%d packMs=%.4f executeMs=%.4f totalMs=%.4f",
+                        w_, Ms(packed-start).count(), executeMs_, callMs_);
+#endif
 
         if (outMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_8) {
             if (outMeta_.quant.quantizationEncoding != QNN_QUANTIZATION_ENCODING_SCALE_OFFSET) return false;
@@ -463,15 +463,15 @@ private:
         return found;
     }
 
-    void enableBurstPerf() {
-        if (!api_ || !api_->deviceGetInfrastructure) return;
+    bool enableBurstPerf() {
+        if (!api_ || !api_->deviceGetInfrastructure) return false;
         QnnDevice_Infrastructure_t infra = nullptr;
-        if (api_->deviceGetInfrastructure(&infra) != QNN_SUCCESS || !infra) return;
+        if (api_->deviceGetInfrastructure(&infra) != QNN_SUCCESS || !infra) return false;
         auto* htpInfra = reinterpret_cast<const QnnHtpDevice_Infrastructure_t*>(infra);
-        if (htpInfra->infraType != QNN_HTP_DEVICE_INFRASTRUCTURE_TYPE_PERF) return;
+        if (htpInfra->infraType != QNN_HTP_DEVICE_INFRASTRUCTURE_TYPE_PERF) return false;
         perfInfra_ = &htpInfra->perfInfra;
-        if (!perfInfra_->createPowerConfigId || !perfInfra_->setPowerConfig) return;
-        if (perfInfra_->createPowerConfigId(0, 0, &powerConfigId_) != QNN_SUCCESS) return;
+        if (!perfInfra_->createPowerConfigId || !perfInfra_->setPowerConfig) return false;
+        if (perfInfra_->createPowerConfigId(0, 0, &powerConfigId_) != QNN_SUCCESS) return false;
         hasPowerConfig_ = true;
 
         QnnHtpPerfInfrastructure_PowerConfig_t dcvs{};
@@ -494,9 +494,12 @@ private:
         const QnnHtpPerfInfrastructure_PowerConfig_t* cfgs[] = {&dcvs, nullptr};
         if (perfInfra_->setPowerConfig(powerConfigId_, cfgs) == QNN_SUCCESS) {
             PILIVR_QNN_LOGI("QNN HTP V69 burst power config enabled");
+            return true;
         }
+        return false;
     }
 
+    double executeMs_=-1.,callMs_=-1.;
     int w_ = 0, h_ = 0;
     bool imageNetNorm_ = false;
     RgbLayout layout_ = RgbLayout::Invalid;

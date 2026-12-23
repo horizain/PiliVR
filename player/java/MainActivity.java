@@ -48,6 +48,7 @@ public final class MainActivity extends Activity {
     private native void interpolation(boolean enabled);
     private native boolean interpolationCapability();
     native void movie(int sequence,float aspect,boolean reset);
+    native void trackRate(int sequence,float fps);
     native void stereoVideo(boolean enabled);
     native void photo(Bitmap bitmap,int sequence,float aspect,boolean sbs);
     private native void panel(Bitmap b,int kind,int[] targets,float previewShift);

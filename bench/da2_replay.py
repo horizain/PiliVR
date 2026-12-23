@@ -36,7 +36,7 @@ extern "C" void replay_diagnostic(const float* maps, const uint8_t* pixels, floa
     bool history=false, externalCut=false;
     float loState=0,hiState=0,convState=.080f,sceneScale=1.f;
     std::vector<float> lastLuma(n);
-    constexpr bool useMotionPrior=false;
+    constexpr bool useMotionPrior=false,keepMotionHistory=false;
     auto retainMotionPrior=[](){}; // no motion interpolation in this replay
     auto cfg=(flags&1) ? pilivr::TemporalDepthConfig::forDa2E7()
                        : pilivr::TemporalDepthConfig::forViTW8A8();

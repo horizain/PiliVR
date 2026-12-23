@@ -185,6 +185,7 @@ JNI_FN(inspectDepth)(JNIEnv* env,jobject self,jint presentation){
 }
 JNI_FN(movie)(JNIEnv* env,jobject self,jint stream,jfloat aspect,jboolean reset){
     if(auto app=get(env,self)){
+        if(stream!=app->stream.load())app->trackFps=0.f;
         app->photoMode=false;app->photoSbs=false;
         app->aspect=(aspect>.05f&&aspect<20.f?aspect:16.f/9);
         if(reset||stream!=app->stream.load())app->subtitleResetSerial=app->subtitleSerial.load();
@@ -192,6 +193,10 @@ JNI_FN(movie)(JNIEnv* env,jobject self,jint stream,jfloat aspect,jboolean reset)
         if(reset){app->epoch++;app->preview=stream!=0;}
         app->refresh();
     }
+}
+JNI_FN(trackRate)(JNIEnv* env,jobject self,jint stream,jfloat fps){
+    if(auto app=get(env,self);app && app->stream.load()==stream)
+        app->trackFps=fps>0.f && fps<1000.f?fps:0.f;
 }
 JNI_FN(stereoVideo)(JNIEnv* env,jobject self,jboolean enabled){
     if(auto app=get(env,self)){

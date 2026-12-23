@@ -259,7 +259,8 @@ struct Zip {
             }
         }
     }
-    bool infer(bool useMotionPrior=false,bool externalCut=false,bool skipCpuTemporal=false) {
+    bool infer(bool useMotionPrior=false,bool externalCut=false,bool skipCpuTemporal=false,
+               bool keepMotionHistory=false) {
         ncnn::Mat output;
         const float* raw=nullptr;
         if(usingQnn){
@@ -278,32 +279,56 @@ struct Zip {
             require(output.w==w&&output.h==h&&output.c==1&&output.elemsize==4&&output.elempack==1,"bad ZipDepth size");
             raw=static_cast<const float*>(output.data);
         }
-        for(int i=0;i<n;i++){
-            if(!std::isfinite(raw[i])) { flat();return true; }
-        }
+        return normalize(raw,useMotionPrior,externalCut,skipCpuTemporal,keepMotionHistory);
+    }
+    bool normalize(const float* raw,bool useMotionPrior,bool externalCut,bool skipCpuTemporal,
+                   bool keepMotionHistory){
         // Detect and exclude cinemascope letterbox / 4:3 pillarbox black bars from
         // percentile normalization and scene-cut statistics so black bars never crush
         // dark-scene dynamic range or trigger depth breathing.
         const ActiveFrameRect active=detectActiveFrameRGBA(rgba.data(),w,h);
         const int activeN=active.width()*active.height();
-        float lo=raw[active.y0*w+active.x0],hi=lo;
+        // Check the entire prediction, including bars. A reduction vectorizes
+        // without an early-exit branch at every pixel.
+        unsigned invalid=0;
+        for(int i=0;i<n;++i)invalid|=unsigned(!std::isfinite(raw[i]));
+        if(invalid){flat();return true;}
+        const float first=raw[active.y0*w+active.x0];
+        float lower[4]={first,first,first,first},upper[4]={first,first,first,first};
         int lumMin=255,lumMax=0,changed=0,sampled=0;
-        for(int y=active.y0;y<active.y1;y++){
+        const bool fullLuma=keepMotionHistory||useMotionPrior;
+        for(int y=0;y<h;++y){
             const int row=y*w;
-            for(int x=active.x0;x<active.x1;x++){
-                const int i=row+x;
-                lo=std::min(raw[i],lo);hi=std::max(raw[i],hi);
-                if(!(i&15)){
-                    const float ly=luma709(&rgba[i*4]);
-                    const int yi=int(ly*255.f);
-                    lumMin=std::min(lumMin,yi);lumMax=std::max(lumMax,yi);
-                    changed+=(std::abs(ly-lastLuma[i])>.14f);
-                    ++sampled;
+            const bool inside=y>=active.y0 && y<active.y1;
+            const int begin=row+active.x0,end=row+active.x1;
+            // Keep the old flat-index sampling grid, even at 518 where a row
+            // is not a multiple of 16. Seed hidden samples if bars later move.
+            for(int i=(row+15)&~15;i<row+w;i+=16){
+                const float ly=luma709(&rgba[i*4]);
+                const int index=fullLuma?i:i/16;
+                const float previous=lastLuma[index];
+                if(!fullLuma)lastLuma[index]=ly;
+                if(!inside||i<begin||i>=end)continue;
+                const int yi=int(ly*255.f);
+                lumMin=std::min(lumMin,yi);lumMax=std::max(lumMax,yi);
+                changed+=(std::abs(ly-previous)>.14f);
+                ++sampled;
+            }
+            if(!inside)continue;
+            // Independent lanes avoid a frame-long serial min/max reduction.
+            int i=begin;
+            for(;i+4<=end;i+=4){
+                for(int k=0;k<4;++k){
+                    lower[k]=std::min(raw[i+k],lower[k]);upper[k]=std::max(raw[i+k],upper[k]);
                 }
             }
+            for(;i<end;++i){
+                lower[0]=std::min(raw[i],lower[0]);upper[0]=std::max(raw[i],upper[0]);
+            }
         }
+        const float lo=*std::min_element(lower,lower+4),hi=*std::max_element(upper,upper+4);
         // Uniform title cards, fade to black and other low-signal frames stay on the screen.
-        if(hi-lo<1.e-6f || lumMax-lumMin<6){flat();return true;}
+        if(!std::isfinite(hi-lo) || hi-lo<1.e-6f || lumMax-lumMin<6){flat();return true;}
         int counts[512]{};
         const float scale=511.f/(hi-lo);
         for(int y=active.y0;y<active.y1;y++){
@@ -347,20 +372,20 @@ struct Zip {
         const float convTarget=std::clamp((Disparity::remap(norm45)-.5f)*.72f,0.080f,0.22f);
         convState=stepConvergence(convState,convTarget,history,sceneCut);
         if(history && useMotionPrior && !sceneCut)retainMotionPrior();
-        const bool hasBars=active.hasLetterbox||active.hasPillarbox;
-        // When motion-compensated blending runs next, skip unaligned per-pixel blending
-        // so moving foreground edges are not double-blended or smeared.
-        for(int y=0;y<h;y++){
-            const int row=y*w;
-            const int cy=hasBars?std::clamp(y,active.y0,active.y1-1):y;
-            const int cRow=cy*w;
-            for(int x=0;x<w;x++){
-                const int i=row+x;
-                const int cx=hasBars?std::clamp(x,active.x0,active.x1-1):x;
-                smooth[i]=std::clamp((raw[cRow+cx]-start)*inv,0.f,1.f);
-                lastLuma[i]=luma709(&rgba[i*4]);
-            }
+        // The ordinary path only needs the sampled luma above. Seed the full
+        // maps on the first interpolation frame and after a cut as well.
+        if(fullLuma){
+            for(int i=0;i<n;++i)lastLuma[i]=luma709(&rgba[i*4]);
         }
+        for(int y=active.y0;y<active.y1;++y){
+            const int row=y*w;
+            const int begin=row+active.x0,end=row+active.x1;
+            for(int i=begin;i<end;++i)smooth[i]=std::clamp((raw[i]-start)*inv,0.f,1.f);
+            std::fill_n(&smooth[row],active.x0,smooth[begin]);
+            if(active.x1<w)std::fill_n(&smooth[end],w-active.x1,smooth[end-1]);
+        }
+        for(int y=0;y<active.y0;++y)std::copy_n(&smooth[active.y0*w],w,&smooth[y*w]);
+        for(int y=active.y1;y<h;++y)std::copy_n(&smooth[(active.y1-1)*w],w,&smooth[y*w]);
         bool finalCut=sceneCut;
         if(!useMotionPrior){
             if(skipCpuTemporal){
@@ -396,6 +421,8 @@ struct Movie {
     GLint intermediateMid=-1,intermediateOffset=-1,intermediateConv=-1,intermediateEye=-1,intermediateEyeOrigin=-1;
     std::array<GLint,6> intermediateSamplers{};
     GLint grayDepth=-1,grayPx=-1,grayInverse=-1,grayFpsReal=-1,grayFpsInterp=-1,grayInterpOn=-1;
+    GLint grayTimings=-1;
+    float signalFps=-1.f,graphMs=-1.f,processMs=-1.f;
     using MotionEstimate=void(*)(GLuint,GLuint,GLuint);
     MotionEstimate estimate=nullptr;
     bool motionReady=false;
@@ -429,6 +456,7 @@ struct Movie {
         int sourceIndex=-1;
         int64_t timestamp=0;
         Clock::time_point started{};
+        double captureMs=0.;
         int rgbaToken=-1, motionToken[2]{-1,-1};
         bool temporalCandidate=false, reproject=false;
         std::vector<uint16_t> motionForward, motionReverse;
@@ -504,6 +532,7 @@ uniform highp float invGamma;
 uniform highp float fpsReal;
 uniform highp float fpsInterp;
 uniform int interpOn;
+uniform highp vec4 timings; // track fps, SurfaceTexture signals/s, graph ms, latch-to-publish ms
 in vec2 uv;
 out vec4 color;
 
@@ -527,7 +556,34 @@ int glyphRow(int ch, int r){
     if(ch==14){ int g[7]=int[7](30,17,17,30,16,16,16); return g[r]; }
     if(ch==15){ int g[7]=int[7](15,16,16,14,1,1,30); return g[r]; }
     if(ch==16){ int g[7]=int[7](0,0,0,14,0,0,0); return g[r]; }
+    if(ch==18){ int g[7]=int[7](30,17,17,30,20,18,17); return g[r]; } // R
+    if(ch==19){ int g[7]=int[7](14,17,16,16,16,17,14); return g[r]; } // C
+    if(ch==20){ int g[7]=int[7](14,4,4,4,4,4,14); return g[r]; } // I
+    if(ch==21){ int g[7]=int[7](17,25,25,21,19,19,17); return g[r]; } // N
+    if(ch==22){ int g[7]=int[7](17,17,17,31,17,17,17); return g[r]; } // H
+    if(ch==23){ int g[7]=int[7](31,4,4,4,4,4,4); return g[r]; } // T
+    if(ch==24){ int g[7]=int[7](31,16,16,30,16,16,31); return g[r]; } // E
+    if(ch==25){ int g[7]=int[7](17,27,21,21,17,17,17); return g[r]; } // M
     return 0;
+}
+
+int timingGlyph(int line,int ci){
+    // SRC and IN are rates. HTP is graphExecute wall time. PIPE includes HTP.
+    if(ci<4){
+        if(line==1)return ivec4(15,18,19,17)[ci];
+        if(line==2)return ivec4(20,21,17,17)[ci];
+        if(line==3)return ivec4(22,23,14,17)[ci];
+        return ivec4(14,20,14,24)[ci];
+    }
+    if(ci==4)return 17;
+    if(ci>=10)return line<=2?ivec3(13,14,15)[ci-10]:ivec3(17,25,15)[ci-10];
+    float value=timings[line-1];
+    if(!(value>=0.0))return ci==7?16:17;
+    int n=int(min(floor(value*10.0+0.5),9999.0));
+    if(ci==5)return n<1000?17:n/1000;
+    if(ci==6)return n<100?17:(n/100)%10;
+    if(ci==7)return (n/10)%10;
+    return ci==8?10:n%10;
 }
 
 float drawFpsBadge(highp vec2 fragPx){
@@ -536,7 +592,7 @@ float drawFpsBadge(highp vec2 fragPx){
     int nChars=13;
     highp float padX=cell*4.0, padY=cell*3.0;
     highp float bw=float(nChars)*cell*6.0-cell+padX*2.0;
-    highp float bh=cell*7.0+padY*2.0;
+    highp float bh=cell*43.0+padY*2.0;
     highp float margin=cell*4.0;
     // Top-right corner of depth preview (uv.y==1 is top)
     highp float bx0=px.x-margin-bw;
@@ -566,13 +622,15 @@ float drawFpsBadge(highp vec2 fragPx){
     chars[9]=17; chars[10]=13; chars[11]=14; chars[12]=15;
     highp float tx=local.x-padX;
     highp float ty=bh-padY-local.y;
-    if(tx<0.0||ty<0.0||tx>=float(nChars)*cell*6.0-cell||ty>=cell*7.0) return 0.0;
+    if(tx<0.0||ty<0.0||tx>=float(nChars)*cell*6.0-cell||ty>=cell*43.0) return 0.0;
     int ci=clamp(int(floor(tx/(cell*6.0))),0,nChars-1);
     highp float lx=tx-float(ci)*cell*6.0;
     if(lx>=cell*5.0) return 0.0;
     int col=clamp(int(floor(lx/cell)),0,4);
-    int row=clamp(int(floor(ty/cell)),0,6);
-    int bits=glyphRow(chars[ci],row);
+    int gy=clamp(int(floor(ty/cell)),0,42);
+    int line=gy/9,row=gy%9;
+    if(row>=7)return 0.0;
+    int bits=glyphRow(line==0?chars[ci]:timingGlyph(line,ci),row);
     int mask=1<<(4-col);
     return (bits&mask)!=0?1.0:0.0;
 }
@@ -857,6 +915,7 @@ void main(){
         intermediateEyeOrigin=uniform(intermediate,"eyeOrigin");
         grayDepth=uniform(gray,"depthMap");grayPx=uniform(gray,"px");grayInverse=uniform(gray,"invGamma");
         grayFpsReal=uniform(gray,"fpsReal");grayFpsInterp=uniform(gray,"fpsInterp");grayInterpOn=uniform(gray,"interpOn");
+        grayTimings=uniform(gray,"timings");
 
         pipelines=std::make_unique<ncnn::PipelineCache>(ncnn::get_gpu_device(0));
         const bool cached=access(app.cachePath.c_str(),R_OK)==0&&pipelines->load_cache(app.cachePath.c_str())==0;
@@ -1030,7 +1089,7 @@ void main(){
         }
         return bad*100>=total*45;
     }
-    bool pollCapture(float aspect,float shift,double& aiMs,double& ncnnMs,double& motionMs,double& dispHostMs,bool& cut){
+    bool pollCapture(float aspect,float shift,bool interpolation,double& aiMs,double& ncnnMs,double& motionMs,double& dispHostMs,bool& cut){
         if(!pending.valid||!pending.zip)return false;
         Zip& zip=*pending.zip;
         auto failPending=[&](){
@@ -1065,6 +1124,7 @@ void main(){
             pending.motionReady=true;
         }
 #if PILI_TEST
+        pending.captureMs=millis(pending.started);
         diag.captureReady(disparityGpu);
 #endif
         const auto t=Clock::now();
@@ -1086,7 +1146,7 @@ void main(){
             }
         }
         const auto tNcnn=Clock::now();
-        const bool inferCut=zip.infer(useMotion,cut,gpuTemporal);
+        const bool inferCut=zip.infer(useMotion,cut,gpuTemporal,interpolation);
         if(inferCut) cut=true;
         ncnnMs=millis(tNcnn);
         motionMs=0;
@@ -1133,7 +1193,8 @@ void main(){
         return eyeShift(strength,baseline)*sceneScale*float(std::clamp(spaceDepth,75,135))/100.f;
     }
     void draw2d(Frame& frame,GLuint source,GLuint depthTex,int W,float aspect,int strength,
-                int baseline,int inspection,int spaceDepth=100,bool sbs=false,float convBase=0.06f,float sceneScale=1.f){
+                int baseline,int inspection,int spaceDepth=100,bool sbs=false,float convBase=0.06f,float sceneScale=1.f,
+                const Zip* captured=nullptr){
         ensureFrame(frame,W);const int H=videoHeight(W);
         const float shift=effectiveShift(strength,baseline,sceneScale,spaceDepth);
         const int slot=(inspection==1&&!sbs)?W/2:W;
@@ -1167,9 +1228,8 @@ void main(){
             glDrawArrays(GL_TRIANGLES,0,3);
         }
         if(!inspection && !app.photoMode){
-            if(!sbs && depthTex && captionBox && pending.zip){
-                auto& zip=*pending.zip;
-                captions.protect(source,captionBox,zip.w,zip.h,shift,W,H,w,h);
+            if(!sbs && depthTex && captionBox && captured){
+                captions.protect(source,captionBox,captured->w,captured->h,shift,W,H,w,h);
             }
             drawSubtitle(W,H,w,h);
         }
@@ -1184,6 +1244,7 @@ void main(){
             glUniform1f(grayFpsReal,app.realFps.load());
             glUniform1f(grayFpsInterp,app.interpFps.load());
             glUniform1i(grayInterpOn,app.interpActive.load()?1:0);
+            glUniform4f(grayTimings,app.trackFps>0.f?app.trackFps.load():-1.f,signalFps,graphMs,processMs);
             for(int i=0;i<2;i++){glViewport(i*W+dx,dy,dw,dh);glDrawArrays(GL_TRIANGLES,0,3);}
         }
         glActiveTexture(GL_TEXTURE0);
@@ -1250,6 +1311,7 @@ void main(){
             glUniform1f(grayFpsReal,app.realFps.load());
             glUniform1f(grayFpsInterp,app.interpFps.load());
             glUniform1i(grayInterpOn,app.interpActive.load()?1:0);
+            glUniform4f(grayTimings,app.trackFps>0.f?app.trackFps.load():-1.f,signalFps,graphMs,processMs);
             for(int i=0;i<2;i++){glViewport(i*W+dx,dy,dw,dh);glDrawArrays(GL_TRIANGLES,0,3);}
         }
         if(!inspection)drawSubtitle(W,H,w,h);
@@ -1324,19 +1386,46 @@ void main(){
         int lastCaptionMode=-1;
         int previousIndex=-1;
         auto stats=Clock::now(), fpsWin=Clock::now();
-        int fpsRealCnt=0, fpsOutCnt=0;
+        int fpsRealCnt=0, fpsOutCnt=0,graphCount=0;
+        uint64_t signalBase=0;
+        double graphTotal=0,processTotal=0;
         auto flushFps=[&](bool interpOn){
             const double fpsElapsed=millis(fpsWin);
             if(fpsElapsed>=1000.0){
+                const auto signals=app.signaled.load();
+                signalFps=float(1000.*(signals-signalBase)/fpsElapsed);
+                signalBase=signals;
+                graphMs=graphCount?float(graphTotal/graphCount):-1.f;
+                processMs=fpsRealCnt?float(processTotal/fpsRealCnt):-1.f;
                 app.realFps.store(float(1000.0*fpsRealCnt/fpsElapsed));
                 app.interpFps.store(float(1000.0*fpsOutCnt/fpsElapsed));
                 app.interpActive.store(interpOn);
-                fpsRealCnt=fpsOutCnt=0;
+                fpsRealCnt=fpsOutCnt=graphCount=0;
+                graphTotal=processTotal=0;
                 fpsWin=Clock::now();
             }
         };
         double inferTotal=0,ncnnTotal=0,motionTotal=0,dispTotal=0,work=0,maxMs=0;
-        int frames=0,inferred=0,skips=0,pboMiss=0;
+        int frames=0,inferred=0,skips=0,pboMiss=0,pboWaits=0,prefetched=0;
+        auto latch=[&](uint64_t signal,bool reset){
+            skips+=signal>got?int(signal-got-1):0;
+            got=signal;
+            glActiveTexture(GL_TEXTURE0);
+            if(ASurfaceTexture_updateTexImage(texture.get())!=0){
+                LOGE("updateTexImage failed transiently; skipping frame");
+                return false;
+            }
+            ASurfaceTexture_getTransformMatrix(texture.get(),transform);
+            const int64_t now=ASurfaceTexture_getTimestamp(texture.get());
+            if(latched&&!reset&&now>0&&now==timestamp)return false;
+            timestamp=now;latched=true;
+            return true;
+        };
+        auto copySource=[&](int index){
+            attach(fbo,rgb[index]);
+            use(reduce,reduceTransform,reduceMovie);
+            glViewport(0,0,1920,1080);glDrawArrays(GL_TRIANGLES,0,3);
+        };
         while(!app.quit){
             // While a capture is in flight its fence is the only wait point.
             // A fresh SurfaceTexture signal is consumed after that capture.
@@ -1384,8 +1473,12 @@ void main(){
                 auto resetZip=[](std::unique_ptr<Zip>& z){ if(z){ z->history=false; z->stabilizer.reset(); z->lastTempParams=pilivr::TemporalFrameParams{}; } };
                 resetZip(z322); resetZip(z448); resetZip(z518); resetZip(z644);
                 disparityGpu.resetTemporal();
-                frames=inferred=skips=pboMiss=0;inferTotal=ncnnTotal=motionTotal=dispTotal=work=maxMs=0;stats=Clock::now();
-                fpsRealCnt=fpsOutCnt=0;fpsWin=Clock::now();
+                frames=inferred=skips=pboMiss=pboWaits=prefetched=0;inferTotal=ncnnTotal=motionTotal=dispTotal=work=maxMs=0;stats=Clock::now();
+                fpsRealCnt=fpsOutCnt=graphCount=0;fpsWin=Clock::now();
+                graphTotal=processTotal=0;signalBase=signal;
+                signalFps=graphMs=processMs=-1.f;
+                app.realFps=app.interpFps=0.f;
+                app.interpActive=false;
                 havePrevious=false;previousIndex=-1;sourcePeriod=0;app.outputPeriodNs=0;
             }
             lastCaptionMode=captionsNow;
@@ -1414,8 +1507,9 @@ void main(){
                 double aiMs=0,ncnnMs=0,motionMs=0,dispHostMs=0; bool cut=false;
                 const float aspect=app.aspect.load();
                 const float shift=effectiveShift(strength,baseline,1.f,spaceDepth);
-                if(!pollCapture(aspect,shift,aiMs,ncnnMs,motionMs,dispHostMs,cut)){
-                    ++pboMiss;
+                if(!pollCapture(aspect,shift,interpolation,aiMs,ncnnMs,motionMs,dispHostMs,cut)){
+                    if(pending.valid)++pboWaits;
+                    else ++pboMiss;
                     continue;
                 }
                 Zip& pzip=*pending.zip;
@@ -1423,6 +1517,10 @@ void main(){
                 const int64_t ppts=pending.timestamp;
                 const bool temporal=interpolation&&pending.temporalCandidate&&!cut;
                 auto started=pending.started;
+#if PILI_TEST
+                const double captureMs=pending.captureMs;
+#endif
+                pending.clear();
                 ++inferred;++fpsRealCnt;inferTotal+=aiMs;ncnnTotal+=ncnnMs;motionTotal+=motionMs;dispTotal+=dispHostMs;
                 if(temporal&&havePrevious&&ppts>previousPts){
                     int slot=reserveFrame();if(slot<0)break;
@@ -1432,14 +1530,14 @@ void main(){
                     if(!publish(frame,slot,stream,mode,strength,(previousPts+ppts)/2,count,started))break;
                     frames++;fpsOutCnt++;work+=millis(started);maxMs=std::max(maxMs,millis(started));
                 }
-                if(cut&&havePrevious)LOGI("INTERPOLATE cut=1 motion=1 pts=%lld",(long long)ppts);
-                int slot=reserveFrame();if(slot<0)break;
-                auto& frame=app.frames[slot];
-                draw2d(frame,rgb[pi],pzip.depth,W,aspect,strength,baseline,inspect,spaceDepth,false,pzip.convState,pzip.sceneScale);
-                if(!publish(frame,slot,stream,mode,strength,ppts,count,started))break;
-                frames++;fpsOutCnt++;work+=millis(started);maxMs=std::max(maxMs,millis(started));
+                if(cut&&havePrevious&&interpolation)LOGI("INTERPOLATE cut=1 motion=1 pts=%lld",(long long)ppts);
 #if PILI_TEST
-                LOGI("PIPE_TIMING width=%d processMs=%.4f dispHostMs=%.4f",pzip.w,millis(started),dispHostMs);
+                const auto slotStart=Clock::now();
+#endif
+                int slot=reserveFrame();if(slot<0)break;
+#if PILI_TEST
+                const double slotMs=millis(slotStart);
+                // This barrier must precede the next capture's fence, including prefetch.
                 if(gpuSurface&&millis(stats)>3000){
                     const float effShift=shift*pzip.sceneScale;
                     float scrW=5.2f, scrD=3.1f;
@@ -1452,6 +1550,46 @@ void main(){
                     diag.schedule(disparityGpu.bOutLast,pzip.w,pzip.h,effShift,conv);
                 }
 #endif
+                // The current guide has already been consumed by the disparity
+                // dispatch on this GL context. Put the next PBO fence BEFORE the
+                // expensive eye draws so the next HTP call can overlap them.
+                // Never wait for a future signal or prefetch across a control event.
+                bool tookSignal=false;
+#if defined(PILI_DA2_VARIANT) && !defined(PILI_DA2_E8)
+                const auto nextSignal=app.signaled.load();
+                if(!interpolation&&!changed&&nextSignal!=got&&app.playing&&!app.preview&&
+                   !app.quit&&!app.photoMode&&!app.videoSbs&&app.stream==stream&&app.epoch==epoch&&
+                   app.revision.load()==serial){
+                    tookSignal=true;
+                    if(latch(nextSignal,false)){
+                        const auto nextStart=Clock::now();
+                        copySource(pi^1);
+                        if(queueCapture(pzip,pi^1,timestamp,nextStart,false))++prefetched;
+                        else ++pboMiss;
+                    }
+                }
+#endif
+                auto& frame=app.frames[slot];
+#if PILI_TEST
+                diag.begin("stereo",pzip.w);
+#endif
+                draw2d(frame,rgb[pi],pzip.depth,W,aspect,strength,baseline,inspect,spaceDepth,false,
+                       pzip.convState,pzip.sceneScale,&pzip);
+#if PILI_TEST
+                diag.end();
+#endif
+                if(!publish(frame,slot,stream,mode,strength,ppts,count,started))break;
+                const double elapsed=millis(started);
+                frames++;fpsOutCnt++;work+=elapsed;maxMs=std::max(maxMs,elapsed);
+                processTotal+=elapsed;
+                if(pzip.qnn&&pzip.qnn->executeMs()>=0.){
+                    graphTotal+=pzip.qnn->executeMs();++graphCount;
+                }
+#if PILI_TEST
+                const double postMs=pzip.qnn&&pzip.qnn->callMs()>=0.?ncnnMs-pzip.qnn->callMs():-1.;
+                LOGI("PIPE_TIMING width=%d processMs=%.4f dispHostMs=%.4f captureMs=%.4f postMs=%.4f slotMs=%.4f",
+                     pzip.w,elapsed,dispHostMs,captureMs,postMs,slotMs);
+#endif
                 if(havePrevious&&ppts>previousPts){
                     const int64_t delta=ppts-previousPts;
                     if(delta>=1000000LL&&delta<=200000000LL)
@@ -1461,24 +1599,23 @@ void main(){
                 previousIndex=pi;previousPts=ppts;havePrevious=true;
                 if(inspectionChanged||reset)
                     LOGI("DEPTH rendered=%d view=%d source=%dx%d",strength!=0||inspect,inspect,pzip.w,pzip.h);
-                pending.clear();
+                flushFps(interpolation);
+                if(millis(stats)>3000){
+                    LOGI("VIDEO stream=%d mode=%d level=%d frames=%d inferred=%d skipped=%d fps=%.2f avg=%.2f max=%.2f infer=%.2f ncnn=%.2f mot=%.2f dispHostMs=%.2f pts=%lld eye=%dx%d pbo=async misses=%d scale=%.2f waits=%d prefetched=%d trackFps=%.3f signalFps=%.2f graphMs=%.2f",
+                        stream,mode,strength,frames,inferred,skips,1000*frames/millis(stats),work/frames,maxMs,
+                        inferTotal/inferred,ncnnTotal/inferred,motionTotal/inferred,dispTotal/inferred,
+                        (long long)ppts,W,videoHeight(W),pboMiss,pzip.sceneScale,pboWaits,prefetched,app.trackFps.load(),signalFps,graphMs);
+                    stats=Clock::now();frames=inferred=skips=pboMiss=pboWaits=prefetched=0;
+                    inferTotal=ncnnTotal=motionTotal=dispTotal=work=maxMs=0;
+                }
+                if(tookSignal)continue;
             }
 
             if(!latched&&!signalFresh&&!changed)continue;
             bool fresh=false;
             if(signalFresh||changed){
                 if(signalFresh){
-                    skips+=signal>got?int(signal-got-1):0;
-                    got=signal;
-                    glActiveTexture(GL_TEXTURE0);
-                    if(ASurfaceTexture_updateTexImage(texture.get())!=0){
-                        LOGE("updateTexImage failed transiently; skipping frame");
-                        continue;
-                    }
-                    ASurfaceTexture_getTransformMatrix(texture.get(),transform);
-                    const int64_t now=ASurfaceTexture_getTimestamp(texture.get());
-                    if(latched&&!reset&&now>0&&now==timestamp) continue;
-                    timestamp=now;latched=true;fresh=true;
+                    fresh=latch(signal,reset);
                 }else if(changed&&latched&&!sourceChanged){
                     fresh=true;
                 }
@@ -1490,9 +1627,7 @@ void main(){
 
             const auto started=Clock::now();
             const int cur=previousIndex<0?0:(previousIndex+1)&1;
-            attach(fbo,rgb[cur]);
-            use(reduce,reduceTransform,reduceMovie);
-            glViewport(0,0,1920,1080);glDrawArrays(GL_TRIANGLES,0,3);
+            copySource(cur);
             if(app.photoMode.load()){
                 int slot=reserveFrame();if(slot<0)break;
                 auto& frame=app.frames[slot];
@@ -1573,14 +1708,6 @@ void main(){
                 LOGI("PAUSED_SAMPLE queued mode=%d level=%d pts=%lld",mode,strength,(long long)timestamp);
             }
 #endif
-            flushFps(interpolation);
-            if(millis(stats)>3000){
-                LOGI("VIDEO stream=%d mode=%d level=%d frames=%d inferred=%d skipped=%d fps=%.2f avg=%.2f max=%.2f infer=%.2f ncnn=%.2f mot=%.2f dispHostMs=%.2f pts=%lld eye=%dx%d pbo=async misses=%d scale=%.2f",
-                    stream,mode,strength,frames,inferred,skips,1000*frames/millis(stats),frames?work/frames:0,maxMs,
-                    inferred?inferTotal/inferred:0,inferred?ncnnTotal/inferred:0,inferred?motionTotal/inferred:0,inferred?dispTotal/inferred:0,
-                    (long long)timestamp,W,videoHeight(W),pboMiss,zip.sceneScale);
-                stats=Clock::now();frames=inferred=skips=pboMiss=0;inferTotal=ncnnTotal=motionTotal=dispTotal=work=maxMs=0;
-            }
         }
     }
 };

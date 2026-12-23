@@ -185,7 +185,7 @@ struct App {
     int photoWidth=0,photoHeight=0;
     std::atomic<uint64_t> photoSerial{0};
     std::atomic<int64_t> outputPeriodNs{0};
-    std::atomic<float> realFps{0.f}, interpFps{0.f};
+    std::atomic<float> realFps{0.f}, interpFps{0.f}, trackFps{0.f};
     std::atomic<bool> interpActive{false};
     std::mutex workMutex,frameMutex,uiMutex;
     std::condition_variable cv;

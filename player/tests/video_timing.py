@@ -45,6 +45,28 @@ class VideoTiming(unittest.TestCase):
                              [("90", "1", "30.0", "23.5", "29.2", "20.1")])
             self.assertFalse(video_windows(line, 448, 2400))
 
+    def test_full_windows_and_30fps_budget(self):
+        trace="\n".join([
+            self.window,
+            "QNN_TIMING width=518 packMs=0.2 executeMs=32.0 totalMs=32.2",
+            "PIPE_TIMING width=518 processMs=41.5 dispHostMs=1.0 captureMs=5.4 postMs=1.9 slotMs=0.1",
+            "GPU_TIMING width=518 stage=stereo gpuMs=6.2",
+            "QNN_TIMING width=518 packMs=0.3 executeMs=34.1 totalMs=34.4",
+            "PIPE_TIMING width=518 processMs=45.0 dispHostMs=1.1 captureMs=6.1 postMs=-1.0 slotMs=0.3",
+            self.window+" misses=0 waits=24 prefetched=11 trackFps=29.970 signalFps=29.9",
+            "QNN_TIMING width=518 packMs=5.0 executeMs=88.0 totalMs=93.0",
+        ])
+        report=timing_summary(trace,518)
+        self.assertEqual(report["over_30fps_budget"],{"executeMs":1,"processMs":2})
+        self.assertEqual(report["qnn_samples"],2)
+        self.assertEqual(report["stereoGpuMs"]["p50"],6.2)
+        self.assertEqual(report["captureMs"]["p95"],6.1)
+        self.assertEqual(report["slotMs"]["p95"],0.3)
+        self.assertEqual(report["stage_samples"]["postMs"],1)
+        self.assertEqual(report["trackFps"],[29.97])
+        self.assertEqual(report["signalFps"],[29.9])
+        self.assertEqual((report["misses"],report["waits"],report["prefetched"]),(0,24,11))
+
     def test_unavailable(self):
         report = timing_summary(self.window + "\n" + self.window, 518)
         self.assertEqual(report["stage_samples"]["dispGpuMs"], 0)
