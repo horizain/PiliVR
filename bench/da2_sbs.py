@@ -34,7 +34,7 @@ def shader(text, name):
     return section(text, name+'=program(R"glsl(', ')glsl");').split('R"glsl(', 1)[1]
 
 
-def build(tmp):
+def build(tmp, *, layers=False):
     os.environ.setdefault("EGL_PLATFORM", "surfaceless")
     os.environ.setdefault("LIBGL_ALWAYS_SOFTWARE", "1")
     common = (NATIVE / "common.h").read_text()
@@ -77,8 +77,9 @@ def build(tmp):
     layers = layers.replace("samplerExternalOES","sampler2D").replace("GL_TEXTURE_EXTERNAL_OES","GL_TEXTURE_2D")
     (tmp/"caption_gl.h").write_text(layers)
     lib = tmp / "sbs.so"
+    source = "Da2Layers.cpp" if layers else "Da2Sbs.cpp"
     subprocess.run(["g++", "-std=c++17", "-O2", "-shared", "-fPIC", "-I", str(tmp),
-                    "-I", str(NATIVE), str(PLAYER / "tests/Da2Sbs.cpp"), "-o", str(lib),
+                    "-I", str(NATIVE), str(PLAYER / "tests" / source), "-o", str(lib),
                     "-lEGL", "-lGLESv2"], check=True)
     gl = ct.CDLL(str(lib))
     gl.renderer.restype = ct.c_char_p

@@ -1,0 +1,45 @@
+{
+  "script": "4de7265ebd1e18fa9a1090eb4304e91d13b1fd3a1e89e97a7dc5733570b851b8",
+  "lookahead_frames": 3,
+  "samples": {
+    "stretch_px": 2410,
+    "visible_mae": 617623,
+    "static_delta": 317501,
+    "trail_pct": 3372,
+    "trail_mae": 3372,
+    "new_seam_pct": 94407
+  },
+  "counts": {
+    "eligible": 33415,
+    "causal": 1692,
+    "extra": 323,
+    "extra_behind": 1188,
+    "landmarks_changed": 0
+  },
+  "results": {
+    "518": {
+      "stretch_px": 1.7775933609958505,
+      "visible_mae": 2.117540540444474,
+      "static_delta": 2.0803378050945485,
+      "trail_pct": 0.5634638196915777,
+      "trail_mae": 6.727547557705615,
+      "new_seam_pct": 0.0
+    },
+    "history": {
+      "stretch_px": 1.77551867219917,
+      "visible_mae": 2.113367944628202,
+      "static_delta": 2.0800322942681033,
+      "trail_pct": 0.5634638196915777,
+      "trail_mae": 6.727547557705615,
+      "new_seam_pct": 0.0
+    },
+    "ahead": {
+      "stretch_px": 1.775103734439834,
+      "visible_mae": 2.111282146367505,
+      "static_delta": 2.079976651410126,
+      "trail_pct": 0.5634638196915777,
+      "trail_mae": 6.727448704403915,
+      "new_seam_pct": 0.0
+    }
+  }
+}

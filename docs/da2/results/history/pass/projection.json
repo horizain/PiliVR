@@ -1,0 +1,71 @@
+{
+  "revision": "c04fe7b3715432bc1f92ccd5c805c847fc89bf80",
+  "context": "74da88dde1e9a131c48303852b6dea7377bd37f3031c09e993200b823f2166d7",
+  "hashes": [
+    "344e5fbfbe6f327b59b246feb711b66381141753449c41bfaacf5b82401d205e",
+    "6a586608a7a5ea46bcda88d2698708431633c3b50b2186b1c276913808097a05",
+    "44519dc9bc7f04883181303055fb9e1956881f60d4331d315c9b0d9627fbf828",
+    "8417ca5ec3e3f0e8aaf594dc0b96f57425dc5184a5973f0d4b409696f2deb516",
+    "8dbf54e060a3178b8a65843374e1b69200fc5da34abda4d77686306cfcc1e0e2",
+    "ea7ef499471b7829fa18b43d322d65ac4520ddf9b0bec5898c614ce1a6768e63",
+    "b2181a606c00af8d069316a58beccc05c1520860d78ff549c64d497459b16c1a",
+    "f359c451c630515824ca14df6c9f025658a3279f73d5d24065f3f805024a8be1",
+    "b5b474812c051c293ca6f3dd5ea8f124a3712fa50389d44260b92e1b98f1998a",
+    "50e8d46ff5514c19a9574f0fcec0c5f4c1af511b29d7ad278cc34b46b6f0c0e6",
+    "d4d6e4d4c8fa1affa9994940b84e407cda774233730269646d54b0562d5fe10f",
+    "712ebbb8c111f38a50795f8e59a3cbd91c8cd98e11539631c37f04dd33343ef2",
+    "74b03e29c3ca32b8f0f646dc73932d4f8ee59abdec8868eaa2ac7772e61b5b81",
+    "3237428c9f50edafd9190594d94ea625e039c147a0d70bb9308f11cdf02f4565",
+    "96a82f67c9d5b7c776d0c998a76556906349547b708b404ab8d535a4e1e4585b",
+    "48ebf40734367e99526acfe962a7739749f528efc0d6cac45eee0a759a7594d2",
+    "7bab973c99e469ebdbc8f9ef93be05ab80567b252ba3293b4c5d3b04a003b839",
+    "62ab3436d3d8831e9655cf0fcc0c8bad7c47352b721b7176bca82aac47fdde2d",
+    "589ef81dc2f0e0d94ea1c920bdb218045be79d0ef86e8bfa3516693660524dc5",
+    "fd5cab47a891962bb87e780dcd0d2ddec143402aaf8203bed0654bafacfa5507",
+    "b7fb617a1a0189fdfe3f47be277c931895c290ddf2b00833d0ab5b63ab4d0b63",
+    "3512b67d71a46a3616808bb1cd433dceb0b970f1fb0e7409c5ac80f44a563b5d"
+  ],
+  "script": "f0391c09e6aca3512ddfb0f08db912d425bb26b1f1ab9c8e28d776c1b678ae89",
+  "samples": {
+    "stretch_px": 14967,
+    "static_delta": 145029,
+    "visible_mae": 1347400,
+    "trail_pct": 314452,
+    "hidden_mae": 16144
+  },
+  "results": {
+    "518": {
+      "rgb_n": 0,
+      "pairs": 0,
+      "rgb_width": null,
+      "jump": null,
+      "stretch_px": 2.2458074430413575,
+      "static_delta": 3.377142963394283,
+      "visible_mae": 3.584786363242789,
+      "trail_pct": 0.5240863470418379,
+      "hidden_mae": 26.433673456631205
+    },
+    "history": {
+      "rgb_n": 0,
+      "pairs": 0,
+      "rgb_width": null,
+      "jump": null,
+      "stretch_px": 2.1864769158816064,
+      "static_delta": 3.1616251474412227,
+      "visible_mae": 3.496163014861183,
+      "trail_pct": 0.5240863470418379,
+      "hidden_mae": 24.50175189247295
+    },
+    "projection": {
+      "rgb_n": 0,
+      "pairs": 0,
+      "rgb_width": null,
+      "jump": null,
+      "stretch_px": 1.64722389256364,
+      "static_delta": 2.707350484866193,
+      "visible_mae": 2.093063203225502,
+      "trail_pct": 0.43663261801483216,
+      "hidden_mae": 14.037666716511032
+    }
+  }
+}

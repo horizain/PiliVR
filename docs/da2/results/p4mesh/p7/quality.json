@@ -1,0 +1,35 @@
+{
+  "scripts": {
+    "bench/da2_p7.py": "68ca324c64eb356fb390cfe4ac18083962e0c3c5b3fe7fb1227f6f15eb37b5a0",
+    "bench/acceptance/da2_p7_quality.py": "d43b4672e6685b548ba3295cacf1b68c52c9ca381546fbc6f1d4dfd4eddd741c",
+    "bench/da2_p7_eval.py": "d23a8d7f99c9a6d37f5266c24e70ef3aee620338257aa2496f7a24fb5036078c",
+    "bench/da2_p7_focus.py": "2ff1ce8d7771adbc20681fbffa2b3808ba51dd96fafaf482478f67a9c807ffcf"
+  },
+  "quality_cases": [
+    {
+      "sign": 1,
+      "eye": 0,
+      "baseline_mae": 54.37599182128906,
+      "p7_mae": 41.51785659790039,
+      "reduction": 12.858135223388672,
+      "reduction_percent": 23.64671391309594,
+      "required_reduction_gt": 15,
+      "required_percent_gt": 25,
+      "passed": false,
+      "changed_pixels": 456
+    },
+    {
+      "sign": -1,
+      "eye": 1,
+      "baseline_mae": 55.132938385009766,
+      "p7_mae": 39.45634841918945,
+      "reduction": 15.676589965820312,
+      "reduction_percent": 28.4341637232284,
+      "required_reduction_gt": 15,
+      "required_percent_gt": 25,
+      "passed": true,
+      "changed_pixels": 456
+    }
+  ],
+  "passed": false
+}

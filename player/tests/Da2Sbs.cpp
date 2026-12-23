@@ -7,6 +7,7 @@
 static void require(bool ok,const char* what){if(!ok)throw std::runtime_error(what);}
 #include "generated.h"
 #include "caption_gl.h"
+#include "Da2Contour.h"
 
 struct Source {
     GLuint rgb=0, fbo=0;
@@ -43,6 +44,7 @@ extern "C" int reduceRgb(const uint8_t* frame,uint8_t* dst,int w,int h) try {
 struct Replay {
     OfflineZip zip;
     DisparityGpu gpu;
+    ContourProbe contour;
     Source source;
     CaptionLayers layers;
     GLuint soft=0;
@@ -66,7 +68,8 @@ struct Replay {
         glBindFramebuffer(GL_FRAMEBUFFER,source.fbo);
         glUseProgram(stereo);
         glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,source.rgb);
-        glActiveTexture(GL_TEXTURE1);glBindTexture(GL_TEXTURE_2D,zip.depth);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D,contour.texture ? contour.texture : zip.depth);
         glUniform1i(glGetUniformLocation(stereo,"movie"),0);
         glUniform1i(glGetUniformLocation(stereo,"depthMap"),1);
         glUniform1f(glGetUniformLocation(stereo,"convBase"),conv);
@@ -95,6 +98,15 @@ extern "C" int startReplay(int w,int h,int W,int audit) try{
     return 0;
 } catch(const std::exception& e){LOGE("%s",e.what());return -1;}
 extern "C" void stopReplay(){delete replay;replay=nullptr;}
+
+// The caller owns the pre-limit capture buffer for the entire replay.
+extern "C" int enableContour(int mode,float* capture) try {
+    require(replay && replay->contour.mode<0 && capture,"Bad contour probe");
+    require(mode==0 || (mode>=1 && mode<=3 && replay->zip.w==448 && replay->zip.h==252),
+            "Expected E4 448 for the contour candidate");
+    replay->contour.init(mode,capture);
+    return 0;
+} catch(const std::exception& e){LOGE("%s",e.what());return -1;}
 
 // Exercise the actual player normalization with and without keeping the dense
 // motion history. The grid is continuous across rows (518 % 16 != 0).
@@ -145,6 +157,8 @@ extern "C" int renderFrame(const uint8_t* rgb,const uint8_t* input,const float* 
     auto* params=z.lastTempParams.enabled?&z.lastTempParams:nullptr;
     if(!params)r.gpu.resetTemporal();
     require(r.gpu.run(z.smooth.data(),z.small,z.depth,z.w,z.h,shift,16.f/9,params),"DisparityGpu failed");
+    if(r.contour.mode>=0)
+        r.contour.run(r.gpu,r.source.rgb,shift,cut||!params||params->reset);
     r.pass(r.mainProgram,shift,conv,result);
     const CaptionBox box{bounds[0],bounds[1],bounds[2],bounds[3]};
     if(box)r.layers.protect(r.source.rgb,box,z.w,z.h,shift,r.W,r.H,r.W,r.H);

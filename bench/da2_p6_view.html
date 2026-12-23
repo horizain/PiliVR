@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PiliVR · P6 人物轮廓与背景纹理</title>
+<style>
+:root{color-scheme:dark;--mint:#83e3ca;--line:#354656;--soft:#afbdcc;background:#0c131c;color:#ecf1f5;font:15px/1.55 system-ui,sans-serif}
+*{box-sizing:border-box}
+body{margin:auto;padding:22px 2.6vw 48px;max-width:1580px}
+h1{margin:3px 0;font-size:clamp(22px,2.3vw,34px);font-weight:620}
+small,a{color:var(--mint)}
+small{font-weight:650;letter-spacing:1px}
+nav,header,footer{display:flex;align-items:center;gap:9px;flex-wrap:wrap;margin:12px 0}
+p{color:var(--soft);margin:6px 0}
+button,select{font:inherit;color:inherit;padding:6px 12px;background:#152230;border:1px solid var(--line);border-radius:7px;cursor:pointer}
+button:hover,select:hover{border-color:var(--mint)}
+button[aria-pressed=true],#play{background:var(--mint);color:#08251f;border-color:transparent;font-weight:600}
+#play{min-width:68px}
+#scrub{flex:1;min-width:120px}
+#count{font-variant-numeric:tabular-nums}
+input{accent-color:var(--mint)}
+#grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px}
+figure{margin:0;position:relative;display:flex;flex-direction:column}
+figcaption{padding:7px 4px;font-size:clamp(12px,1.2vw,17px);flex:none}
+canvas{display:block;width:100%;image-rendering:pixelated;cursor:crosshair;border-radius:4px;background:#050a11}
+figure:first-child:before,figure:first-child:after{position:absolute;left:6px;padding:1px 5px;background:#090f19c0;font-size:12px;border-radius:3px;pointer-events:none}
+figure:first-child:before{content:"左眼";top:46px}
+figure:first-child:after{content:"右眼";top:calc(50% + 26px)}
+figure:last-child figcaption{color:var(--mint)}
+#legend{font-size:14px}
+#changeMark{color:#ffac62;font-size:14px}
+#scroll{overflow:auto;border-block:1px solid var(--line);margin:13px 0}
+table{width:100%;border-collapse:collapse;white-space:nowrap;font-variant-numeric:tabular-nums}
+th,td{text-align:right;font-weight:430;padding:7px 12px}
+th{color:var(--soft);font-size:13px}
+th:first-child,td:first-child{text-align:left}
+td{border-top:1px solid #243041}
+tr.selected{background:#122c2c;color:var(--mint)}
+tr.control{color:#b5d5ff}
+a{margin-right:10px;text-underline-offset:4px}
+[hidden]{display:none!important}
+header label{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0;max-width:100%}
+header label select{min-width:0;max-width:100%}
+@media(max-width:680px){body{font-size:13px;padding:14px 8px}button,select{padding:6px}nav,header{gap:6px}#grid{gap:3px}figcaption{padding:5px 1px}figure:first-child:before,figure:first-child:after{display:none}}
+</style>
+<small>PILIVR　/　E4 518 × 294　/　P6</small>
+<h1>P6 人物轮廓与背景纹理</h1>
+<p>上排左眼，下排右眼。三列始终显示同一帧。左列固定为 E4 518，中列初始为 P5 Clean，右列初始为 P6。两个下拉框可切换为 P4 等方案。橙色变化标记仅叠加在 P6 画面上，未显示 P6 时开关不可用。暂停后点击画面可同步放大。</p>
+<nav id="tabs"></nav>
+<header>
+<label>中列 <select id="mid" aria-label="中列对照"></select></label>
+<label>右列 <select id="right" aria-label="右列对照"></select></label>
+<button id="zoom">放大 2×</button>
+<label><input type="checkbox" id="mask"> 标出实际颜色变化</label>
+<span id="changeMark">● P6 相对 P5 Clean 的变化</span>
+</header>
+<div id="grid">
+<figure><figcaption>E4 518 原版</figcaption><canvas width="480" height="432"></canvas></figure>
+<figure><figcaption id="center"></figcaption><canvas width="480" height="432"></canvas></figure>
+<figure><figcaption id="rightTitle"></figcaption><canvas width="480" height="432"></canvas></figure>
+</div>
+<nav>
+<button id="play">播放</button><button id="back" aria-label="上一帧">←</button><button id="next" aria-label="下一帧">→</button>
+<input id="scrub" type="range" min="0" step="1" aria-label="帧位置"><output id="count"></output>
+<select id="rate" aria-label="播放速度"></select>
+<button id="focus">定位变化最多帧</button>
+</nav>
+<p id="note" aria-live="polite"></p>
+<p id="legend">橙色标出 P6 相对 P5 Clean 改变过的像素。该叠加层只随 P6 显示，可勾选上方开关查看或隐藏。</p>
+<div id="scroll"><table>
+<thead><tr><th>方法</th><th>轮廓宽度 px</th><th>轮廓视差跳动 px</th><th>平均绝对视差 px</th><th>连续横纹像素 / 千处</th><th>轮廓宽度误差 px</th><th>背景纹理误差</th><th>可见背景误差</th><th>静态背景帧差（色阶）</th><th>旧前景残留率 %</th><th>背景间距误差 px</th><th>背景大色差 %</th></tr></thead>
+<tbody id="rows"></tbody>
+</table></div>
+<p id="scopeNote">指标按整帧计算，不限于显示裁切范围。片尾远处跑者可能不触发变化，变化计数可为 0。表中 fps 为处理后的源帧率，不代表相机原始拍摄帧率。</p>
+<p id="evidence"></p>
+<p id="metricsNote">表格为全片段统计的离线代理指标，仅用于同片段相对检查，不等同主观画质结论或在线性能。轮廓宽度取左右眼较宽者。轮廓宽度误差为渲染宽度与原片取样宽度之差的绝对值。轮廓视差跳动为相邻帧跟踪轮廓点的视差变化。平均绝对视差为左右眼轮廓中心水平视差的绝对值。连续横纹像素统计轮廓带内与上下邻域异常的竖直离群点，且只计水平连续至少 3 个的位置，每千处为这类位置在取样点中的占比。背景大色差 % 为纹理明显的可见背景点中，与投影回原片对应点 RGB 平均绝对误差超过 16 的比例。背景纹理误差为这些纹理点的 RGB 平均绝对误差，可见背景误差为轮廓内侧可见背景点的 RGB 平均绝对误差，两者都对比投影回原片的取样。静态背景帧差为源画面与背景投影稳定处相邻帧渲染的 RGB 平均绝对差。旧前景残留率为新露出背景点中，渲染结果更接近上一帧前景（误差至少低 6 色阶）的比例。背景间距误差为轮廓内侧两处纹理块的渲染匹配间距与原片间距的偏差。未取到的指标显示 —。播放器“原速”按表中处理源帧率设置，全幅 SBS 保留该帧率，慢放视频为 5 fps。</p>
+<footer>
+<a id="compare">三组慢放</a><a id="isolate">分步对照慢放</a>
+<a id="original">518 全幅 SBS</a><a id="candidate">P4 全幅 SBS</a><a id="cleanSbs">P5 Clean 全幅 SBS</a><a id="latest">P6 全幅 SBS</a>
+<a id="still">截图</a><a id="detail" hidden>局部对比图</a><a id="change" hidden>变化放大图</a>
+</footer>
+<p id="footnote">本页使用编码前无损裁切，每帧为四列画面对照加一列变化标记（橙色，仅 P6 相对 P5 Clean）。四组全幅 SBS 为 3840×1080、保持处理源帧率。三列慢放为 5 fps。表格数据由各片段 summary.json 生成，上述指标均为离线代理。可用左右方向键逐帧检查。<span id="fpsNote"></span></p>
+<script>
+const clips=/*REPORT*/{};
+const el=id=>document.getElementById(id);
+const screens=[...document.querySelectorAll('canvas')];
+const captions=[...document.querySelectorAll('#grid figcaption')];
+function alignTitles(){
+ const heights=captions.map(c=>{c.style.height='';return c.offsetHeight});
+ const h=Math.max(...heights);
+ captions.forEach(c=>c.style.height=h+'px');
+}
+const ids=['518','p4','clean','p6'];
+const titles={
+ '518':'E4 518 原版',
+ p4:'P4 最终双向恢复',
+ clean:'P5 Clean 分色',
+ p6:'P6 人物轮廓与背景纹理'
+};
+const marks=k=>k==='p6';
+const MASK=4;
+const metrics=['rgb_width','rgb_jump','edge_disparity','stripe_run','width_mae','texture_mae','visible_mae','static_delta','trail_pct','stretch_px','false_color_pct'];
+const W=480,H=216;
+let key,clip,images=[],index=0,start=0,timer=null,scale=1,cx=W/2,cy=H/2;
+function fmt(v){return v==null?'—':typeof v==='number'?v.toFixed(3):String(v)}
+function num(v){return Number(v).toLocaleString(undefined,{maximumFractionDigits:2})}
+function draw(){
+ const im=images[index];
+ if(!im||!im.complete||!im.naturalWidth)return;
+ const cols=['518',el('mid').value,el('right').value];
+ const w=W/scale,h=H/scale;
+ const sx=Math.round(Math.min(W-w,Math.max(0,cx-w/2))),sy=Math.round(Math.min(H-h,Math.max(0,cy-h/2)));
+ const showMask=el('mask').checked;
+ screens.forEach((c,i)=>{
+  const ctx=c.getContext('2d');ctx.imageSmoothingEnabled=false;
+  for(let j=0;j<2;j++){
+   function layer(k){ctx.drawImage(im,k*W+sx,j*H+sy,w,h,0,j*H,W,H)}
+   layer(ids.indexOf(cols[i]));
+   if(marks(cols[i])&&showMask)layer(MASK);
+  }
+ });
+ const [a,b]=clip.counts[index]||[0,0];
+ el('count').textContent='第 '+(clip.start+index)+' 帧';
+ el('note').textContent='本帧双眼裁切范围内，P6 相对 P5 Clean 改变共 '+(a+b).toLocaleString()+' 像素。左眼 '+a.toLocaleString()+' 像素，右眼 '+b.toLocaleString()+' 像素。';
+}
+function sync(){
+ const m=el('mid').value,r=el('right').value;
+ el('center').textContent=titles[m]||m;
+ el('rightTitle').textContent=titles[r]||r;
+ el('mask').disabled=!marks(m)&&!marks(r);
+ alignTitles();
+ el('rows').replaceChildren();
+ const results=clip.results||{};
+ const order=[...ids.filter(k=>k in results),...Object.keys(results).filter(k=>!ids.includes(k))];
+ for(const id of order){
+  const row=el('rows').insertRow(),s=results[id]||{};
+  row.className=id===r?'selected':id===m?'control':'';
+  row.insertCell().textContent=titles[id]||id;
+  for(const field of metrics)row.insertCell().textContent=fmt(s[field]);
+ }
+ draw();
+}
+function seek(n){
+ index=Math.max(0,Math.min(clip.counts.length-1,n));el('scrub').value=index;draw();
+}
+function stop(){
+ clearInterval(timer);timer=null;el('play').textContent='播放';
+}
+function toggle(){
+ if(timer){stop();return}
+ el('play').textContent='暂停';
+ timer=setInterval(()=>{const n=(index+1)%images.length;if(images[n].complete&&images[n].naturalWidth)seek(n)},1000/Number(el('rate').value));
+}
+function zoom(n){
+ scale=n;el('zoom').textContent=n===1?'放大 2×':n===2?'放大 4×':'还原 1×';draw();
+}
+function setRates(fps){
+ const value=Number(fps)>0?Number(fps):25,sel=el('rate');
+ sel.replaceChildren();
+ for(const [name,ratio] of [['0.2× 慢放',0.2],['0.5× 慢放',0.5],['原速 '+num(value)+' fps',1]])
+  sel.add(new Option(name,String(value*ratio)));
+}
+function show(id){
+ stop();key=id;clip=clips[id];
+ start=clip.counts.reduce((a,c,i)=>c[0]+c[1]>clip.counts[a][0]+clip.counts[a][1]?i:a,0);
+ index=start;el('scrub').max=clip.counts.length-1;
+ for(const b of el('tabs').children)b.setAttribute('aria-pressed',b.dataset.id===id);
+ for(const [item,file] of Object.entries({compare:'compare.mp4',isolate:'isolate.mp4',original:'518-sbs.mp4',
+   candidate:'p4-sbs.mp4',cleanSbs:'clean-sbs.mp4',latest:'p6-sbs.mp4',still:'compare.png'}))el(item).href=id+'-'+file;
+ el('detail').hidden=!clip.detail;
+ if(clip.detail)el('detail').href='detail-'+id+'.png';else el('detail').removeAttribute('href');
+ const ch=clip.change;
+ el('change').hidden=!ch;
+ if(ch){
+  const eye=ch.eye?'右':'左';
+  el('change').href='change-'+id+'.png';
+  el('change').textContent='变化放大图 · 第 '+ch.index+' 帧 · '+eye+'眼 · x '+ch.x+' y '+ch.y;
+  el('change').title='按 P6 与 P5 Clean 实际绝对差最大位置选取，含源帧、眼别与 x,y 坐标';
+ }else{
+  el('change').removeAttribute('href');
+  el('change').textContent='变化放大图';
+ }
+ const s=clip.samples||{},parts=[];
+ if(s.width_mae!=null)parts.push('宽度取样 '+num(s.width_mae)+' 处');
+ if(s.stripe_run!=null)parts.push('横纹取样 '+num(s.stripe_run)+' 处');
+ if(s.texture_mae!=null)parts.push('纹理取样 '+num(s.texture_mae)+' 处');
+ if(s.rgb_jump!=null)parts.push('跨帧跟踪 '+num(s.rgb_jump)+' 对');
+ el('evidence').textContent=parts.length?parts.join('，')+'。':'';
+ el('fpsNote').textContent='当前片段处理源帧率 '+num(Number(clip.fps)>0?Number(clip.fps):25)+' fps，播放器原速按该帧率设置，不代表相机原始拍摄帧率。';
+ setRates(clip.fps);
+ screens.forEach(c=>c.getContext('2d').clearRect(0,0,W,H*2));
+ images=clip.counts.map((_,i)=>{
+  const im=new Image();
+  im.onload=()=>{if(key===id&&i===index)draw()};
+  im.onerror=()=>{if(key===id){stop();el('note').textContent='缺少无损帧，请先确认目录完整。'}};
+  im.src=id+'/'+String(i).padStart(3,'0')+'.webp';return im;
+ });
+ cx=W/2;cy=H/2;zoom(1);sync();seek(start);
+}
+const midSel=el('mid'),rightSel=el('right');
+for(const id of ids)for(const sel of [midSel,rightSel])sel.add(new Option(titles[id],id));
+midSel.value='clean';rightSel.value='p6';
+for(const [id,c] of Object.entries(clips)){
+ const b=document.createElement('button');b.dataset.id=id;b.textContent=c.label;b.onclick=()=>show(id);el('tabs').append(b);
+}
+screens.forEach(c=>c.onclick=e=>{
+ const r=c.getBoundingClientRect(),w=W/scale,h=H/scale;
+ const sx=Math.round(Math.min(W-w,Math.max(0,cx-w/2))),sy=Math.round(Math.min(H-h,Math.max(0,cy-h/2)));
+ const lx=(e.clientX-r.left)*w/r.width,ly=((e.clientY-r.top)*2*h/r.height)%h;
+ cx=Math.min(W-w/2,Math.max(w/2,sx+lx));
+ cy=Math.min(H-h/2,Math.max(h/2,sy+ly));
+ zoom(Math.min(4,scale*2));
+});
+el('mid').onchange=sync;el('right').onchange=sync;el('mask').onchange=draw;
+el('zoom').onclick=()=>zoom(scale===4?1:scale*2);
+el('play').onclick=toggle;el('focus').onclick=()=>{stop();seek(start)};
+el('rate').onchange=()=>{if(timer){stop();toggle()}};
+el('scrub').oninput=()=>{stop();seek(+el('scrub').value)};
+el('next').onclick=()=>{stop();seek(index+1)};el('back').onclick=()=>{stop();seek(index-1)};
+document.addEventListener('keydown',e=>{
+ if(e.target.matches('input,select'))return;
+ if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();stop();seek(index+(e.key==='ArrowRight'?1:-1))}
+});
+window.addEventListener('resize',alignTitles);
+if(document.fonts&&document.fonts.ready)document.fonts.ready.then(alignTitles);
+show(Object.keys(clips)[0]);
+</script>
+</html>

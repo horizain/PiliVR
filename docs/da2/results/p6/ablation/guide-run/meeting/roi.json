@@ -1,0 +1,157 @@
+{
+ "script": "bench/da2_p6_roi.py",
+ "script_sha256": "84e731545f41db46609e692b7db497c4313d690d56a732bc02efcb327e889917",
+ "scripts": {
+  "da2_p6_roi.py": "84e731545f41db46609e692b7db497c4313d690d56a732bc02efcb327e889917"
+ },
+ "key": "meeting",
+ "label": "\u591a\u4eba\u4f1a\u8bae",
+ "frames": 24,
+ "crop": {
+  "x": 882,
+  "y": 430,
+  "eye": 0,
+  "width": 480,
+  "height": 216,
+  "detail": [
+   12,
+   0,
+   958,
+   424
+  ],
+  "detail_width": 180,
+  "detail_height": 110
+ },
+ "combined": {
+  "area": 207360,
+  "frames": 24,
+  "variants": {
+   "518": {
+    "raw": 0,
+    "supported": 0,
+    "extra": 0,
+    "steps": 0,
+    "changed": 0,
+    "raw_rate": 0.0,
+    "supported_rate": 0.0,
+    "extra_rate": 0.0,
+    "steps_rate": 0.0,
+    "changed_rate": 0.0,
+    "delta": 0.0
+   },
+   "p4": {
+    "raw": 0,
+    "supported": 0,
+    "extra": 0,
+    "steps": 0,
+    "changed": 0,
+    "raw_rate": 0.0,
+    "supported_rate": 0.0,
+    "extra_rate": 0.0,
+    "steps_rate": 0.0,
+    "changed_rate": 0.0,
+    "delta": 0.0
+   },
+   "clean": {
+    "raw": 0,
+    "supported": 0,
+    "extra": 0,
+    "steps": 0,
+    "changed": 0,
+    "raw_rate": 0.0,
+    "supported_rate": 0.0,
+    "extra_rate": 0.0,
+    "steps_rate": 0.0,
+    "changed_rate": 0.0,
+    "delta": 0.0
+   },
+   "p6": {
+    "raw": 0,
+    "supported": 0,
+    "extra": 0,
+    "steps": 0,
+    "changed": 0,
+    "raw_rate": 0.0,
+    "supported_rate": 0.0,
+    "extra_rate": 0.0,
+    "steps_rate": 0.0,
+    "changed_rate": 0.0,
+    "delta": 0.0
+   }
+  },
+  "p6_clean": {
+   "removed": 0,
+   "removed_rate": 0.0,
+   "added": 0,
+   "added_rate": 0.0
+  }
+ },
+ "detail": {
+  "area": 19800,
+  "frames": 1,
+  "variants": {
+   "518": {
+    "raw": 0,
+    "supported": 0,
+    "extra": 0,
+    "steps": 0,
+    "changed": 0,
+    "raw_rate": 0.0,
+    "supported_rate": 0.0,
+    "extra_rate": 0.0,
+    "steps_rate": 0.0,
+    "changed_rate": 0.0,
+    "delta": 0.0
+   },
+   "p4": {
+    "raw": 0,
+    "supported": 0,
+    "extra": 0,
+    "steps": 0,
+    "changed": 0,
+    "raw_rate": 0.0,
+    "supported_rate": 0.0,
+    "extra_rate": 0.0,
+    "steps_rate": 0.0,
+    "changed_rate": 0.0,
+    "delta": 0.0
+   },
+   "clean": {
+    "raw": 0,
+    "supported": 0,
+    "extra": 0,
+    "steps": 0,
+    "changed": 0,
+    "raw_rate": 0.0,
+    "supported_rate": 0.0,
+    "extra_rate": 0.0,
+    "steps_rate": 0.0,
+    "changed_rate": 0.0,
+    "delta": 0.0
+   },
+   "p6": {
+    "raw": 0,
+    "supported": 0,
+    "extra": 0,
+    "steps": 0,
+    "changed": 0,
+    "raw_rate": 0.0,
+    "supported_rate": 0.0,
+    "extra_rate": 0.0,
+    "steps_rate": 0.0,
+    "changed_rate": 0.0,
+    "delta": 0.0
+   }
+  },
+  "p6_clean": {
+   "removed": 0,
+   "removed_rate": 0.0,
+   "added": 0,
+   "added_rate": 0.0
+  },
+  "frame": 12,
+  "eye": 0,
+  "x": 958,
+  "y": 424
+ }
+}

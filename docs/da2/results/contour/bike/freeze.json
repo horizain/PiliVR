@@ -1,0 +1,72 @@
+{
+  "index": 0,
+  "source": "32a2230d024d02cd5dd034469a5253392070d69522c6f5178eed6f8b9aabd0f4",
+  "repeats": {
+    "448": [
+      {
+        "pre": 0.0,
+        "max_rgb": 0,
+        "changed": 0
+      },
+      {
+        "pre": 0.0,
+        "max_rgb": 0,
+        "changed": 0
+      },
+      {
+        "pre": 0.0,
+        "max_rgb": 0,
+        "changed": 0
+      },
+      {
+        "pre": 0.0,
+        "max_rgb": 0,
+        "changed": 0
+      }
+    ],
+    "guided": [
+      {
+        "pre": 0.0,
+        "max_rgb": 0,
+        "changed": 0
+      },
+      {
+        "pre": 0.0,
+        "max_rgb": 0,
+        "changed": 0
+      },
+      {
+        "pre": 0.0,
+        "max_rgb": 0,
+        "changed": 0
+      },
+      {
+        "pre": 0.0,
+        "max_rgb": 0,
+        "changed": 0
+      }
+    ],
+    "stable": [
+      {
+        "pre": 0.0,
+        "max_rgb": 0,
+        "changed": 0
+      },
+      {
+        "pre": 0.0,
+        "max_rgb": 0,
+        "changed": 0
+      },
+      {
+        "pre": 0.0,
+        "max_rgb": 0,
+        "changed": 0
+      },
+      {
+        "pre": 0.0,
+        "max_rgb": 0,
+        "changed": 0
+      }
+    ]
+  }
+}

@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PiliVR · P3 双眼画质对照</title>
+<style>
+:root{color-scheme:dark;--mint:#83e3ca;--line:#354656;--soft:#afbdcc;background:#0c131c;color:#ecf1f5;font:15px/1.55 system-ui,sans-serif}
+*{box-sizing:border-box}
+body{margin:auto;padding:22px 2.6vw 48px;max-width:1580px}
+h1{margin:3px 0;font-size:clamp(22px,2.3vw,34px);font-weight:620}
+small,a{color:var(--mint)}
+small{font-weight:650;letter-spacing:1px}
+nav,header,footer{display:flex;align-items:center;gap:9px;flex-wrap:wrap;margin:12px 0}
+p{color:var(--soft);margin:6px 0}
+button,select{font:inherit;color:inherit;padding:6px 12px;background:#152230;border:1px solid var(--line);border-radius:7px;cursor:pointer}
+button:hover,select:hover{border-color:var(--mint)}
+button[aria-pressed=true],#play{background:var(--mint);color:#08251f;border-color:transparent;font-weight:600}
+#play{min-width:68px}
+#scrub{flex:1;min-width:120px}
+#count{font-variant-numeric:tabular-nums}
+input{accent-color:var(--mint)}
+#grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px}
+figure{margin:0;position:relative}
+figcaption{padding:7px 4px;font-size:clamp(12px,1.2vw,17px)}
+canvas{display:block;width:100%;image-rendering:pixelated;cursor:crosshair;border-radius:4px;background:#050a11}
+figure:first-child:before,figure:first-child:after{position:absolute;left:6px;padding:1px 5px;background:#090f19c0;font-size:12px;border-radius:3px;pointer-events:none}
+figure:first-child:before{content:"左眼";top:46px}
+figure:first-child:after{content:"右眼";top:calc(50% + 26px)}
+figure:last-child figcaption{color:var(--mint)}
+#legend{font-size:14px}
+#earlier{color:#60d6f5}
+#later{color:#ffac62}
+#scroll{overflow:auto;border-block:1px solid var(--line);margin:13px 0}
+table{width:100%;border-collapse:collapse;white-space:nowrap;font-variant-numeric:tabular-nums}
+th,td{text-align:right;font-weight:430;padding:7px 12px}
+th{color:var(--soft);font-size:13px}
+th:first-child,td:first-child{text-align:left}
+td{border-top:1px solid #243041}
+tr.selected{background:#122c2c;color:var(--mint)}
+tr.control{color:#b5d5ff}
+a{margin-right:10px;text-underline-offset:4px}
+#footnote{border-left:2px solid var(--line);padding-left:10px}
+@media(max-width:680px){body{font-size:13px;padding:14px 8px}button,select{padding:6px}nav,header{gap:6px}#grid{gap:3px}figcaption{padding:5px 1px}figure:first-child:before,figure:first-child:after{display:none}}
+</style>
+<small>PILIVR　/　E4 518 × 294　/　P3</small>
+<h1>正向投影与双向背景恢复</h1>
+<p>上排左眼，下排右眼。播放时看轮廓跳动，暂停后点击任意一列可同步放大。三列始终显示同一帧。</p>
+<nav id="tabs"></nav>
+<header>
+<label>中列 <select id="mid" aria-label="中列对照">
+<option value="1">P2 历史</option>
+<option value="2">P2 加前看</option>
+<option value="3">仅正向投影</option>
+<option value="4">P3</option>
+</select></label>
+<label>右列 <select id="trial" aria-label="右列候选">
+<option value="4">P3 双向恢复</option>
+<option value="5">P3 加轮廓约束</option>
+</select></label>
+<button id="zoom">放大 2×</button>
+<label><input type="checkbox" id="mask"> 标出 P3 取色区</label>
+<span id="earlier">● 历史帧</span><span id="later">● 后续帧</span>
+</header>
+<div id="grid">
+<figure><figcaption>E4 518 原版</figcaption><canvas width="480" height="432"></canvas></figure>
+<figure><figcaption id="center"></figcaption><canvas width="480" height="432"></canvas></figure>
+<figure><figcaption id="right"></figcaption><canvas width="480" height="432"></canvas></figure>
+</div>
+<nav>
+<button id="play">播放</button><button id="back" aria-label="上一帧">←</button><button id="next" aria-label="下一帧">→</button>
+<input id="scrub" type="range" min="0" step="1" aria-label="帧位置"><output id="count"></output>
+<select id="rate" aria-label="播放速度"><option value="5">0.2× 慢放</option><option value="12.5">0.5× 慢放</option><option value="25">原速</option></select>
+<button id="focus">定位补图最多帧</button>
+</nav>
+<p id="note" aria-live="polite"></p>
+<p id="legend">比较补图时，中列选“仅正向投影”。比较轮廓约束时，中列选 P3，右列选“P3 加轮廓约束”。取色标记只显示在未加轮廓约束的 P3 列。</p>
+<div id="scroll"><table>
+<thead><tr><th>全幅画面取样</th><th>轮廓宽度 px</th><th>轮廓视差跳动 px</th><th>背景间距误差 px</th><th>静态背景帧差</th><th>旧前景残留率</th></tr></thead>
+<tbody id="rows"></tbody>
+</table></div>
+<p id="evidence"></p>
+<p>表格均为全片段统计，数值越小越好。轮廓宽度取较宽眼的均值。跳动包含真实运动与跟踪误差，静态背景帧差以 8 位色阶计。旧前景残留率只在前景移开的位置抽样，无法覆盖所有拖影。</p>
+<footer>
+<a id="compare">三组慢放</a><a id="isolate">分步对照慢放</a>
+<a id="original">原版全幅 SBS</a><a id="history">P2 全幅 SBS</a><a id="candidate">P3 全幅 SBS</a><a id="still">截图</a>
+</footer>
+<p id="footnote">本页使用编码前无损裁切，视频每眼 1920×1080，25 fps。可用左右方向键逐帧检查。播放器帧率和头显观看舒适度未测。</p>
+<script>
+const clips=/*REPORT*/{};
+const el=id=>document.getElementById(id);
+const screens=[...document.querySelectorAll('canvas')];
+const ids=['518','history','ahead','projection','p3','anchor'];
+const titles=['E4 518 原版','P2 历史','P2 加前看','仅正向投影','P3 双向恢复','P3 加轮廓约束'];
+const W=480,H=216;
+let key,clip,images=[],index=0,start=0,timer=null,scale=1,cx=W/2,cy=H/2;
+function draw(){
+ const im=images[index];
+ if(!im||!im.complete||!im.naturalWidth)return;
+ const cols=[0,+el('mid').value,+el('trial').value];
+ const w=W/scale,h=H/scale,x=Math.round(Math.min(W-w,Math.max(0,cx-w/2))),y=Math.round(Math.min(H-h,Math.max(0,cy-h/2)));
+ screens.forEach((c,i)=>{
+  const ctx=c.getContext('2d');ctx.imageSmoothingEnabled=false;
+  for(let j=0;j<2;j++){
+   function layer(k){ctx.drawImage(im,k*W+x,j*H+y,w,h,0,j*H,W,H)}
+   layer(cols[i]);if(cols[i]===4&&el('mask').checked)layer(6);
+  }
+ });
+ const [a,b]=clip.counts[index];
+ el('count').textContent='第 '+(clip.start+index)+' 帧';
+ el('note').textContent='本帧双眼裁切范围内，P3 从历史帧取色 '+a.toLocaleString()+' 像素，从后续帧取色 '+b.toLocaleString()+' 像素。';
+}
+function sync(){
+ const m=+el('mid').value,r=+el('trial').value;
+ el('center').textContent=titles[m];el('right').textContent=titles[r];
+ el('mask').disabled=m!==4&&r!==4;
+ el('rows').replaceChildren();
+ for(const [i,id] of ids.entries()){
+  const row=el('rows').insertRow(),s=clip.stats[id];
+  row.className=i===r?'selected':i===m?'control':'';
+  row.insertCell().textContent=titles[i];
+  for(const field of ['rgb_width','rgb_jump','stretch_px','static_delta','trail_pct']){
+   const v=s[field];row.insertCell().textContent=v==null?'—':v.toFixed(3)+(field==='trail_pct'?'%':'');
+  }
+ }
+ draw();
+}
+function seek(n){
+ index=Math.max(0,Math.min(clip.counts.length-1,n));el('scrub').value=index;draw();
+}
+function stop(){
+ clearInterval(timer);timer=null;el('play').textContent='播放';
+}
+function toggle(){
+ if(timer){stop();return}
+ el('play').textContent='暂停';
+ timer=setInterval(()=>{const n=(index+1)%images.length;if(images[n].complete&&images[n].naturalWidth)seek(n)},1000/Number(el('rate').value));
+}
+function zoom(n){
+ scale=n;el('zoom').textContent=n===1?'放大 2×':n===2?'放大 4×':'还原 1×';draw();
+}
+function show(id){
+ stop();key=id;clip=clips[id];
+ start=clip.counts.reduce((a,c,i)=>c[0]+c[1]>clip.counts[a][0]+clip.counts[a][1]?i:a,0);
+ index=start;el('scrub').max=clip.counts.length-1;
+ for(const b of el('tabs').children)b.setAttribute('aria-pressed',b.dataset.id===id);
+ for(const [item,file] of Object.entries({compare:'compare.mp4',isolate:'isolate.mp4',original:'518-sbs.mp4',history:'p2-sbs.mp4',candidate:'p3-sbs.mp4',still:'compare.png'}))el(item).href=id+'-'+file;
+ const n=clip.n,t=clip.totals;
+ el('evidence').textContent=clip.counts.length+' 帧共 '+n.rgb_width.toLocaleString()+' 个配对轮廓，'+n.rgb_jump.toLocaleString()+' 对跨帧跟踪点。P3 使用真实跨帧纹理填入 '+t.empty_used.toLocaleString()+' / '+t.holes.toLocaleString()+' 个内部空洞像素。';
+ el('note').textContent='正在读取无损帧…';
+ screens.forEach(c=>c.getContext('2d').clearRect(0,0,W,H*2));
+ images=clip.counts.map((_,i)=>{
+  const im=new Image();
+  im.onload=()=>{if(key===id&&i===index)draw()};
+  im.onerror=()=>{if(key===id){stop();el('note').textContent='缺少无损帧，请先解压整个目录。'}};
+  im.src=id+'/'+String(i).padStart(3,'0')+'.webp';return im;
+ });
+ cx=W/2;cy=H/2;zoom(1);sync();seek(start);
+}
+for(const [id,c] of Object.entries(clips)){
+ const b=document.createElement('button');b.dataset.id=id;b.textContent=c.label;b.onclick=()=>show(id);el('tabs').append(b);
+}
+screens.forEach(c=>c.onclick=e=>{
+ const r=c.getBoundingClientRect(),w=W/scale,h=H/scale;
+ cx=Math.max(0,Math.min(W-w,cx-w/2))+(e.clientX-r.left)*w/r.width;
+ cy=Math.max(0,Math.min(H-h,cy-h/2))+((e.clientY-r.top)*2*h/r.height)%h;
+ zoom(Math.min(4,scale*2));
+});
+el('mid').onchange=sync;el('trial').onchange=sync;el('mask').onchange=draw;
+el('zoom').onclick=()=>zoom(scale===4?1:scale*2);
+el('play').onclick=toggle;el('focus').onclick=()=>{stop();seek(start)};
+el('rate').onchange=()=>{if(timer){stop();toggle()}};
+el('scrub').oninput=()=>{stop();seek(+el('scrub').value)};
+el('next').onclick=()=>{stop();seek(index+1)};el('back').onclick=()=>{stop();seek(index-1)};
+document.addEventListener('keydown',e=>{
+ if(e.target.matches('input,select'))return;
+ if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();stop();seek(index+(e.key==='ArrowRight'?1:-1))}
+});
+show('walk');
+</script>
+</html>

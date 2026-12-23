@@ -1,0 +1,40 @@
+{
+  "samples": {
+    "leading_mae": 167680,
+    "leading_active_mae": 8825,
+    "leading_active_worse_pct": 8825,
+    "trailing_mae": 167680,
+    "trailing_active_mae": 75086,
+    "trailing_active_worse_pct": 75086,
+    "trailing_ghost_pct": 11647,
+    "trailing_active_ghost_pct": 1067,
+    "leading_ghost_pct": 25096,
+    "leading_active_ghost_pct": 301
+  },
+  "results": {
+    "projection": {
+      "leading_mae": 15.078757158465299,
+      "leading_active_mae": 9.35950897770968,
+      "leading_active_worse_pct": 0.0,
+      "trailing_mae": 5.08001351553026,
+      "trailing_active_mae": 1.6632750023921348,
+      "trailing_active_worse_pct": 0.0,
+      "trailing_ghost_pct": 75.46149222975873,
+      "trailing_active_ghost_pct": 98.50046860356139,
+      "leading_ghost_pct": 48.84842205929232,
+      "leading_active_ghost_pct": 58.47176079734219
+    },
+    "p3": {
+      "leading_mae": 14.891382396622305,
+      "leading_active_mae": 5.79928234135463,
+      "leading_active_worse_pct": 0.31728045325779036,
+      "trailing_mae": 5.1429289893723515,
+      "trailing_active_mae": 1.803776116499182,
+      "trailing_active_worse_pct": 0.003995418586687265,
+      "trailing_ghost_pct": 75.59028075899373,
+      "trailing_active_ghost_pct": 99.90627928772258,
+      "leading_ghost_pct": 48.86834555307619,
+      "leading_active_ghost_pct": 60.1328903654485
+    }
+  }
+}

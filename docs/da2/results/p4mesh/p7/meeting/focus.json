@@ -1,0 +1,24 @@
+{
+  "frames": 24,
+  "samples": 53187,
+  "textured_samples": 18629,
+  "baseline_mae": 3.077306,
+  "p7_mae": 2.414319,
+  "baseline_textured_mae": 4.475837,
+  "p7_textured_mae": 3.834195,
+  "improved": 37737,
+  "equal": 815,
+  "worse": 14635,
+  "changed_pixels": 53894,
+  "changed_pixels_max": 2648,
+  "max_rgb_diff": 31,
+  "mean_rgb_diff": 1.95211,
+  "peak": {
+    "frame": 3,
+    "eye": 1,
+    "x": 1150,
+    "y": 702,
+    "max_rgb_diff": 31,
+    "no_changes": false
+  }
+}

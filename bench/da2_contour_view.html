@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PiliVR · 双眼轮廓对照</title>
+<style>
+:root{color-scheme:dark;font:16px/1.6 system-ui,sans-serif;background:#0d1522;color:#e9edf6}
+body{max-width:1420px;margin:auto;padding:2vw 4vw}
+h1{margin:.3em 0;font-size:clamp(24px,2.5vw,40px)}
+p{color:#acbcd1;margin:.55em 0}
+a,small,output{color:#75dfca}
+nav,section{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:12px 0}
+button{font:inherit;color:inherit;background:transparent;border:1px solid #586678;padding:5px 15px;border-radius:8px;cursor:pointer}
+button[aria-pressed="true"]{color:#102733;background:#71dfc8;border-color:#71dfc8}
+video{width:100%;max-height:73vh;display:block;background:#080f19;aspect-ratio:1840/988}
+input{flex:1;accent-color:#71dfc8;min-width:110px}
+article{overflow-x:auto}table{border-collapse:collapse;min-width:760px;width:100%}
+td,th{font-weight:400;text-align:right;padding:7px;border-bottom:1px solid #28374a;font-variant-numeric:tabular-nums}
+th{color:#a6bbd3}td:first-child,th:first-child{text-align:left}
+tbody tr:last-child{color:#75dfca;background:#142535}
+</style>
+<small>PiliVR　/　E4 W8A16　/　QNN x86 HTP + Mesa GLES</small>
+<h1>人物轮廓与双眼视差</h1>
+<nav id="tabs"></nav>
+<p id="guide">三列依次为原版 518、原版 448、448 加高清轮廓和跨帧稳定。四行依次为限幅前视差、最终双眼视差、左眼和右眼。同一位置裁切，按原片五分之一速度播放。</p>
+<video id="player" controls loop muted playsinline></video>
+<section><button id="back">上一帧</button><button id="next">下一帧</button><input id="scrub" type="range" min="0" step="1" aria-label="帧号"><output id="counter"></output></section>
+<nav><a id="base">查看 518 全幅左右视频</a><a id="trial">查看候选全幅左右视频</a><a id="still">查看原尺寸无损截图</a></nav>
+<p>全幅左右视频为每眼 1920×1080，按原片 25 fps 播放。暂停后可用方向键在本页对照视频中逐帧查看。</p>
+<article><table><thead><tr id="columns"></tr></thead><tbody id="stats"></tbody></table></article>
+<p id="notes"></p>
+<p>单位为原图像素。RGB 取每个位置较宽的一眼，边界跳动按相对原片轮廓的位置变化计算。运动点视差变化包含物体真实的前后运动。采样区域有限，数据不能代表头显帧率或全部影片。</p>
+<script>
+const clips=/*REPORT*/{};
+const layers="split" in clips.walk.results;
+const labels={walk:"多人交错",bike:"骑车人穿行",road:"多车遮挡"};
+const variants={"518":"E4 518","448":"E4 448",linear:"448 ＋ 双线性放大",guided:"448 ＋ 高清引导",stable:"448 ＋ 高清引导和稳定",bound:"518 ＋ 采样保护",split:"518 ＋ 自动分层",assisted:"518 ＋ 辅助定位（诊断）"};
+const el=id=>document.getElementById(id);
+const player=el("player"),scrub=el("scrub");
+const trial=layers?"split":"stable";
+const order=layers?["518","bound","assisted","split"]:["518","448","linear","guided","stable"];
+const metrics={worst_rgb:"RGB 边缘宽",sbs_width:"视差过渡宽",sbs_offset:"边界偏差",sbs_jitter:"平均跳动",sbs_p90:"跳动 P90",moving_mean:"运动点视差变化"};
+if(layers){
+  metrics.fg_px="前景侧差值";
+  metrics.bg_px="背景侧差值";
+  el("guide").textContent="固定 E4 518。三列依次为原版、自动分层、人工辅助定位。首行左侧是原图，中、右叠加相对原版的视差变化，红色更近，蓝色更远，16 像素达到最大着色。其余三行是双眼视差、左眼和右眼。前景和背景侧差值衡量离轮廓 6 至 12 像素处与原版同侧内部的视差差异。辅助定位复用了评测标记，仅供诊断。";
+}
+for(const title of ["方案",...Object.values(metrics)]){
+  const th=document.createElement("th");
+  th.textContent=title;
+  el("columns").append(th);
+}
+let start=0;
+function update(i){
+  scrub.value=i;
+  el("counter").value="原片第 "+(start+Number(scrub.value))+" 帧";
+}
+function seek(i){
+  player.pause();
+  update(i);
+  player.currentTime=(Number(scrub.value)+.25)/5;
+}
+function show(id){
+  const clip=clips[id],rows=clip.results,r=rows[trial];
+  start=clip.start;
+  for(const b of el("tabs").children)b.setAttribute("aria-pressed",b.dataset.id===id);
+  player.pause();
+  player.src=id+"-compare.mp4";
+  scrub.max=r.frames-1;
+  update(0);
+  el("base").href=id+"-518-sbs.mp4";
+  el("trial").href=id+"-"+trial+"-sbs.mp4";
+  el("still").href=id+"-compare.png";
+  el("stats").replaceChildren();
+  for(const k of order){
+    const tr=el("stats").insertRow();
+    tr.insertCell().textContent=variants[k];
+    for(const metric of Object.keys(metrics)){
+      const value=rows[k][metric];
+      tr.insertCell().textContent=value==null?"—":value.toFixed(2);
+    }
+  }
+  el("notes").textContent=r.frames+" 帧 · "+r.rgb_paired+" 个双眼颜色边缘样本 · "+r.sbs_paired+" 个视差边缘样本 · "+r.sbs_pairs+" 对相邻轮廓 · "+r.moving_n+" 对运动特征点";
+}
+for(const [id,text] of Object.entries(labels)){
+  const button=document.createElement("button");
+  button.textContent=text;
+  button.dataset.id=id;
+  button.onclick=()=>show(id);
+  el("tabs").append(button);
+}
+el("back").onclick=()=>seek(+scrub.value-1);
+el("next").onclick=()=>seek(+scrub.value+1);
+scrub.oninput=()=>seek(+scrub.value);
+player.ontimeupdate=()=>update(Math.floor(player.currentTime*5+.0001));
+document.addEventListener("keydown",e=>{
+  if(e.key==="ArrowRight" || e.key==="ArrowLeft"){
+    e.preventDefault();
+    seek(+scrub.value+(e.key==="ArrowRight"?1:-1));
+  }
+});
+show("walk");
+</script>
+</html>

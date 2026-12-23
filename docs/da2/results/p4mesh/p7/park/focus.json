@@ -1,0 +1,24 @@
+{
+  "frames": 24,
+  "samples": 0,
+  "textured_samples": 0,
+  "baseline_mae": null,
+  "p7_mae": null,
+  "baseline_textured_mae": null,
+  "p7_textured_mae": null,
+  "improved": 0,
+  "equal": 0,
+  "worse": 0,
+  "changed_pixels": 0,
+  "changed_pixels_max": 0,
+  "max_rgb_diff": 0,
+  "mean_rgb_diff": 0.0,
+  "peak": {
+    "frame": 0,
+    "eye": 0,
+    "x": 960,
+    "y": 540,
+    "max_rgb_diff": 0,
+    "no_changes": true
+  }
+}

@@ -1,0 +1,157 @@
+{
+ "script": "bench/da2_p6_roi.py",
+ "script_sha256": "84e731545f41db46609e692b7db497c4313d690d56a732bc02efcb327e889917",
+ "scripts": {
+  "da2_p6_roi.py": "84e731545f41db46609e692b7db497c4313d690d56a732bc02efcb327e889917"
+ },
+ "key": "street",
+ "label": "\u8857\u5934\u884c\u4eba",
+ "frames": 24,
+ "crop": {
+  "x": 1040,
+  "y": 598,
+  "eye": 0,
+  "width": 480,
+  "height": 216,
+  "detail": [
+   12,
+   0,
+   1038,
+   605
+  ],
+  "detail_width": 180,
+  "detail_height": 110
+ },
+ "combined": {
+  "area": 207360,
+  "frames": 24,
+  "variants": {
+   "518": {
+    "raw": 54,
+    "supported": 54,
+    "extra": 0,
+    "steps": 0,
+    "changed": 199239,
+    "raw_rate": 10.8507,
+    "supported_rate": 10.8507,
+    "extra_rate": 0.0,
+    "steps_rate": 0.0,
+    "changed_rate": 40034.8428,
+    "delta": 3.892499
+   },
+   "p4": {
+    "raw": 54,
+    "supported": 51,
+    "extra": 3,
+    "steps": 10,
+    "changed": 107850,
+    "raw_rate": 10.8507,
+    "supported_rate": 10.2479,
+    "extra_rate": 0.6028,
+    "steps_rate": 2.0094,
+    "changed_rate": 21671.2481,
+    "delta": 5.411633
+   },
+   "clean": {
+    "raw": 51,
+    "supported": 51,
+    "extra": 0,
+    "steps": 27,
+    "changed": 0,
+    "raw_rate": 10.2479,
+    "supported_rate": 10.2479,
+    "extra_rate": 0.0,
+    "steps_rate": 5.4253,
+    "changed_rate": 0.0,
+    "delta": 0.0
+   },
+   "p6": {
+    "raw": 56,
+    "supported": 51,
+    "extra": 5,
+    "steps": 25,
+    "changed": 42533,
+    "raw_rate": 11.2526,
+    "supported_rate": 10.2479,
+    "extra_rate": 1.0047,
+    "steps_rate": 5.0235,
+    "changed_rate": 8546.5294,
+    "delta": 3.214108
+   }
+  },
+  "p6_clean": {
+   "removed": 0,
+   "removed_rate": 0.0,
+   "added": 5,
+   "added_rate": 1.0047
+  }
+ },
+ "detail": {
+  "area": 19800,
+  "frames": 1,
+  "variants": {
+   "518": {
+    "raw": 0,
+    "supported": 0,
+    "extra": 0,
+    "steps": 0,
+    "changed": 4502,
+    "raw_rate": 0.0,
+    "supported_rate": 0.0,
+    "extra_rate": 0.0,
+    "steps_rate": 0.0,
+    "changed_rate": 227373.7374,
+    "delta": 3.049608
+   },
+   "p4": {
+    "raw": 0,
+    "supported": 0,
+    "extra": 0,
+    "steps": 0,
+    "changed": 2429,
+    "raw_rate": 0.0,
+    "supported_rate": 0.0,
+    "extra_rate": 0.0,
+    "steps_rate": 0.0,
+    "changed_rate": 122676.7677,
+    "delta": 5.261973
+   },
+   "clean": {
+    "raw": 0,
+    "supported": 0,
+    "extra": 0,
+    "steps": 0,
+    "changed": 0,
+    "raw_rate": 0.0,
+    "supported_rate": 0.0,
+    "extra_rate": 0.0,
+    "steps_rate": 0.0,
+    "changed_rate": 0.0,
+    "delta": 0.0
+   },
+   "p6": {
+    "raw": 0,
+    "supported": 0,
+    "extra": 0,
+    "steps": 0,
+    "changed": 1110,
+    "raw_rate": 0.0,
+    "supported_rate": 0.0,
+    "extra_rate": 0.0,
+    "steps_rate": 0.0,
+    "changed_rate": 56060.6061,
+    "delta": 3.868468
+   }
+  },
+  "p6_clean": {
+   "removed": 0,
+   "removed_rate": 0.0,
+   "added": 0,
+   "added_rate": 0.0
+  },
+  "frame": 12,
+  "eye": 0,
+  "x": 1038,
+  "y": 605
+ }
+}

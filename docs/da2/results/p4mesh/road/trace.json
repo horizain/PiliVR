@@ -1,0 +1,224 @@
+{
+ "script": "bench/da2_p4mesh_trace.py",
+ "script_sha256": "e960916c5ea95a5839e4dc17743e822525843f3553273f85ab1378d62375db11",
+ "scripts": {
+  "da2_p4mesh_trace.py": "e960916c5ea95a5839e4dc17743e822525843f3553273f85ab1378d62375db11",
+  "da2_p4.py": "c6047fc944a78a2432b1c37bf257e5fbc8bdc0fdef9089319354f47dbb60e3e6",
+  "da2_p6_eval.py": "146d1993de6164aab0bb0f98b0b05b5a1ee1a4c805f907586f552fff96a06f50",
+  "da2_p6_roi.py": "84e731545f41db46609e692b7db497c4313d690d56a732bc02efcb327e889917",
+  "da2_history.py": "e8a8700b453c0fcfe71f3509eea08a16b58a5718f97959d0499a9624f804e3c5",
+  "da2_history_review.py": "ebf8972689b06d11074741dec5f85b88b00bbe8e6204fb945b0c0b99125f6ee0",
+  "da2_p3.py": "e0cf66d478047858369f7ed4711e8945a410a810ebc0f848d0f287cefb7e23dd",
+  "da2_p3_capture.py": "ced331592235b4e5cbe160d0493de35f4e7bdb5abe391cdb13118ab3bd69a5f8",
+  "da2_sbs.py": "92a4ac1690f7510d2904fe48771028c7b8a33aea458e8d529b24f33f61eb3fef",
+  "da2_contour_eval.py": "92b9a40e6648caa46305994d842232d1bdbabed9b2bf6fb4ab01e919d920738c",
+  "da2_layers.py": "66cfbc1f0b3a7f60e08847cc42064802f7dd4958435ef77b0ac17e06e3b0da75"
+ },
+ "key": "road",
+ "label": "\u56de\u5f52 \u00b7 \u8f66\u67f1",
+ "frames": 25,
+ "crop": {
+  "x": 1416,
+  "y": 650,
+  "eye": 0,
+  "width": 480,
+  "height": 216,
+  "detail": [
+   59,
+   0,
+   1416,
+   650
+  ],
+  "detail_width": 180,
+  "detail_height": 110
+ },
+ "donor_touch_rule": "trace donor pixel in either adjacent crop row at same column",
+ "combined": {
+  "both_eyes": 2,
+  "modes": {
+   "steps": {
+    "stage_counts": {
+     "spatial": 716,
+     "stable": 837,
+     "p4": 837,
+     "clean": 937,
+     "p6": 529
+    },
+    "p6_same_location": {
+     "spatial": 361,
+     "stable": 473,
+     "p4": 473,
+     "clean": 447
+    },
+    "transitions": {
+     "spatial->stable": {
+      "added": 193,
+      "removed": 72
+     },
+     "stable->p4": {
+      "added": 0,
+      "removed": 0
+     },
+     "p4->clean": {
+      "added": 272,
+      "removed": 172
+     },
+     "clean->p6": {
+      "added": 82,
+      "removed": 490
+     }
+    },
+    "p6_earliest_stage": {
+     "spatial": 361,
+     "stable": 124,
+     "p4": 0,
+     "clean": 29,
+     "p6": 15
+    },
+    "p4_steps_touching_donor": 68
+   },
+   "extra": {
+    "stage_counts": {
+     "spatial": 142,
+     "stable": 204,
+     "p4": 201,
+     "clean": 340,
+     "p6": 57
+    },
+    "p6_same_location": {
+     "spatial": 18,
+     "stable": 42,
+     "p4": 42,
+     "clean": 47
+    },
+    "transitions": {
+     "spatial->stable": {
+      "added": 87,
+      "removed": 25
+     },
+     "stable->p4": {
+      "added": 0,
+      "removed": 3
+     },
+     "p4->clean": {
+      "added": 193,
+      "removed": 54
+     },
+     "clean->p6": {
+      "added": 10,
+      "removed": 293
+     }
+    },
+    "p6_earliest_stage": {
+     "spatial": 18,
+     "stable": 24,
+     "p4": 0,
+     "clean": 8,
+     "p6": 7
+    }
+   }
+  }
+ },
+ "detail": {
+  "frame": 59,
+  "eye": 0,
+  "x": 1416,
+  "y": 650,
+  "modes": {
+   "steps": {
+    "stage_counts": {
+     "spatial": 39,
+     "stable": 39,
+     "p4": 39,
+     "clean": 41,
+     "p6": 13
+    },
+    "p6_same_location": {
+     "spatial": 12,
+     "stable": 12,
+     "p4": 12,
+     "clean": 12
+    },
+    "transitions": {
+     "spatial->stable": {
+      "added": 0,
+      "removed": 0
+     },
+     "stable->p4": {
+      "added": 0,
+      "removed": 0
+     },
+     "p4->clean": {
+      "added": 9,
+      "removed": 7
+     },
+     "clean->p6": {
+      "added": 1,
+      "removed": 29
+     }
+    },
+    "p6_earliest_stage": {
+     "spatial": 12,
+     "stable": 0,
+     "p4": 0,
+     "clean": 1,
+     "p6": 0
+    },
+    "p4_steps_touching_donor": 23
+   },
+   "extra": {
+    "stage_counts": {
+     "spatial": 21,
+     "stable": 15,
+     "p4": 15,
+     "clean": 34,
+     "p6": 0
+    },
+    "p6_same_location": {
+     "spatial": 0,
+     "stable": 0,
+     "p4": 0,
+     "clean": 0
+    },
+    "transitions": {
+     "spatial->stable": {
+      "added": 0,
+      "removed": 6
+     },
+     "stable->p4": {
+      "added": 0,
+      "removed": 0
+     },
+     "p4->clean": {
+      "added": 22,
+      "removed": 3
+     },
+     "clean->p6": {
+      "added": 0,
+      "removed": 34
+     }
+    },
+    "p6_earliest_stage": {
+     "spatial": 0,
+     "stable": 0,
+     "p4": 0,
+     "clean": 0,
+     "p6": 0
+    }
+   }
+  }
+ },
+ "roi_verified": {
+  "path": "reports/road/roi.json",
+  "ok": true,
+  "stages": [
+   "p4",
+   "clean",
+   "p6"
+  ],
+  "modes": [
+   "steps",
+   "extra"
+  ]
+ }
+}

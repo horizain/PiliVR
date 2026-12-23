@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PiliVR · 历史背景恢复</title>
+<style>
+:root{color-scheme:dark;background:#0c131d;color:#e8eff7;--mint:#79dfcd;--dim:#a5b5c7;font:15px/1.55 system-ui,sans-serif}
+*{box-sizing:border-box}
+body{max-width:1540px;margin:auto;padding:24px clamp(14px,2.4vw,38px)}
+h1{font-size:clamp(24px,2.6vw,37px);letter-spacing:.01em;font-weight:640;margin:3px 0}
+p{margin:6px 0;color:var(--dim)}
+small{letter-spacing:.1em;color:var(--mint);font-weight:600}
+header,section,nav{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+nav{margin:18px 0 12px}
+section{margin:10px 0}
+button,select{background:#142030;border:1px solid #35485e;padding:7px 13px;border-radius:7px;font:inherit;color:inherit;cursor:pointer}
+button:hover,select:hover{border-color:#9cc1d9}
+button[aria-pressed=true],#play{background:var(--mint);color:#092724;border-color:transparent;font-weight:600}
+a{color:var(--mint);text-underline-offset:4px;margin-right:12px}
+select{padding-right:6px}
+label{display:flex;align-items:center;gap:5px}
+input{accent-color:var(--mint)}
+input[type=range]{min-width:110px;flex:1}
+#film{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;padding-top:4px}
+figure{margin:0;position:relative}
+figcaption{padding:6px 8px;font-size:clamp(12px,1.2vw,16px);color:#d7e5f6}
+figure:nth-child(3) figcaption{color:var(--mint)}
+canvas{display:block;width:100%;background:#05090d;cursor:crosshair;border-radius:4px;image-rendering:pixelated}
+figure:first-child:before,figure:first-child:after{position:absolute;z-index:2;left:6px;background:#080e19b8;padding:0 6px;border-radius:2px;font-size:12px;pointer-events:none}
+figure:first-child:before{content:"左";top:44px}
+figure:first-child:after{content:"右";top:calc(50% + 25px)}
+strong{color:#e0edff}
+#count{font-variant-numeric:tabular-nums}
+#play{min-width:78px}
+#note{min-height:1.5em}
+#metrics{overflow:auto;border-block:1px solid #28384a;margin:14px 0}
+table{border-collapse:collapse;width:100%;white-space:nowrap;font-variant-numeric:tabular-nums}
+th,td{text-align:right;font-weight:450;padding:9px 12px}
+th{font-size:13px;color:var(--dim)}
+td{border-top:1px solid #263343}
+th:first-child,td:first-child{text-align:left}
+tbody tr:last-child{color:var(--mint);background:#102426}
+#caption{border-left:3px solid var(--mint);padding-left:11px}
+#dot{color:#ffa661}
+#other{color:#55d3e8}
+@media(max-width:660px){body{font-size:13px;padding:14px 9px}button,select{padding:6px 7px}#film{gap:3px}figcaption{padding:5px 1px}figure:first-child:before,figure:first-child:after{display:none}}
+</style>
+<small>PILIVR　/　E4 518 × 294　/　P2</small>
+<h1>人物移动时，背景跟着动了吗？</h1>
+<p id="caption">上排左眼，下排右眼。三列同帧，点击任意位置可同步放大。默认停在跨帧取色最多的一帧。</p>
+<nav id="tabs"></nav>
+<header>
+<select id="method" aria-label="对照组">
+<option value="texture">对照当前帧补边</option>
+<option value="projection">对照 ParallaxRT 投影</option>
+<option value="ahead">允许前看 3 帧</option>
+</select>
+<button id="zoom">放大 2×</button>
+<label><input id="mask" type="checkbox">标出右列处理区</label>
+<span id="dot">● 跨帧取色</span><span id="other">● 当前帧重投影</span>
+</header>
+<div id="film">
+<figure><figcaption>E4 518 原版</figcaption><canvas width="480" height="432"></canvas></figure>
+<figure><figcaption id="middle">仅当前帧补边</figcaption><canvas width="480" height="432"></canvas></figure>
+<figure><figcaption id="right">P2 历史恢复</figcaption><canvas width="480" height="432"></canvas></figure>
+</div>
+<section>
+<button id="play">播放</button><button id="back" aria-label="上一帧">←</button><button id="next" aria-label="下一帧">→</button>
+<input id="scrub" type="range" min="0" max="1" step="1" aria-label="片段帧号">
+<output id="count"></output>
+<select id="rate" aria-label="播放速度"><option value="5">0.2× 慢放</option><option value="12.5">0.5× 慢放</option><option value="25">原速</option></select>
+<button id="focus">定位示例</button>
+</section>
+<p id="note" aria-live="polite"></p>
+<p id="desc"></p>
+<div id="metrics"><table>
+<thead><tr><th>全幅取样</th><th>背景间距误差 px</th><th>静态背景帧差</th><th>露出区颜色误差</th><th>旧前景残留率</th></tr></thead>
+<tbody id="rows"></tbody>
+</table></div>
+<p id="evidence"></p>
+<p>间距误差用两处纹理的距离变化衡量拉伸。帧差和颜色误差以 8 位色阶计，露出区仅用渲染未读取的两帧近似复核。残留率统计当前颜色更接近上一帧前景的位置。均为局部代理指标，数值越低越好。无有效样本时显示横线。</p>
+<nav>
+<a id="compare">五倍慢放</a><a id="probe">投影对照慢放</a><a id="later">前看对照慢放</a>
+<a id="original">原版全幅 SBS</a><a id="candidate">P2 全幅 SBS</a><a id="png">对比截图</a>
+</nav>
+<p>本页使用编码前的无损裁切。按跨帧取色面积选择固定区域，多人前看组保留原先的手臂位置。原速视频每眼 1920×1080，25 fps。页面播放受解码速度影响，可用左右方向键逐帧检查。</p>
+<script>
+const clips=/*REPORT*/{};
+const el=id=>document.getElementById(id);
+const screens=Array.from(document.querySelectorAll("canvas"));
+const width=480,height=216;
+let key="",clip=null,index=0,images=[],timer=null,scale=1,cx=240,cy=108;
+const ahead=()=>el("method").value==="ahead";
+const series=()=>ahead()?clip.ahead:clip;
+function paint(){
+  const image=images[index];
+  if(!image || !image.complete || !image.naturalWidth) return;
+  const columns=[0,el("method").value==="projection"?3:1,2];
+  const w=width/scale,h=height/scale;
+  const x=Math.max(0,Math.min(width-w,cx-w/2)),y=Math.max(0,Math.min(height-h,cy-h/2));
+  screens.forEach((canvas,i)=>{
+    const ctx=canvas.getContext("2d");
+    ctx.imageSmoothingEnabled=false;
+    for(let eye=0;eye<2;eye++){
+      function layer(j){
+        ctx.drawImage(image,j*width+x,eye*height+y,w,h,0,eye*height,width,height);
+      }
+      layer(columns[i]);
+      if(i===2 && el("mask").checked) layer(clip.projection&&!ahead()?4:3);
+    }
+  });
+  el("count").textContent="第 "+(clip.start+index)+" 帧";
+  const amount=series().crop[index];
+  el("note").textContent="本帧裁切区有 "+amount.toLocaleString()+" 个像素使用了"+(ahead()?"后续帧":"历史")+"纹理。"+(amount?"":"此处对比可检查回退效果。");
+}
+function seek(i){
+  index=Math.max(0,Math.min(clip.crop.length-1,i));
+  el("scrub").value=index;
+  paint();
+}
+function stop(){
+  clearInterval(timer);timer=null;
+  el("play").textContent="播放";
+}
+function toggle(){
+  if(timer){stop();return;}
+  el("play").textContent="暂停";
+  timer=setInterval(()=>{
+    const k=(index+1)%images.length;
+    if(images[k].naturalWidth) seek(k);
+  },1000/Number(el("rate").value));
+}
+function zoom(n){
+  scale=n;el("zoom").textContent=n===1?"放大 2×":n===2?"放大 4×":"还原 1×";paint();
+}
+function table(){
+  const pr=el("method").value==="projection";
+  const title=ahead()?"P2 历史恢复":pr?"ParallaxRT 投影":"仅当前帧补边";
+  el("middle").textContent=title;
+  el("right").textContent=ahead()?"P2 ＋ 前看 3 帧":"P2 历史恢复";
+  el("desc").textContent=ahead()?"仅在历史帧无法恢复的位置检查后续 3 帧。叠色只标新增区域。按 25 fps 需要提前取得 120 ms 的画面。这是离线可见性实验，未运行 Stereo3DStudio。":pr?
+    "对照使用 ParallaxRT 的 CPU 正向投影和补洞，统一到 PiliVR 的 E4 深度、视差曲线和汇聚点。仅比较投影阶段，未运行完整应用。":
+    "中、右两列使用相同的处理区域和几何位置。中列用当前背景边缘填空，右列借用两次观测都支持的历史背景。";
+  el("rows").replaceChildren();
+  const rows=ahead()?[["E4 518",clip.ahead.results["518"]],[title,clip.ahead.results.history],["P2 ＋ 前看",clip.ahead.results.ahead]]:
+    [["E4 518",clip.stats["518"]],[title,pr?clip.probe.projection:clip.stats.extend],["P2",clip.stats.history]];
+  for(const [label,r] of rows){
+    const row=el("rows").insertRow();
+    row.insertCell().textContent=label;
+    for(const metric of ["stretch_px","static_delta","hidden_mae","trail_pct"]){
+      const v=r[metric];
+      row.insertCell().textContent=v==null?"—":v.toFixed(3)+(metric==="trail_pct"?"%":"");
+    }
+  }
+  paint();
+}
+function show(id){
+  stop();key=id;clip=clips[id];
+  el("scrub").max=clip.crop.length-1;
+  el("method").options[1].disabled=!clip.projection;
+  el("method").options[2].disabled=!clip.ahead;
+  if(el("method").selectedOptions[0].disabled) el("method").value="texture";
+  index=series().focus;
+  el("probe").hidden=!clip.projection;
+  el("later").hidden=!clip.ahead;
+  for(const b of el("tabs").children) b.setAttribute("aria-pressed",b.dataset.id===id);
+  for(const [item,suffix] of Object.entries({compare:"compare.mp4",probe:"projection.mp4",later:"ahead.mp4",original:"518-sbs.mp4",candidate:"history-sbs.mp4",png:"compare.png"})){
+    el(item).href=id+"-"+suffix;
+  }
+  const c=clip.counts;
+  el("evidence").textContent=c.frames+" 帧合计，"+c.accepted.toLocaleString()+" / "+c.rows.toLocaleString()+" 个候选边界行使用历史恢复（"+(100*c.accepted/c.rows).toFixed(2)+"%）。露出区颜色误差可复核 "+(clip.n.hidden_mae||0).toLocaleString()+" 个样本。";
+  if(ahead()) el("evidence").textContent="共 "+c.rows.toLocaleString()+" 个候选边界行，历史恢复覆盖 "+c.accepted.toLocaleString()+" 个，前看新增 "+clip.ahead.counts.extra.toLocaleString()+" 个。前看组不使用旧帧估计露出区颜色误差。";
+  el("note").textContent="正在载入无损帧…";
+  screens.forEach(s=>s.getContext("2d").clearRect(0,0,width,height*2));
+  images=clip.crop.map((_,i)=>{
+    const im=new Image();
+    im.onload=()=>{if(id===key && i===index) paint()};
+    im.onerror=()=>{if(id===key){stop();el("note").textContent="找不到无损帧，请先解压整个目录。"}};
+    im.src=id+(ahead()?"-ahead/":"/")+String(i).padStart(3,"0")+".webp";
+    return im;
+  });
+  cx=240;cy=108;zoom(1);table();seek(index);
+}
+for(const [id,c] of Object.entries(clips)){
+  const button=document.createElement("button");button.textContent=c.label;button.dataset.id=id;
+  button.onclick=()=>show(id);el("tabs").append(button);
+}
+screens.forEach(canvas=>canvas.onclick=event=>{
+  const r=canvas.getBoundingClientRect();
+  const dx=(event.clientX-r.left)*width/r.width;
+  const dy=((event.clientY-r.top)*height*2/r.height)%height;
+  const w=width/scale,h=height/scale;
+  cx=Math.max(0,Math.min(width-w,cx-w/2))+dx/scale;
+  cy=Math.max(0,Math.min(height-h,cy-h/2))+dy/scale;
+  zoom(Math.min(4,scale*2));
+});
+el("zoom").onclick=()=>zoom(scale===4?1:scale*2);
+el("mask").onchange=paint;el("method").onchange=()=>show(key);
+el("play").onclick=toggle;
+el("rate").onchange=()=>{if(timer){stop();toggle()}};
+el("scrub").oninput=()=>{stop();seek(Number(el("scrub").value))};
+el("focus").onclick=()=>{stop();seek(series().focus)};
+el("next").onclick=()=>{stop();seek(index+1)};
+el("back").onclick=()=>{stop();seek(index-1)};
+document.addEventListener("keydown",event=>{
+  if(event.target.matches("input,select")) return;
+  if(event.key==="ArrowLeft" || event.key==="ArrowRight"){
+    event.preventDefault();stop();seek(index+(event.key==="ArrowRight"?1:-1));
+  }
+});
+show(Object.keys(clips)[0]);
+</script>
+</html>

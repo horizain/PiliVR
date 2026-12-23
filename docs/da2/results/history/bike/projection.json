@@ -1,0 +1,65 @@
+{
+  "revision": "c04fe7b3715432bc1f92ccd5c805c847fc89bf80",
+  "context": "74da88dde1e9a131c48303852b6dea7377bd37f3031c09e993200b823f2166d7",
+  "hashes": [
+    "573d15b558e392544d876b7b6939f297cf5c172236fc65b416493550d08c7686",
+    "4d46ac5c7b931a12277078dd6863541cbc00ab26e30722913b36326b3c071ef8",
+    "7d43eae440d15e597cf428c1d40acdd3e4263234b0fb8f1b37d8d52344ccd329",
+    "eb0339fa3d7895c8a9018b49bb56de55cb8f1327a83d81d5bdb4a258d8427fbe",
+    "836fce358d1c8bc2b9c8dffb3a47a187ca9d7efa026ea416c2709dd30f55f4ed",
+    "99bc965519217baaa48db8ec558c2abadba3b49c9f9923aa452f1fe8cf80e68b",
+    "b5aab92752272c4d396932c1ca8245aebeb99cbc3bffda2e83c8ace50539c5fa",
+    "b675fd3b3ac87e45cc3bc4555c9bb9dc00d752848e935dbf11cfd32611d0db72",
+    "671f9988bf322f763f98c9a4a8541ff5d074b8ab4e0220bd670e35e95032646d",
+    "2ffecb81eeaef1133a6385b14282fd3e0347162d143f79c00a8c72e3e153d851",
+    "25be495b21a688edb4d93a57d19a3a1bfa3eac88ebc99da1855a58aca755b70a",
+    "28ca1d55416ad35c66465c030370418c30f616c5abaceae94c1b80355f28ba6c",
+    "22c4edff8d8a5e8efa7c6b60ff32c32081ad98c81d148c3af6f6c5e59ef5bcef",
+    "d860a884efbca168ac4f9b9a3543228641bdb30fb2ca425fa66d070aea018a67",
+    "c6febe1343e04b94920eebbee4677b96a089830e59ca18f0a8c773d17cab0591",
+    "e850afa912a0c34815c611f85a32804bd2103efe10dd539a49ec8693aa73cb18"
+  ],
+  "script": "f0391c09e6aca3512ddfb0f08db912d425bb26b1f1ab9c8e28d776c1b678ae89",
+  "samples": {
+    "stretch_px": 6853,
+    "static_delta": 68114,
+    "visible_mae": 732914,
+    "trail_pct": 174756,
+    "hidden_mae": 847
+  },
+  "results": {
+    "518": {
+      "rgb_n": 47,
+      "pairs": 39,
+      "rgb_width": 13.111448933837641,
+      "jump": 4.476254585214581,
+      "stretch_px": 2.55727418648767,
+      "static_delta": 2.8569554974724993,
+      "visible_mae": 4.080308896163693,
+      "trail_pct": 0.3341802284327863,
+      "hidden_mae": 22.232793514487405
+    },
+    "history": {
+      "rgb_n": 47,
+      "pairs": 39,
+      "rgb_width": 13.111448933837641,
+      "jump": 4.485278844138377,
+      "stretch_px": 2.5343645118926017,
+      "static_delta": 2.778841355607427,
+      "visible_mae": 4.055003990456532,
+      "trail_pct": 0.3341802284327863,
+      "hidden_mae": 19.551521070075754
+    },
+    "projection": {
+      "rgb_n": 47,
+      "pairs": 39,
+      "rgb_width": 10.507241957355602,
+      "jump": 6.836843952579891,
+      "stretch_px": 1.9484897125346563,
+      "static_delta": 2.358785761472192,
+      "visible_mae": 2.347227459888143,
+      "trail_pct": 0.0886950948751402,
+      "hidden_mae": 22.499761720287285
+    }
+  }
+}
