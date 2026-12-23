@@ -15,6 +15,7 @@
     <application android:allowBackup="false" android:extractNativeLibs="true" android:usesCleartextTraffic="false"
         android:label="PiliVR 3D" android:icon="@drawable/ic_player"
         android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
+        <uses-native-library android:name="libcdsprpc.so" android:required="false" />
         <meta-data android:name="pvr.app.type" android:value="vr" />
         <meta-data android:name="com.picovr.type" android:value="vr" />
         <activity android:name=".MainActivity" android:launchMode="singleTask"

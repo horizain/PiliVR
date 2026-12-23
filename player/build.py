@@ -8,7 +8,7 @@ import zipfile
 import os
 import shutil
 from prepare import MODULES,module_path
-from model_assets import e4_context
+from model_assets import e4_context,e4_trial_context,E4_TILE_HASHES
 
 ROOT=Path(__file__).resolve().parent
 BENCH=ROOT.parent/"bench"
@@ -26,6 +26,8 @@ VLC=T/"vlc"
 BUILD=ROOT/"build"
 APK=ROOT/"PiliVR-3D.apk"
 TEST=False
+RAW_ONLY=False
+TRIAL=None
 # E4 uses the original compiled graph names, including the a16 suffix.
 DA2="a16"
 E7=False
@@ -54,6 +56,7 @@ def native():
     out=BUILD/"libpilivr.so"
     run(NDK/"clang++.exe","--target=aarch64-linux-android29","-std=c++17","-O3",
         "-DPILI_TEST="+str(int(TEST)),
+        *(["-DPILI_QNN_RAW_ONLY=1"] if RAW_ONLY else []),
         *(["-DPILI_DA2_E8=1"] if E8 else []),
         *(["-DPILI_DA2_E7=1"] if E7 else []),
         *(['-DPILI_DA2_VARIANT="'+DA2+'"'] if DA2 else []),
@@ -86,6 +89,22 @@ def javac(tmp):
     return tmp/"classes.dex"
 
 def demo():
+    if TRIAL:
+        path=BUILD/"PiliVR-1080p30.mp4"
+        if not path.is_file():
+            import imageio_ffmpeg
+            src=BUILD/"demo-clock.mp4"
+            if not src.is_file():
+                raise FileNotFoundError("Build the regular E4 demo first")
+            with tempfile.TemporaryDirectory(dir=BUILD) as tmp:
+                out=Path(tmp)/path.name
+                run(imageio_ffmpeg.get_ffmpeg_exe(),"-v","error","-stream_loop","2","-i",src,
+                    "-f","lavfi","-i","anullsrc=r=48000:cl=stereo","-map","0:v:0","-map","1:a:0",
+                    "-vf","settb=1/30,setpts=N","-r","30","-fps_mode","cfr","-t","30",
+                    "-c:v","libx264","-preset","veryfast","-crf","18","-maxrate","25M","-bufsize","30M",
+                    "-g","60","-pix_fmt","yuv420p","-c:a","aac","-b:a","48k","-movflags","+faststart",out)
+                out.replace(path)
+        return path
     demo=BUILD/"demo-clock.mp4"
     if demo.exists():
         return demo
@@ -141,7 +160,10 @@ def build(tmp):
         if DA2:
             for w in (448,518):
                 graph=f"da2_{w}_{DA2}"
-                binary=e4_context(w) if DA2=="a16" else DA2_DIR/graph/f"{graph}_htp_v69.bin"
+                if TRIAL in E4_TILE_HASHES and w==518:
+                    binary=e4_trial_context(TRIAL)
+                else:
+                    binary=e4_context(w) if DA2=="a16" else DA2_DIR/graph/f"{graph}_htp_v69.bin"
                 z.write(binary,"assets/qnn/"+binary.name,zipfile.ZIP_STORED)
         else:
             weights=[CACHE/f"zip_{w}.ncnn.bin" for w in WIDTHS]
@@ -173,15 +195,25 @@ if __name__=="__main__":
     BUILD.mkdir(exist_ok=True)
     args=argparse.ArgumentParser()
     args.add_argument("--native",action="store_true")
+    args.add_argument("--qnn-raw",action="store_true",help="Disable RPC buffer registration for A/B tests")
     args.add_argument("--java",action="store_true")
     args.add_argument("--test",action="store_true",help="separate build for on-headset playback checks")
     variants=args.add_mutually_exclusive_group()
+    variants.add_argument("--e4-trial",choices=["raw","shared",*E4_TILE_HASHES],
+                          help="Isolated 30 fps demo with pinned E4 448 and selected 518 context")
     variants.add_argument("--da2", choices=["e4","u8","mp","qat","a16","e5","e6","e7","e8"], help="Default E4 (a16) 448/518 QNN contexts (e7 uses E6 weights, e8 adds motion to E4)")
     variants.add_argument("--model",choices=["stock","edge01","dance160","final_temporal"],help="Opt into the legacy model set")
     opts=args.parse_args()
+    TRIAL=opts.e4_trial
+    if TRIAL and opts.qnn_raw:
+        args.error("--e4-trial already specifies the I/O path")
+    RAW_ONLY=opts.qnn_raw or TRIAL=="raw"
     if opts.test:
         TEST=True
         APK=BUILD/"test.apk"
+    if TRIAL:
+        suffix="-test" if TEST else ""
+        APK=BUILD/f"PiliVR-518-{TRIAL}-30fps{suffix}.apk"
     E8=opts.da2=="e8"
     E7=opts.da2=="e7"
     if opts.model:
@@ -200,7 +232,7 @@ if __name__=="__main__":
         elif opts.java: javac(Path(d))
         else:
             build(Path(d))
-            if TEST and DA2:
+            if TEST and DA2 and not TRIAL:
                 label="e8" if E8 else "e7" if E7 else "e4" if DA2=="a16" else DA2
                 shutil.copyfile(APK,BUILD/f"DA2-{label}-stageB.apk")
 

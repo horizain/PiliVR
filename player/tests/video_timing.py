@@ -2,9 +2,11 @@
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from collect import timing_summary
+import collect
 from verify import video_windows
 
 
@@ -66,6 +68,28 @@ class VideoTiming(unittest.TestCase):
         self.assertEqual(report["trackFps"],[29.97])
         self.assertEqual(report["signalFps"],[29.9])
         self.assertEqual((report["misses"],report["waits"],report["prefetched"]),(0,24,11))
+
+    def test_htp_samples(self):
+        line="HTP_PROFILE width=518 accelMs=28.1 npuMs=27.0 waitMs=1.1 hostRpcMs=29.0 dspRpcMs=-1.0 vtcmMs=0.0 powerMs=-1.0"
+        call="QNN_TIMING width=518 packMs=0.2 executeMs=29.7 totalMs=30.0 shared="
+        report=timing_summary("\n".join([line,self.window,call+"1",line,call+"0",
+            line.replace("518","448"),self.window,line]),518)
+        self.assertEqual(report["io_samples"],{"shared":1,"raw":1})
+        self.assertEqual(report["stage_samples"]["npuMs"],1)
+        self.assertEqual(report["stage_samples"]["executeMs"],2)
+        self.assertEqual(report["hostRpcMs"]["p95"],29.0)
+        self.assertEqual(report["waitMs"]["p50"],1.1)
+        self.assertEqual(report["vtcmMs"]["p95"],0)
+        self.assertNotIn("dspRpcMs",report)
+        self.assertNotIn("powerMs",report)
+
+    def test_trial_uses_fixed_demo_without_gestures(self):
+        with patch.object(sys,"argv",["collect.py","--e4-trial","heads2"]), \
+             patch.object(collect,"packaged_widths",return_value=(448,518)), \
+             patch.object(collect,"checked_apk") as check, patch.object(collect,"run") as run:
+            collect.main()
+        check.assert_called_once_with(collect.BUILD/"PiliVR-518-heads2-30fps-test.apk")
+        run.assert_called_once_with("30fps","sustain",eye=2400,width=518,variant="518-heads2")
 
     def test_unavailable(self):
         report = timing_summary(self.window + "\n" + self.window, 518)

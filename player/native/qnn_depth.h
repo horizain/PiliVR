@@ -25,6 +25,8 @@
 #include "HTP/QnnHtpDevice.h"
 #include "HTP/QnnHtpPerfInfrastructure.h"
 #include "qnn_io_pack.h"
+#include "qnn_shared_io.h"
+#include "qnn_profile.h"
 
 namespace pilivr_qnn {
 
@@ -206,7 +208,6 @@ public:
         }
         if (isRawByteU8Quant(isUint8, isUfixed8, inScale, inOffset)) {
             inPackMode_ = InputPackMode::RawByteU8;
-            inU8_.resize(inElems);
         } else if (isUfixed8) {
             inPackMode_ = InputPackMode::QuantizedU8;
             inU8_.resize(inElems);
@@ -244,6 +245,16 @@ public:
             return;
         }
 
+#if !defined(PILI_QNN_RAW_ONLY)
+        if (fusedRgb) {
+            Qnn_Tensor_t input = QNN_TENSOR_INIT, output = QNN_TENSOR_INIT;
+            fillTensorDesc(input, inMeta_);
+            fillTensorDesc(output, outMeta_);
+            if (!shared_.open(*api_, context_, input, output, outElems))
+                PILIVR_QNN_LOGI("QNN rpcmem unavailable, using RAW");
+        }
+#endif
+        if (!shared_.active()) prepareRawBuffers();
         ok_ = true;
         PILIVR_QNN_LOGI("QNN HTP V69 ready: %dx%d graph=%s in(id=%u,dt=0x%x,scale=%.5f,off=%d,raw=%d) out(id=%u,dt=0x%x) (%.2f MB)",
                         w_, h_, graphName.c_str(),
@@ -254,6 +265,8 @@ public:
     }
 
     ~QnnDepth() {
+        profile_.close();
+        shared_.reset();
         if (perfInfra_ && hasPowerConfig_ && perfInfra_->destroyPowerConfigId) {
             perfInfra_->destroyPowerConfigId(powerConfigId_);
         }
@@ -270,82 +283,127 @@ public:
     double executeMs() const { return executeMs_; }
     double callMs() const { return callMs_; }
 
-    bool infer(const uint8_t* rgba, float* outDepth) {
+    const HtpSample& htpSample() const { return profile_.latest; }
+    bool sharedIo() const { return shared_.active(); }
+
+    // Borrowed until the next call. Zip normalizes synchronously on this thread.
+    const float* infer(const uint8_t* rgba, bool inspect) {
         executeMs_=callMs_=-1.;
-        if (!ok_ || !rgba || !outDepth) return false;
+        if (!ok_ || !rgba) return nullptr;
         const size_t n = size_t(w_) * h_;
 
         using Timer = std::chrono::steady_clock;
+#if PILI_TEST
+        inspect = true;
+#endif
+        auto sample = profile_.begin(*api_, backend_, inspect);
         const auto start = Timer::now();
         Qnn_Tensor_t inT = QNN_TENSOR_INIT;
         fillTensorDesc(inT, inMeta_);
+        Qnn_Tensor_t outT = QNN_TENSOR_INIT;
+        fillTensorDesc(outT, outMeta_);
+        if (shared_.active()) {
+            packRgb(rgba, shared_.input(), n, layout_);
+            shared_.bind(inT, outT);
+        } else {
+            packRaw(rgba, n, inT, outT);
+        }
+
+        const auto packed = Timer::now();
+        auto executionStart = packed;
+        auto err = api_->graphExecute(graph_, &inT, 1, &outT, 1, sample, nullptr);
+        if (err != QNN_SUCCESS && sample) {
+            // Diagnostics must not force a switch away from shared I/O.
+            PILIVR_QNN_LOGI("QNN sampled execute failed (%lu), retrying without profiling", (unsigned long)err);
+            sample=nullptr;
+            executionStart = Timer::now();
+            err = api_->graphExecute(graph_, &inT, 1, &outT, 1, nullptr, nullptr);
+            if (err == QNN_SUCCESS || !shared_.active()) profile_.close();
+        }
+        if (err != QNN_SUCCESS && shared_.active()) {
+            // Some drivers register the buffers but reject MEMHANDLE at execute.
+            // Same frame, same context. Don't repeatedly try the unsupported path.
+            PILIVR_QNN_LOGI("QNN shared execute failed (%lu), retrying RAW", (unsigned long)err);
+            shared_.reset();
+            prepareRawBuffers();
+            fillTensorDesc(inT, inMeta_);
+            fillTensorDesc(outT, outMeta_);
+            packRaw(rgba, n, inT, outT);
+            executionStart = Timer::now();
+            err = api_->graphExecute(graph_, &inT, 1, &outT, 1, nullptr, nullptr);
+        }
+        const auto end = Timer::now();
+        using Ms = std::chrono::duration<double, std::milli>;
+        if (err != QNN_SUCCESS) {
+            PILIVR_QNN_LOGE("QNN graphExecute failed: %lu", (unsigned long)err);
+            return nullptr;
+        }
+        // Wall time for the successful call only. totalMs also includes retries
+        // and sampled profile reads, which should not be attributed to the NPU.
+        executeMs_=Ms(end-executionStart).count();
+        if (sample && !profile_.collect()) profile_.close();
+        callMs_=Ms(Timer::now()-start).count();
+#if PILI_TEST
+        PILIVR_QNN_LOGI("QNN_TIMING width=%d packMs=%.4f executeMs=%.4f totalMs=%.4f shared=%d",
+                        w_, Ms(packed-start).count(), executeMs_, callMs_, int(sharedIo()));
+        if (sample) {
+            const auto& s=profile_.latest;
+            PILIVR_QNN_LOGI("HTP_PROFILE width=%d accelMs=%.4f npuMs=%.4f waitMs=%.4f hostRpcMs=%.4f dspRpcMs=%.4f vtcmMs=%.4f powerMs=%.4f",
+                            w_, s.accelMs, s.npuMs, s.waitMs(), s.hostRpcMs, s.dspRpcMs, s.vtcmMs, s.powerMs);
+        }
+#endif
+
+        if (shared_.active()) return shared_.output();
+        float* outDepth = outF32_.data();
+        if (outMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_8) {
+            if (outMeta_.quant.quantizationEncoding != QNN_QUANTIZATION_ENCODING_SCALE_OFFSET) return nullptr;
+            dequantizeU8(outU8_.data(), outDepth, n,
+                         outMeta_.quant.scaleOffsetEncoding.scale,
+                         outMeta_.quant.scaleOffsetEncoding.offset);
+        } else if (outMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_16) {
+            if (outMeta_.quant.quantizationEncoding != QNN_QUANTIZATION_ENCODING_SCALE_OFFSET) return nullptr;
+            dequantizeU16(outU16_.data(), outDepth, n,
+                          outMeta_.quant.scaleOffsetEncoding.scale,
+                          outMeta_.quant.scaleOffsetEncoding.offset);
+        }
+        return outDepth;
+    }
+
+private:
+    void prepareRawBuffers() {
+        if (inPackMode_ == InputPackMode::RawByteU8) inU8_.resize(inMeta_.elemCount());
+        outF32_.resize(outMeta_.elemCount());
+    }
+
+    template<typename T>
+    static void bindRaw(Qnn_Tensor_t& tensor, std::vector<T>& storage) {
+        auto& buf = tensor.version == QNN_TENSOR_VERSION_2 ? tensor.v2.clientBuf : tensor.v1.clientBuf;
+        buf.data = storage.data();
+        buf.dataSize = uint32_t(storage.size()*sizeof(T));
+    }
+
+    void packRaw(const uint8_t* rgba, size_t n, Qnn_Tensor_t& inT, Qnn_Tensor_t& outT) {
         if (inPackMode_ == InputPackMode::RawByteU8) {
             if (layout_ != RgbLayout::Invalid)
                 packRgb(rgba, inU8_.data(), n, layout_);
             else
                 packRgbaToRawRgbU8(rgba, inU8_.data(), n);
-            if (inT.version == QNN_TENSOR_VERSION_2) { inT.v2.clientBuf.data = inU8_.data(); inT.v2.clientBuf.dataSize = (uint32_t)inU8_.size(); }
-            else { inT.v1.clientBuf.data = inU8_.data(); inT.v1.clientBuf.dataSize = (uint32_t)inU8_.size(); }
+            bindRaw(inT, inU8_);
         } else if (inPackMode_ == InputPackMode::QuantizedU8) {
             packRgbaWithU8Lut(rgba, inU8_.data(), n, inU8Lut_);
-            if (inT.version == QNN_TENSOR_VERSION_2) { inT.v2.clientBuf.data = inU8_.data(); inT.v2.clientBuf.dataSize = (uint32_t)inU8_.size(); }
-            else { inT.v1.clientBuf.data = inU8_.data(); inT.v1.clientBuf.dataSize = (uint32_t)inU8_.size(); }
+            bindRaw(inT, inU8_);
         } else if (inPackMode_ == InputPackMode::QuantizedU16) {
             packRgbaWithU16Lut(rgba, inU16_.data(), n, inU16Lut_);
-            const uint32_t bytes = (uint32_t)(inU16_.size() * sizeof(uint16_t));
-            if (inT.version == QNN_TENSOR_VERSION_2) { inT.v2.clientBuf.data = inU16_.data(); inT.v2.clientBuf.dataSize = bytes; }
-            else { inT.v1.clientBuf.data = inU16_.data(); inT.v1.clientBuf.dataSize = bytes; }
+            bindRaw(inT, inU16_);
         } else {
             packRgbaWithF32Lut(rgba, inF32_.data(), n, inF32Lut_);
-            const uint32_t bytes = (uint32_t)(inF32_.size() * sizeof(float));
-            if (inT.version == QNN_TENSOR_VERSION_2) { inT.v2.clientBuf.data = inF32_.data(); inT.v2.clientBuf.dataSize = bytes; }
-            else { inT.v1.clientBuf.data = inF32_.data(); inT.v1.clientBuf.dataSize = bytes; }
+            bindRaw(inT, inF32_);
         }
-
-        Qnn_Tensor_t outT = QNN_TENSOR_INIT;
-        fillTensorDesc(outT, outMeta_);
-        if (outMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_8) {
-            if (outT.version == QNN_TENSOR_VERSION_2) { outT.v2.clientBuf.data = outU8_.data(); outT.v2.clientBuf.dataSize = (uint32_t)outU8_.size(); }
-            else { outT.v1.clientBuf.data = outU8_.data(); outT.v1.clientBuf.dataSize = (uint32_t)outU8_.size(); }
-        } else if (outMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_16) {
-            const uint32_t bytes = (uint32_t)(outU16_.size() * sizeof(uint16_t));
-            if (outT.version == QNN_TENSOR_VERSION_2) { outT.v2.clientBuf.data = outU16_.data(); outT.v2.clientBuf.dataSize = bytes; }
-            else { outT.v1.clientBuf.data = outU16_.data(); outT.v1.clientBuf.dataSize = bytes; }
-        } else {
-            if (outT.version == QNN_TENSOR_VERSION_2) { outT.v2.clientBuf.data = outDepth; outT.v2.clientBuf.dataSize = (uint32_t)(n * sizeof(float)); }
-            else { outT.v1.clientBuf.data = outDepth; outT.v1.clientBuf.dataSize = (uint32_t)(n * sizeof(float)); }
-        }
-
-        const auto packed = Timer::now();
-        auto err = api_->graphExecute(graph_, &inT, 1, &outT, 1, nullptr, nullptr);
-        const auto end = Timer::now();
-        using Ms = std::chrono::duration<double, std::milli>;
-        if (err != QNN_SUCCESS) {
-            PILIVR_QNN_LOGE("QNN graphExecute failed: %lu", (unsigned long)err);
-            return false;
-        }
-        executeMs_=Ms(end-packed).count();
-        callMs_=Ms(end-start).count();
-#if PILI_TEST
-        PILIVR_QNN_LOGI("QNN_TIMING width=%d packMs=%.4f executeMs=%.4f totalMs=%.4f",
-                        w_, Ms(packed-start).count(), executeMs_, callMs_);
-#endif
-
-        if (outMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_8) {
-            if (outMeta_.quant.quantizationEncoding != QNN_QUANTIZATION_ENCODING_SCALE_OFFSET) return false;
-            dequantizeU8(outU8_.data(), outDepth, n,
-                         outMeta_.quant.scaleOffsetEncoding.scale,
-                         outMeta_.quant.scaleOffsetEncoding.offset);
-        } else if (outMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_16) {
-            if (outMeta_.quant.quantizationEncoding != QNN_QUANTIZATION_ENCODING_SCALE_OFFSET) return false;
-            dequantizeU16(outU16_.data(), outDepth, n,
-                          outMeta_.quant.scaleOffsetEncoding.scale,
-                          outMeta_.quant.scaleOffsetEncoding.offset);
-        }
-        return true;
+        if (outMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_8) bindRaw(outT, outU8_);
+        else if (outMeta_.dataType == QNN_DATATYPE_UFIXED_POINT_16) bindRaw(outT, outU16_);
+        else bindRaw(outT, outF32_);
     }
 
-private:
     static void fillTensorDesc(Qnn_Tensor_t& t, TensorMeta& m) {
         t.version = m.version;
         if (m.version == QNN_TENSOR_VERSION_2) {
@@ -510,7 +568,9 @@ private:
     TensorMeta inMeta_, outMeta_;
     std::vector<uint8_t> inU8_, outU8_;
     std::vector<uint16_t> inU16_, outU16_;
-    std::vector<float> inF32_;
+    std::vector<float> inF32_, outF32_;
+    SharedIo shared_;
+    HtpProfile profile_;
     void* htpLib_ = nullptr;
     const QNN_INTERFACE_VER_TYPE* api_ = nullptr;
     Qnn_LogHandle_t log_ = nullptr;

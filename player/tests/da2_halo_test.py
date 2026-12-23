@@ -1,5 +1,6 @@
 """GLES regression on cached, uncaptioned E4 clips. See docs/DA2_SBS.md."""
 import argparse
+import csv
 import json
 from pathlib import Path
 import sys
@@ -32,13 +33,35 @@ def inspect(rgb, pixels, audit):
     return int(nonlocal_rgb.sum()), float(p95-p5)
 
 
-def replay(gl, work):
+def candidate_depths(candidate, meta):
+    """Keep the hard E4 fingerprint check when replaying an alternate 518 graph."""
+    from model_assets import E4_TILE_HASHES
+    info = json.loads((candidate/"summary.json").read_text())
+    if (meta["width"] != 518 or info["baseline_sha256"] != meta["context"]
+            or info["context_sha256"] != E4_TILE_HASHES[info["plan"]]
+            or info["frames"] != info["exact"]):
+        raise ValueError("Expected a verified 518 attention comparison")
+    with (candidate/"frames.csv").open() as f:
+        rows = list(csv.DictReader(f))
+    walk = [(i, r) for i, r in enumerate(rows) if r["scene"] == "walk"]
+    if len(rows) != info["frames"] or len(walk) != len(meta["frames"]):
+        raise ValueError("Need the complete walk sequence")
+    paths = []
+    for (i, r), frame in zip(walk, meta["frames"]):
+        if r["rgb_sha256"] != frame["input"] or r["candidate_sha256"] != frame["depth"]:
+            raise ValueError("Mismatched walk frame")
+        paths.append(candidate/f"output/Result_{i}/depth_map.raw")
+    return paths
+
+
+def replay(gl, work, candidate=None):
     meta = json.loads((work/"frames.json").read_text())
     w = meta["width"]
     h = sbs.TIERS[w]
     records = meta["frames"]
     if not records or meta["context"] != sbs.E4_HASHES[w]:
         raise ValueError("Expected a nonempty E4 replay")
+    depths = candidate_depths(candidate, meta) if candidate else None
     rgb_out = np.empty((1080, 3840, 4), 'u1')
     audit = np.empty_like(rgb_out)
     state = np.empty(3, 'f')
@@ -51,7 +74,8 @@ def replay(gl, work):
         for i, (rgb, fps) in enumerate(source):
             r = records[i]
             small = np.fromfile(work/f"{i:05}.raw", 'u1').reshape(h, w, 3)
-            raw = np.fromfile(work/f"qnn/Result_{i}/depth_map.raw", '<f4').reshape(h, w)
+            depth_path = depths[i] if depths else work/f"qnn/Result_{i}/depth_map.raw"
+            raw = np.fromfile(depth_path, '<f4').reshape(h, w)
             if (fps != meta["fps"] or r["index"] != meta["start"]+i or any(r.get("box", []))
                     or [sbs.sha(x) for x in (rgb, small, raw)] != [r[k] for k in ("source","input","depth")]):
                 raise ValueError(f"Frame {i} must match its uncaptioned E4 cache")
@@ -71,10 +95,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("work", type=Path, help="E4 inference cache for walk or road")
     parser.add_argument("--report", type=Path)
+    parser.add_argument("--candidate", type=Path, help="da2_attention_eval results for the full walk")
     args = parser.parse_args()
     cv.setNumThreads(2)
     with tempfile.TemporaryDirectory() as tmp:
-        rows = replay(sbs.build(Path(tmp)), args.work)
+        rows = replay(sbs.build(Path(tmp)), args.work, args.candidate)
     if args.report:
         args.report.write_text(json.dumps(rows, indent=2)+"\n")
     bad = [r["index"] for r in rows if r["fold_pairs"] or r["extreme_pairs"] or r["nonlocal_rgb"]]

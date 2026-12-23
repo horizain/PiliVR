@@ -12,6 +12,7 @@ import re
 import zipfile
 import time
 from install import adb, PACKAGE, MAIN, ROOT
+from model_assets import E4_TILE_HASHES
 from verify import APK, BUILD, EYES, MOVIES, RUN, device, need, sample_key
 
 TEST_APK=BUILD/"test.apk"
@@ -80,7 +81,9 @@ def timing_summary(text,width):
     calls=[]
     windows=[]
     host_stages=("processMs","dispHostMs","captureMs","postMs","slotMs")
-    stages={name:[] for name in (*host_stages,"dispGpuMs","flowGpuMs","stereoGpuMs")}
+    htp_stages=("accelMs","npuMs","waitMs","hostRpcMs","dspRpcMs","vtcmMs","powerMs")
+    shared=[]
+    stages={name:[] for name in (*host_stages,*htp_stages,"dispGpuMs","flowGpuMs","stereoGpuMs")}
     lines=text.splitlines()
     for i,line in enumerate(lines):
         if "VIDEO stream=" in line:
@@ -94,6 +97,14 @@ def timing_summary(text,width):
         sample=re.search(r"QNN_TIMING width=(\d+) packMs=([\d.]+) executeMs=([\d.]+) totalMs=([\d.]+)",line)
         if sample and int(sample[1])==width:
             calls.append(tuple(map(float,sample.groups()[1:])))
+            io=re.search(r"\bshared=([01])\b",line)
+            if io:shared.append(int(io[1]))
+        if "HTP_PROFILE " in line:
+            fields=dict(re.findall(r"(\w+)=([\d.]+)",line))
+            if int(fields.get("width",-1))==width:
+                for name in htp_stages:
+                    # Negative fields mean the backend did not expose the event.
+                    if name in fields:stages[name].append(float(fields[name]))
         if "GPU_TIMING " in line:
             gpu=re.search(r"GPU_TIMING width=(\d+) stage=(disp|flow|stereo) gpuMs=([\d.]+)",line)
             if gpu and int(gpu[1])==width:
@@ -104,8 +115,10 @@ def timing_summary(text,width):
                 for name in host_stages:
                     if name in fields:stages[name].append(float(fields[name]))
     result={"width":width,"windows":len(windows)-1,"qnn_samples":len(calls)}
-    result["stage_samples"]={name:len(series) for name,series in stages.items()}
+    if shared:
+        result["io_samples"]={"shared":sum(shared),"raw":len(shared)-sum(shared)}
     stages.update(zip(("packMs","executeMs","totalMs"),zip(*calls)))
+    result["stage_samples"]={name:len(series) for name,series in stages.items()}
     for name,series in stages.items():
         if not series:continue
         ordered=sorted(series)
@@ -139,6 +152,7 @@ def run(name,plan,slot=-1,eye=2400,width=518,variant=None):
     else:
         cmd+=["--ez","testMuted","true","--es","testPlan",plan,"--ei","testWidth",str(width),"--ei","testEye",str(eye)]
         if variant:cmd+=["--ez","interpolation","false"]
+        if variant and variant.startswith("518-"):cmd+=["--ez","fromStart","true"]
         if slot>=0:cmd+=["--ei","testSlot",str(slot)]
         else:cmd+=["--ez","demo","true"]
     for cycle in range(2 if resume else 1):
@@ -172,6 +186,8 @@ def main():
     group=parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--status",action="store_true",help="read current anonymized player counters once")
     group.add_argument("--case",choices=PLANS)
+    group.add_argument("--e4-trial",choices=["raw","shared",*E4_TILE_HASHES],
+                       help="Check the matching installed --test APK and run the fixed demo without UI gestures")
     group.add_argument("--matrix",action="store_true",help="All packaged tiers on the first two pinned films")
     group.add_argument("--film",choices=MOVIES,help="one sample using --eye and --zip")
     parser.add_argument("--eye",choices=EYES,type=int,default=2400)
@@ -183,10 +199,12 @@ def main():
         status()
         return
     production=args.case=="installed"
-    if args.variant and production:
-        parser.error("--variant is only for diagnostic APKs")
+    if args.variant and (production or args.e4_trial):
+        parser.error("--variant cannot be combined with installed or --e4-trial")
     apk=APK if production else TEST_APK
-    if args.variant:
+    if args.e4_trial:
+        apk=BUILD/f"PiliVR-518-{args.e4_trial}-30fps-test.apk"
+    elif args.variant:
         apk=BUILD/f"DA2-{args.variant}-stageB.apk"
     widths=packaged_widths(apk)
     if args.depth is None:
@@ -194,6 +212,10 @@ def main():
     if args.depth not in widths:
         parser.error(f"Choose a depth tier packaged in this APK: {widths}")
     checked_apk(apk)
+    if args.e4_trial:
+        # The "demo" test plan drives the UI and switches tiers mid-window.
+        run("30fps","sustain",eye=args.eye,width=args.depth,variant="518-"+args.e4_trial)
+        return
     if args.case:
         name=args.case
         plan={"eyeorder":"guide","resume":"sustain"}.get(name,name)

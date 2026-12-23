@@ -8,6 +8,20 @@ E4_HASHES={
     448:"b59f8c128a546f12ad5e969ed8207997bd7d53e83a3d2493a3b3a276dae9d0f0",
     518:"74da88dde1e9a131c48303852b6dea7377bd37f3031c09e993200b823f2166d7",
 }
+# Experimental 518 graphs retain the original graph name. Never substitute
+# them via e4_context() or relax validation of the default APK.
+E4_TILE_HASHES={
+    "heads2":"60d000ef9b4de60c38b5d5573100af690ee04e57e08ccee0cdb509a1d7bfd1c8",
+    "query128":"63a0efb0fa095787de6d883942e739fe5b2aaf2e0b6a5ada25a441238037ac7a",
+}
+
+def e4_trial_context(plan):
+    path=BENCH/".cache"/"da2"/"e4_trials"/plan/"da2_518_a16_htp_v69.bin"
+    if hashlib.sha256(path.read_bytes()).hexdigest()!=E4_TILE_HASHES[plan]:
+        raise ValueError(f"Unverified 518 trial context for {plan}")
+    return path
+
+
 def e4_context(width):
     path=E4_DIR/f"da2_{width}_a16_htp_v69.bin"
     if hashlib.sha256(path.read_bytes()).hexdigest()!=E4_HASHES[width]:

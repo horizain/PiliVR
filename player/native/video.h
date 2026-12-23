@@ -94,7 +94,6 @@ struct Zip {
     int w,h,n;
     ncnn::Net net;
     std::unique_ptr<pilivr_qnn::QnnDepth> qnn;
-    std::vector<float> qnnOut;
     bool usingQnn=false;
     bool isDa2=false;
     pilivr::TemporalDepthStabilizer stabilizer;
@@ -114,7 +113,6 @@ struct Zip {
         qnn=std::make_unique<pilivr_qnn::QnnDepth>(
             assets,w,h,"qnn/"+graph+"_htp_v69.bin",graph,false,true);
         require(qnn->ok(),"Invalid DA2 context "+graph);
-        qnnOut.resize(n);
         usingQnn=isDa2=true;
 #else
         if(w==644 || w==518 || w==322){
@@ -124,7 +122,6 @@ struct Zip {
             auto cand=std::make_unique<pilivr_qnn::QnnDepth>(assets,w,h,qAsset,qGraph,true);
             if(cand->ok()){
                 qnn=std::move(cand);
-                qnnOut.resize(n);
                 usingQnn=true;
                 isDa2=true;
             }
@@ -135,7 +132,6 @@ struct Zip {
             auto cand=std::make_unique<pilivr_qnn::QnnDepth>(assets,w,h,qAsset,qGraph,false);
             if(cand->ok()){
                 qnn=std::move(cand);
-                qnnOut.resize(n);
                 usingQnn=true;
             }
         }
@@ -260,16 +256,16 @@ struct Zip {
         }
     }
     bool infer(bool useMotionPrior=false,bool externalCut=false,bool skipCpuTemporal=false,
-               bool keepMotionHistory=false) {
+               bool keepMotionHistory=false,bool inspect=false) {
         ncnn::Mat output;
         const float* raw=nullptr;
         if(usingQnn){
-            if(!qnn->infer(rgba.data(),qnnOut.data())){
+            raw=qnn->infer(rgba.data(),inspect);
+            if(!raw){
                 LOGE("QNN HTP inference failed transiently; falling back to flat depth");
                 flat();
                 return true;
             }
-            raw=qnnOut.data();
         } else {
             auto input=ncnn::Mat::from_pixels(rgba.data(),ncnn::Mat::PIXEL_RGBA2RGB,w,h);
             const float units[]={1.f/255,1.f/255,1.f/255};
@@ -421,7 +417,9 @@ struct Movie {
     GLint intermediateMid=-1,intermediateOffset=-1,intermediateConv=-1,intermediateEye=-1,intermediateEyeOrigin=-1;
     std::array<GLint,6> intermediateSamplers{};
     GLint grayDepth=-1,grayPx=-1,grayInverse=-1,grayFpsReal=-1,grayFpsInterp=-1,grayInterpOn=-1;
-    GLint grayTimings=-1;
+    GLint grayTimings=-1,grayHtp=-1,grayIo=-1;
+    float htpNpu=-1.f,htpWait=-1.f,htpRpc=-1.f,htpVtcm=-1.f,htpP95=-1.f;
+    int htpIo=0;
     float signalFps=-1.f,graphMs=-1.f,processMs=-1.f;
     using MotionEstimate=void(*)(GLuint,GLuint,GLuint);
     MotionEstimate estimate=nullptr;
@@ -532,6 +530,8 @@ uniform highp float invGamma;
 uniform highp float fpsReal;
 uniform highp float fpsInterp;
 uniform int interpOn;
+uniform highp vec4 htpTimes; // accelerator excluding wait, wait, host RPC, VTCM acquisition
+uniform highp vec2 htpIoInfo; // graph wall P95, input/output buffer mode
 uniform highp vec4 timings; // track fps, SurfaceTexture signals/s, graph ms, latch-to-publish ms
 in vec2 uv;
 out vec4 color;
@@ -564,6 +564,10 @@ int glyphRow(int ch, int r){
     if(ch==23){ int g[7]=int[7](31,4,4,4,4,4,4); return g[r]; } // T
     if(ch==24){ int g[7]=int[7](31,16,16,30,16,16,31); return g[r]; } // E
     if(ch==25){ int g[7]=int[7](17,27,21,21,17,17,17); return g[r]; } // M
+    if(ch==26){ int g[7]=int[7](17,17,17,17,17,17,14); return g[r]; } // U
+    if(ch==27){ int g[7]=int[7](17,17,17,21,21,27,17); return g[r]; } // W
+    if(ch==28){ int g[7]=int[7](14,17,17,31,17,17,17); return g[r]; } // A
+    if(ch==29){ int g[7]=int[7](17,17,17,17,17,10,4); return g[r]; } // V
     return 0;
 }
 
@@ -573,11 +577,26 @@ int timingGlyph(int line,int ci){
         if(line==1)return ivec4(15,18,19,17)[ci];
         if(line==2)return ivec4(20,21,17,17)[ci];
         if(line==3)return ivec4(22,23,14,17)[ci];
-        return ivec4(14,20,14,24)[ci];
+        if(line==4)return ivec4(14,20,14,24)[ci]; // PIPE
+        if(line==5)return ivec4(21,14,26,17)[ci]; // NPU
+        if(line==6)return ivec4(27,28,20,23)[ci]; // WAIT
+        if(line==7)return ivec4(18,14,19,17)[ci]; // RPC
+        if(line==8)return ivec4(29,23,19,25)[ci]; // VTCM
+        if(line==9)return ivec4(14,9,5,17)[ci];   // P95
+        return ivec4(20,12,17,17)[ci];           // IO
+    }
+    if(line==10){
+        if(ci<6||ci>8)return 17;
+        int mode=int(htpIoInfo.y);
+        if(mode==1)return ivec3(18,28,27)[ci-6]; // RAW
+        if(mode==2)return ivec3(15,22,25)[ci-6]; // SHM
+        return 16;
     }
     if(ci==4)return 17;
     if(ci>=10)return line<=2?ivec3(13,14,15)[ci-10]:ivec3(17,25,15)[ci-10];
-    float value=timings[line-1];
+    float value=htpIoInfo.x;
+    if(line<=4)value=timings[line-1];
+    else if(line<=8)value=htpTimes[line-5];
     if(!(value>=0.0))return ci==7?16:17;
     int n=int(min(floor(value*10.0+0.5),9999.0));
     if(ci==5)return n<1000?17:n/1000;
@@ -592,7 +611,9 @@ float drawFpsBadge(highp vec2 fragPx){
     int nChars=13;
     highp float padX=cell*4.0, padY=cell*3.0;
     highp float bw=float(nChars)*cell*6.0-cell+padX*2.0;
-    highp float bh=cell*43.0+padY*2.0;
+    bool extended=px.y>=cell*111.0 && htpIoInfo.y>0.;
+    highp float rows=extended?97.0:43.0;
+    highp float bh=cell*rows+padY*2.0;
     highp float margin=cell*4.0;
     // Top-right corner of depth preview (uv.y==1 is top)
     highp float bx0=px.x-margin-bw;
@@ -622,12 +643,12 @@ float drawFpsBadge(highp vec2 fragPx){
     chars[9]=17; chars[10]=13; chars[11]=14; chars[12]=15;
     highp float tx=local.x-padX;
     highp float ty=bh-padY-local.y;
-    if(tx<0.0||ty<0.0||tx>=float(nChars)*cell*6.0-cell||ty>=cell*43.0) return 0.0;
+    if(tx<0.0||ty<0.0||tx>=float(nChars)*cell*6.0-cell||ty>=cell*rows) return 0.0;
     int ci=clamp(int(floor(tx/(cell*6.0))),0,nChars-1);
     highp float lx=tx-float(ci)*cell*6.0;
     if(lx>=cell*5.0) return 0.0;
     int col=clamp(int(floor(lx/cell)),0,4);
-    int gy=clamp(int(floor(ty/cell)),0,42);
+    int gy=clamp(int(floor(ty/cell)),0,int(rows)-1);
     int line=gy/9,row=gy%9;
     if(row>=7)return 0.0;
     int bits=glyphRow(line==0?chars[ci]:timingGlyph(line,ci),row);
@@ -916,6 +937,8 @@ void main(){
         grayDepth=uniform(gray,"depthMap");grayPx=uniform(gray,"px");grayInverse=uniform(gray,"invGamma");
         grayFpsReal=uniform(gray,"fpsReal");grayFpsInterp=uniform(gray,"fpsInterp");grayInterpOn=uniform(gray,"interpOn");
         grayTimings=uniform(gray,"timings");
+        grayHtp=uniform(gray,"htpTimes");
+        grayIo=uniform(gray,"htpIoInfo");
 
         pipelines=std::make_unique<ncnn::PipelineCache>(ncnn::get_gpu_device(0));
         const bool cached=access(app.cachePath.c_str(),R_OK)==0&&pipelines->load_cache(app.cachePath.c_str())==0;
@@ -1146,7 +1169,7 @@ void main(){
             }
         }
         const auto tNcnn=Clock::now();
-        const bool inferCut=zip.infer(useMotion,cut,gpuTemporal,interpolation);
+        const bool inferCut=zip.infer(useMotion,cut,gpuTemporal,interpolation,app.inspection!=0);
         if(inferCut) cut=true;
         ncnnMs=millis(tNcnn);
         motionMs=0;
@@ -1245,6 +1268,8 @@ void main(){
             glUniform1f(grayFpsInterp,app.interpFps.load());
             glUniform1i(grayInterpOn,app.interpActive.load()?1:0);
             glUniform4f(grayTimings,app.trackFps>0.f?app.trackFps.load():-1.f,signalFps,graphMs,processMs);
+            glUniform4f(grayHtp,htpNpu,htpWait,htpRpc,htpVtcm);
+            glUniform2f(grayIo,htpP95,float(htpIo));
             for(int i=0;i<2;i++){glViewport(i*W+dx,dy,dw,dh);glDrawArrays(GL_TRIANGLES,0,3);}
         }
         glActiveTexture(GL_TEXTURE0);
@@ -1312,6 +1337,8 @@ void main(){
             glUniform1f(grayFpsInterp,app.interpFps.load());
             glUniform1i(grayInterpOn,app.interpActive.load()?1:0);
             glUniform4f(grayTimings,app.trackFps>0.f?app.trackFps.load():-1.f,signalFps,graphMs,processMs);
+            glUniform4f(grayHtp,htpNpu,htpWait,htpRpc,htpVtcm);
+            glUniform2f(grayIo,htpP95,float(htpIo));
             for(int i=0;i<2;i++){glViewport(i*W+dx,dy,dw,dh);glDrawArrays(GL_TRIANGLES,0,3);}
         }
         if(!inspection)drawSubtitle(W,H,w,h);
@@ -1389,6 +1416,7 @@ void main(){
         int fpsRealCnt=0, fpsOutCnt=0,graphCount=0;
         uint64_t signalBase=0;
         double graphTotal=0,processTotal=0;
+        pilivr_qnn::HtpWindow htp;
         auto flushFps=[&](bool interpOn){
             const double fpsElapsed=millis(fpsWin);
             if(fpsElapsed>=1000.0){
@@ -1396,6 +1424,9 @@ void main(){
                 signalFps=float(1000.*(signals-signalBase)/fpsElapsed);
                 signalBase=signals;
                 graphMs=graphCount?float(graphTotal/graphCount):-1.f;
+                htpNpu=htp.npu.get(); htpWait=htp.wait.get(); htpRpc=htp.rpc.get();
+                htpVtcm=htp.vtcm.get(); htpP95=htp.p95(); htpIo=htp.io;
+                htp={};
                 processMs=fpsRealCnt?float(processTotal/fpsRealCnt):-1.f;
                 app.realFps.store(float(1000.0*fpsRealCnt/fpsElapsed));
                 app.interpFps.store(float(1000.0*fpsOutCnt/fpsElapsed));
@@ -1454,6 +1485,10 @@ void main(){
             int inspect=app.inspection;
             bool inspectionChanged=lastInspect!=inspect;
             lastInspect=inspect;
+            if(reset||inspectionChanged){
+                htp={};htpIo=0;
+                htpNpu=htpWait=htpRpc=htpVtcm=htpP95=-1.f;
+            }
             if(reset){
                 captionBox={};
                 if(sourceChanged||captionsNow!=lastCaptionMode){
@@ -1584,6 +1619,7 @@ void main(){
                 processTotal+=elapsed;
                 if(pzip.qnn&&pzip.qnn->executeMs()>=0.){
                     graphTotal+=pzip.qnn->executeMs();++graphCount;
+                    if(inspect)htp.add(pzip.qnn->htpSample(),pzip.qnn->executeMs(),pzip.qnn->sharedIo());
                 }
 #if PILI_TEST
                 const double postMs=pzip.qnn&&pzip.qnn->callMs()>=0.?ncnnMs-pzip.qnn->callMs():-1.;
