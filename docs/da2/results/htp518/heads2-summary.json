@@ -1,0 +1,64 @@
+{
+  "plan": "heads2",
+  "layers": 12,
+  "tokens": 778,
+  "weights_sha256": "653ca1c6fa3da839ef8b0c33f4c5097d149f204a0cbebb36b0e1561fda3c0932",
+  "baseline_sha256": "74da88dde1e9a131c48303852b6dea7377bd37f3031c09e993200b823f2166d7",
+  "context_sha256": "60d000ef9b4de60c38b5d5573100af690ee04e57e08ccee0cdb509a1d7bfd1c8",
+  "htp": {
+    "graphs": [
+      {
+        "graph_names": [
+          "da2_518_a16"
+        ],
+        "vtcm_mb": 4,
+        "O": 3
+      }
+    ],
+    "devices": [
+      {
+        "soc_model": 53,
+        "dsp_arch": "v69",
+        "cores": [
+          {
+            "core_id": 0,
+            "perf_profile": "burst"
+          }
+        ]
+      }
+    ]
+  },
+  "library_sha256": "f1e3cc777b32303d3a0dafa30f73ea727425ad50edff80e25b03405612c37c73",
+  "allocation": {
+    "sdk": "v2.53.0.261127142438",
+    "soc_model": 53,
+    "vtcm_mb": 4,
+    "O": 3,
+    "context_bytes": 27987968,
+    "spillFillBufferSize": 8912896,
+    "opDataSize": 5598464,
+    "constSize": 25440256,
+    "ioTensorSize": 1073152,
+    "ddrTensorSize": 101888,
+    "isSafeShareIO": 0
+  },
+  "original_allocation": {
+    "sdk": "v2.53.0.261127142438",
+    "soc_model": 53,
+    "vtcm_mb": 4,
+    "O": 3,
+    "context_bytes": 27930624,
+    "spillFillBufferSize": 8978432,
+    "opDataSize": 5447168,
+    "constSize": 25440256,
+    "ioTensorSize": 1073152,
+    "ddrTensorSize": 101888,
+    "isSafeShareIO": 0
+  },
+  "frames": 38,
+  "exact": 38,
+  "worst_max_abs": 0.0,
+  "min_corr": 0.9999999999999998,
+  "worst_temporal_mae": 0.0,
+  "backend": "x86_64-linux-clang/libQnnHtp.so"
+}

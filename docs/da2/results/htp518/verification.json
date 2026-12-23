@@ -1,0 +1,25 @@
+{
+  "walk-heads2": {
+    "frames": 26,
+    "report_sha256": "5481841944f1b3952b249fcb44e3e125d848de496eae19958e07c04725a1f886",
+    "identical_to": "walk-fixed-test.json"
+  },
+  "road-448-e4": {
+    "frames": 25,
+    "report_sha256": "408fc7fcd512cc84df9c423a9f786c2675684bba9732d60c9af65dc89ea366d4",
+    "identical_to": "road-fixed-test.json"
+  },
+  "walk-query128": {
+    "frames": 26,
+    "report_sha256": "5481841944f1b3952b249fcb44e3e125d848de496eae19958e07c04725a1f886",
+    "identical_to": "walk-fixed-test.json"
+  },
+  "daily": {
+    "before_sha256": "10b203e7ddabce94bef7a0a2e55df785deeb1e3470c629ba99b8a9325a0ccf91",
+    "after_sha256": "2c8568307f9765f61d06c806596ede682e1abc6adbe802c374a50d4115ce902d",
+    "changed": [
+      "AndroidManifest.xml",
+      "lib/arm64-v8a/libpilivr.so"
+    ]
+  }
+}
