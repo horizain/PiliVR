@@ -22,6 +22,9 @@ class SbsRegression(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
+    def test_default_build_omits_layer_plan(self):
+        self.assertFalse(hasattr(self.gl, "layerPlan"))
+
     def test_geometry(self):
         self.assertEqual(self.gl.checkEyes(),0)
         for w,h in sbs.TIERS.items():

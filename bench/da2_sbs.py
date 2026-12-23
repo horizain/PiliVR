@@ -71,11 +71,11 @@ def build(tmp, *, layers=False):
     (tmp / "generated.h").write_text(code)
     # Host lacks Android external image producers. Only change the overlay
     # sampler target. GL blend state and both viewports are shared with Android.
-    layers = (NATIVE/"caption_gl.h").read_text()
-    layers = layers.replace('#include "common.h"', "")
-    layers = layers.replace("#extension GL_OES_EGL_image_external_essl3 : require", "")
-    layers = layers.replace("samplerExternalOES","sampler2D").replace("GL_TEXTURE_EXTERNAL_OES","GL_TEXTURE_2D")
-    (tmp/"caption_gl.h").write_text(layers)
+    overlay_src = (NATIVE/"caption_gl.h").read_text()
+    overlay_src = overlay_src.replace('#include "common.h"', "")
+    overlay_src = overlay_src.replace("#extension GL_OES_EGL_image_external_essl3 : require", "")
+    overlay_src = overlay_src.replace("samplerExternalOES","sampler2D").replace("GL_TEXTURE_EXTERNAL_OES","GL_TEXTURE_2D")
+    (tmp/"caption_gl.h").write_text(overlay_src)
     lib = tmp / "sbs.so"
     source = "Da2Layers.cpp" if layers else "Da2Sbs.cpp"
     subprocess.run(["g++", "-std=c++17", "-O2", "-shared", "-fPIC", "-I", str(tmp),
