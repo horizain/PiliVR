@@ -12,16 +12,16 @@
 
 在已配置 QAIRT 2.53 的 Linux 或 WSL 环境运行。需要 g++、EGL、GLES 3.1、NumPy、OpenCV、ONNX、imageio-ffmpeg，离线软字幕另需 Pillow 与包含对应字形的字体。脚本默认使用 Mesa 软件渲染器。输入限定帧率固定、横向 16∶9 的 SDR 视频，选择 1920×1080 片源可以避免模型缩放前的额外重采样。输出为无声 H.264 全宽左右视频，左眼在左，保留片源帧率。
 
-从仓库根目录运行以下命令。--e4 指向包含 da2_448_a16 和 da2_518_a16 的编译目录，包含 x86 模型库、backend.json、context.json 和 V69 二进制。SDK 环境需提供 qnn-net-run 和 QNN_SDK_ROOT。推理命令要求工作目录不存在。请给输出视频指定独立路径。
+在仓库根目录运行以下命令。先将环境变量 `E4_DIR` 设为两个编译目录 `da2_448_a16` 和 `da2_518_a16` 的父目录。每个目录都应包含 x86 模型库、backend.json、context.json 和 V69 二进制。SDK 环境需提供 qnn-net-run 和 QNN_SDK_ROOT。推理命令要求工作目录不存在。请给输出视频指定独立路径。
 
 ~~~bash
 python player/tests/da2_sbs_test.py
 python bench/da2_sbs.py infer bench/.cache/pedestrian_area.mp4 /tmp/pili-walk \
-    --e4 /root/pili-stage/e4 --width 518 --start 38 --count 26
+    --e4 "$E4_DIR" --width 518 --start 38 --count 26
 python bench/da2_sbs.py render /tmp/pili-walk /tmp/walk-Full-SBS.mp4 --eye 1920 --audit
 
 python bench/da2_sbs.py infer bench/.cache/rush_hour.mp4 /tmp/pili-road \
-    --e4 /root/pili-stage/e4 --width 448 --start 52 --count 25
+    --e4 "$E4_DIR" --width 448 --start 52 --count 25
 python bench/da2_sbs.py render /tmp/pili-road /tmp/road-Full-SBS.mp4 --eye 1920 --audit
 ~~~
 
@@ -32,7 +32,21 @@ python bench/da2_sbs.py render /tmp/pili-road /tmp/road-Full-SBS.mp4 --eye 1920 
 1. 从解码后的 1920×1080 RGB 开始。提取播放器 reduce2d、顶点着色器、纹理采样状态和 packRgb，产生 NHWC 原生 UINT8。核对固定的 E4 V69 哈希及图输入输出，保存 x86 模型库哈希、完整命令和逐帧摘要。实际推理由 QNN x86 HTP 模型库执行。
 2. 从 video.h 提取归一化、场景切换和时序参数代码，使用 DisparityGpu 的 GLES 计算着色器，保留跨帧历史和 R16F 深度纹理。按标准强度、基线 10000、空间深度 100、银幕宽 5.2 米和观看距离 3.1 米运行。
 3. 使用原始 stereo2d 着色器分别绘制两眼。导出时翻转 GL 行序。渲染前检查取景方向和已知近景位移，渲染后解码核对帧数、尺寸与帧率。没有模拟 MediaCodec、QCOM 插帧、OpenXR 显示、头显光学或实机延迟。
-4. --audit 在输出读回后另绘一次采样位置和补洞权重。每眼单独计算相邻可见像素的水平逆映射步长，排除浮动窗和左右眼接缝。偏移按 16 位定点编码。小于 −0.005 像素计入 fold_pairs，inner_fold_pairs 另排除两侧各 5%。小于 0.5 或大于 2 的步长计入 extreme_pairs。结果描述局部映射风险，未测量真实遮挡真值或主观重影。裁切图从左到右为原图、左眼、右眼、两眼补洞权重最大值。普通 PNG 取补洞最密集的内部区域，edge.png 取最小步长附近。开启字幕时统计对应字幕混合之前的立体变形。
+4. --audit 在输出读回后另绘一次采样位置和水平变形量。每眼单独计算相邻可见像素的水平逆映射步长，排除浮动窗和左右眼接缝。偏移按 16 位定点编码。小于 −0.005 像素计入 fold_pairs，inner_fold_pairs 另排除两侧各 5%。小于 0.5 或大于 2 的步长计入 extreme_pairs。结果描述局部映射风险，未测量真实遮挡真值或主观重影。裁切图从左到右为原图、左眼、右眼、两眼水平变形量最大值。变形量取横向采样步长与 1 的绝对差，热图按 1 截断。普通 PNG 取变形最密集的内部区域，edge.png 取最小步长附近。开启字幕时统计对应字幕混合之前的立体变形。
+
+## 人物轮廓回归
+
+[修复记录与真实视频对照](da2/halo/README.md)包括修复前后的五倍慢放、逐帧数据、九组排查实验和旧版本复测方法。
+
+运行上面的 infer 命令之后，用相同的未加字幕缓存做逐帧回归。测试独立于 MP4 编码，并校验帧号、帧率、图哈希及每一帧的源图、网络输入和深度哈希。可用 --report 导出 JSON。
+
+~~~bash
+python player/tests/da2_sbs_test.py
+python player/tests/da2_halo_test.py /tmp/pili-walk --report /tmp/walk-check.json
+python player/tests/da2_halo_test.py /tmp/pili-road --report /tmp/road-check.json
+~~~
+
+后两个检查用于指定的行人和车流片段。两眼每帧不得有映射反转、极端步长或超出局部颜色范围的样本。脚本在中央 90% 区域按 4×4 网格每格取一点，用采样位置周围 5×3 像素的各通道范围估算合法颜色，允许 RCAS 最大过冲及 4 个灰阶的误差。还要求整段的双眼水平偏移差 P95−P5 中位数至少为 10 像素，防止平面输出误通过。这个下限不适用于本来就很平的片源。该测试可以检出明显的远处取色，不能判断所有遮挡和时序问题。
 
 ## 打开本地检查页
 
