@@ -192,6 +192,10 @@ struct App {
     std::atomic<int> mode{384};
 #endif
     std::atomic<int> center{1}, strength{2}, spaceDepth{100}, stream{0}, epoch{0}, baseline{10000};
+    std::atomic<int> sourceWidth{1920}, sourceHeight{1080};
+    std::atomic<bool> decoupledDepth{true};
+    std::atomic<bool> curvedScreen{false}, headParallax{true};
+    std::atomic<float> headParallaxX{0.f}, headParallaxY{0.f};
     std::atomic<int> convBias{0};
     std::atomic<int> renderWidth{2400};
     std::atomic<int> inspection{0};

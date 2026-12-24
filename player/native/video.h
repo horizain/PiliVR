@@ -5,6 +5,8 @@
 #include "temporal_depth.h"
 #include "disparity.h"
 #include "disparity_gpu.h"
+#include "video_source_sizing.h"
+#include "depth_cadence.h"
 #if PILI_TEST
 #include "video_diagnostics.h"
 #endif
@@ -112,6 +114,7 @@ struct Zip {
     pilivr::TemporalFrameParams lastTempParams{};
     ActiveFrameRect lastActiveRect{};
     GLuint small=0,depth=0,priorDepthTex=0;
+    GLuint prevSmall=0, propDepth[2]{};
     std::vector<uint8_t> rgba;
     std::vector<float> smooth,lastLuma,previousDepth,previousLuma,motFwdF,motRevF;
     bool history=false;
@@ -171,7 +174,8 @@ struct Zip {
         history=false;loState=hiState=0.f;sceneScale=1.f;stabilizer.reset();
         LOGI("ZipDepth %dx%d %s ready %.0f ms",w,h,usingQnn?"QNN-HTP-V69":"Vulkan",millis(t));
     }
-    ~Zip(){glDeleteTextures(1,&small);glDeleteTextures(1,&depth);glDeleteTextures(1,&priorDepthTex);}
+    ~Zip(){glDeleteTextures(1,&small);glDeleteTextures(1,&depth);glDeleteTextures(1,&priorDepthTex);
+        glDeleteTextures(1,&prevSmall);glDeleteTextures(2,propDepth);}
     void retainMotionPrior(){
         // Normal stabilization owns its history. A valid midpoint also needs
         // the previous maps while normalization overwrites both current maps.
@@ -186,6 +190,7 @@ struct Zip {
         if(!priorDepthTex)priorDepthTex=makeTexture(w,h,GL_RGBA16F);
         std::swap(depth,priorDepthTex);
     }
+    void ensurePropagateTextures(){ if(!prevSmall)prevSmall=makeTexture(w,h); if(!propDepth[0])propDepth[0]=makeTexture(w,h,GL_RGBA16F); if(!propDepth[1])propDepth[1]=makeTexture(w,h,GL_RGBA16F); }
     static float luma709(const uint8_t* p){
         return (0.2126f*p[0]+0.7152f*p[1]+0.0722f*p[2])*(1.f/255.f);
     }
@@ -422,12 +427,15 @@ struct Movie {
     GLuint reduce=0,reduce2d=0,luma=0,stereo=0,stereo2d=0,intermediate=0;
     GLuint gray=0;
     GLuint rgb[2]{},lum[2]{},motionMap[2]{};
+    GLenum sourceFormat = GL_RGBA8; bool sourceFormatProbed = false;
+    int rgbW=0, rgbH=0, maxTexSize=4096;
     GLint reduceTransform=-1,reduceMovie=-1,reduce2dSrc=-1,lumaSrc=-1;
     GLint stereoTransform=-1,stereoMovie=-1,stereoDepth=-1,stereoOffset=-1;
     GLint stereo2dMovie=-1,stereo2dDepth=-1,stereo2dOffset=-1,stereo2dConv=-1,stereo2dSbs=-1,stereo2dEye=-1,stereo2dRect=-1,stereo2dEyeOrigin=-1;
     GLint stereo2dInvMovieSize=-1,stereo2dEdgeMode=-1,stereo2dFadeStrength=-1;
     GLint intermediateMid=-1,intermediateOffset=-1,intermediateConv=-1,intermediateEye=-1,intermediateEyeOrigin=-1;
     GLint intermediateInvMovieSize=-1,intermediateInvFlowSize=-1,intermediateEdgeMode=-1,intermediateFadeStrength=-1,intermediateRect=-1;
+    GLint stereo2dHeadParallax=-1,intermediateHeadParallax=-1;
     std::array<GLint,6> intermediateSamplers{};
     GLint grayDepth=-1,grayPx=-1,grayInverse=-1,grayFpsReal=-1,grayFpsInterp=-1,grayInterpOn=-1;
     GLint grayTimings=-1,grayHtp=-1,grayIo=-1;
@@ -531,6 +539,37 @@ struct Movie {
         if(!z384){ z384=std::make_unique<Zip>(app.assets,384,224,pipelines.get()); saveCache(); }
         return *z384;
 #endif
+    }
+
+    bool ensureSourceTextures(int srcW, int srcH, int eyeW, int stereoMode) {
+        if (!sourceFormatProbed) {
+            sourceFormatProbed = true;
+            while (glGetError() != GL_NO_ERROR) {}
+            GLint prevFbo = 0, prevTex = 0;
+            glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
+            glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
+            GLuint testTex = makeTexture(16, 16, GL_RGB10_A2);
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, testTex, 0);
+            const bool complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE
+                && glGetError() == GL_NO_ERROR;
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+            glBindFramebuffer(GL_FRAMEBUFFER, GLuint(prevFbo));
+            glBindTexture(GL_TEXTURE_2D, GLuint(prevTex));
+            glDeleteTextures(1, &testTex);
+            while (glGetError() != GL_NO_ERROR) {}
+            sourceFormat = complete ? GL_RGB10_A2 : GL_RGBA8;
+            LOGI("SOURCE_FMT %s", sourceFormat==GL_RGB10_A2?"RGB10_A2":"RGBA8");
+        }
+        const SourceTexSize sz = resolveSourceTexSize(srcW, srcH, eyeW, stereoMode, maxTexSize);
+        if (rgb[0] && rgb[1] && rgbW == sz.w && rgbH == sz.h) return false;
+        for (int i = 0; i < 2; ++i) {
+            if (rgb[i]) glDeleteTextures(1, &rgb[i]);
+            rgb[i] = makeTexture(sz.w, sz.h, sourceFormat);
+        }
+        rgbW = sz.w; rgbH = sz.h;
+        LOGI("SOURCE_TEX %dx%d (src=%dx%d)", rgbW, rgbH, srcW, srcH);
+        return true;
     }
 
     Movie(App& app,JNIEnv* env):app(app),env(env){
@@ -736,6 +775,7 @@ uniform float offset,convBase;
 uniform int sbs,eye;
 uniform vec4 sourceRect;
 uniform vec2 eyeOrigin,invMovieSize;
+uniform vec2 headParallax;
 uniform int edgeMode;
 uniform float fadeStrength;
 in vec2 uv;out vec4 color;
@@ -796,6 +836,62 @@ float edgeFadeAlpha(vec2 p){
     return ax*ay;
 }
 
+float jbuColorWeight(vec3 a, vec3 b){
+    vec3 d = a - b;
+    float e2 = dot(d, d);
+    // Noise deadzone (~0.055 RGB) ignores film grain / subtle color stripes.
+    float adj = max(e2 - 0.0030, 0.0);
+    return exp(-adj * 42.0);
+}
+float sampleDepthJbu(vec2 q, float absOff){
+    ivec2 dSize = textureSize(depthMap, 0);
+    vec2 fSize = vec2(max(dSize, ivec2(1)));
+    vec2 tc = q * fSize - 0.5;
+    ivec2 i0 = clamp(ivec2(floor(tc)), ivec2(0), dSize - 1);
+    ivec2 i1 = min(i0 + 1, dSize - 1);
+    vec2 f = clamp(tc - vec2(i0), 0.0, 1.0);
+    float d00 = texelFetch(depthMap, i0, 0).r;
+    float d10 = texelFetch(depthMap, ivec2(i1.x, i0.y), 0).r;
+    float d01 = texelFetch(depthMap, ivec2(i0.x, i1.y), 0).r;
+    float d11 = texelFetch(depthMap, i1, 0).r;
+    float dTop = mix(d00, d10, f.x);
+    float dBot = mix(d01, d11, f.x);
+    float dBilin = mix(dTop, dBot, f.y);
+    float dMin = min(min(d00, d10), min(d01, d11));
+    float dMax = max(max(d00, d10), max(d01, d11));
+    // Fast-path skip on flat depth regions (>75% of pixels): zero extra movie fetches.
+    if(dMax - dMin < 0.008) return dBilin;
+    vec2 invD = 1.0 / fSize;
+    vec2 u0 = (vec2(i0) + 0.5) * invD;
+    vec2 u1 = (vec2(i1) + 0.5) * invD;
+    vec3 cRef = texture(movie, q).rgb;
+    vec3 c00 = texture(movie, u0).rgb;
+    vec3 c10 = texture(movie, vec2(u1.x, u0.y)).rgb;
+    vec3 c01 = texture(movie, vec2(u0.x, u1.y)).rgb;
+    vec3 c11 = texture(movie, u1).rgb;
+    // [1] Full-strength vertical JBU (horizontal/diagonal boundaries cannot fold X).
+    vec3 cTop = mix(c00, c10, f.x);
+    vec3 cBot = mix(c01, c11, f.x);
+    float wt = (1.0 - f.y) * jbuColorWeight(cRef, cTop);
+    float wb = f.y * jbuColorWeight(cRef, cBot);
+    float dVert = (wt + wb > 1e-5) ? (wt * dTop + wb * dBot) / (wt + wb) : dBilin;
+    // [2] Full 2D JBU candidate.
+    float w00 = (1.0 - f.x) * (1.0 - f.y) * jbuColorWeight(cRef, c00);
+    float w10 = f.x * (1.0 - f.y) * jbuColorWeight(cRef, c10);
+    float w01 = (1.0 - f.x) * f.y * jbuColorWeight(cRef, c01);
+    float w11 = f.x * f.y * jbuColorWeight(cRef, c11);
+    float wSum = w00 + w10 + w01 + w11;
+    float dFull = (wSum > 1e-5) ? (w00 * d00 + w10 * d10 + w01 * d01 + w11 * d11) / wSum : dVert;
+    // [3] Slope-safe horizontal cap: preserves strict monotonicity (fold_pairs==0, extreme_pairs==0)
+    // on max-cliff Lipschitz ramps while sharpening moderate/fine horizontal edges.
+    float hJump = max(abs(d10 - d00), abs(d11 - d01));
+    float curSlope = absOff * hJump * fSize.x;
+    float movieW = max(float(textureSize(movie, 0).x), 1.0);
+    float maxHCorr = max(0.0, (0.45 - curSlope) / max(absOff * movieW, 1e-4));
+    float hDelta = clamp(dFull - dVert, -maxHCorr, maxHCorr);
+    return clamp(dVert + hDelta, dMin, dMax);
+}
+
 void main(){
     float y=1.-uv.y;
     if(sbs==1||sbs==2){
@@ -825,20 +921,25 @@ void main(){
         if(edgeMode==1){float a=edgeFadeAlpha(uv);color=vec4(color.rgb*a,a);}
         return;
     }
-    float s=eye==0?-offset:offset;
+    float maxHpX = min(offset * 0.45, max(0.0, 0.044 - offset));
+    float hpX = clamp(headParallax.x, -maxHpX, maxHpX);
+    float hpY = clamp(headParallax.y, -offset * 0.25, offset * 0.25);
+    float s = (eye == 0 ? -offset : offset) + hpX;
     // The bounded surface has one inverse. A horizontal slope <= 0.42
     // leaves 1 - 0.42/(1 - 0.42) > 0 even for the finite iteration.
     // Every interior pixel has a source. Never replace that sample with
     // a distant colour just because a smooth ramp stretches the image.
-    float absOff=abs(s);
-    float finalX=p.x, finalDisp=0.0;
+    float absOff = max(abs(s), offset);
+    float finalX = p.x, finalY = p.y, finalDisp = 0.0;
     for(int it=0;it<5;it++){
-        float d=texture(depthMap,vec2(clamp(finalX,rect.x,rect.x + rect.z),p.y)).r;
+        float d=sampleDepthJbu(vec2(clamp(finalX, rect.x, rect.x + rect.z), clamp(finalY, rect.y, rect.y + rect.w)), absOff);
         finalDisp=comfortableDisp(d-.5-convBase,absOff);
         finalX = p.x + s * finalDisp * rect.z;
+        finalY = p.y - hpY * finalDisp * rect.w;
     }
     float clampedX = clamp(finalX, rect.x, rect.x + rect.z);
-    vec3 fg=sampleAdaptive(vec2(clampedX,p.y));
+    float clampedY = clamp(finalY, rect.y, rect.y + rect.w);
+    vec3 fg=sampleAdaptive(vec2(clampedX, clampedY));
 
     // Dynamic Cinema Floating Stereo Window: prevent VR Stereo Window Violation
     // on near-protruding foreground touching outer eye borders without rubber squeezing.
@@ -860,6 +961,7 @@ uniform int mid;
 uniform float offset,convBase;
 uniform int eye;
 uniform vec2 eyeOrigin,invMovieSize,invFlowSize;
+uniform vec2 headParallax;
 uniform vec4 sourceRect;
 uniform int edgeMode;
 uniform float fadeStrength;
@@ -908,10 +1010,65 @@ vec2 midDelta(vec2 q){
     return clamp(d,vec2(-0.08),vec2(0.08));
 }
 
-float midDepth(vec2 q,vec2 delta,float wb){
-    float dA=safeDepth(texture(DA,clamp(q-delta,0.,1.)).r);
-    float dB=safeDepth(texture(DB,clamp(q+delta,0.,1.)).r);
-    return mix(dA,dB,wb);
+float jbuColorWeight(vec3 a, vec3 b){
+    vec3 d = a - b;
+    float e2 = dot(d, d);
+    // Noise deadzone (~0.055 RGB) ignores film grain / subtle color stripes.
+    float adj = max(e2 - 0.0030, 0.0);
+    return exp(-adj * 42.0);
+}
+float sampleDepthJbuPair(sampler2D dTex, sampler2D rgbTex, vec2 q, float absOff){
+    ivec2 dSize = textureSize(dTex, 0);
+    vec2 fSize = vec2(max(dSize, ivec2(1)));
+    vec2 tc = q * fSize - 0.5;
+    ivec2 i0 = clamp(ivec2(floor(tc)), ivec2(0), dSize - 1);
+    ivec2 i1 = min(i0 + 1, dSize - 1);
+    vec2 f = clamp(tc - vec2(i0), 0.0, 1.0);
+    float d00 = texelFetch(dTex, i0, 0).r;
+    float d10 = texelFetch(dTex, ivec2(i1.x, i0.y), 0).r;
+    float d01 = texelFetch(dTex, ivec2(i0.x, i1.y), 0).r;
+    float d11 = texelFetch(dTex, i1, 0).r;
+    float dTop = mix(d00, d10, f.x);
+    float dBot = mix(d01, d11, f.x);
+    float dBilin = mix(dTop, dBot, f.y);
+    float dMin = min(min(d00, d10), min(d01, d11));
+    float dMax = max(max(d00, d10), max(d01, d11));
+    // Fast-path skip on flat depth regions (>75% of pixels): zero extra color fetches.
+    if(dMax - dMin < 0.008) return dBilin;
+    vec2 invD = 1.0 / fSize;
+    vec2 u0 = (vec2(i0) + 0.5) * invD;
+    vec2 u1 = (vec2(i1) + 0.5) * invD;
+    vec3 cRef = texture(rgbTex, q).rgb;
+    vec3 c00 = texture(rgbTex, u0).rgb;
+    vec3 c10 = texture(rgbTex, vec2(u1.x, u0.y)).rgb;
+    vec3 c01 = texture(rgbTex, vec2(u0.x, u1.y)).rgb;
+    vec3 c11 = texture(rgbTex, u1).rgb;
+    // [1] Full-strength vertical JBU for horizontal and diagonal boundaries.
+    vec3 cTop = mix(c00, c10, f.x);
+    vec3 cBot = mix(c01, c11, f.x);
+    float wt = (1.0 - f.y) * jbuColorWeight(cRef, cTop);
+    float wb = f.y * jbuColorWeight(cRef, cBot);
+    float dVert = (wt + wb > 1e-5) ? (wt * dTop + wb * dBot) / (wt + wb) : dBilin;
+    // [2] Full 2D JBU candidate.
+    float w00 = (1.0 - f.x) * (1.0 - f.y) * jbuColorWeight(cRef, c00);
+    float w10 = f.x * (1.0 - f.y) * jbuColorWeight(cRef, c10);
+    float w01 = (1.0 - f.x) * f.y * jbuColorWeight(cRef, c01);
+    float w11 = f.x * f.y * jbuColorWeight(cRef, c11);
+    float wSum = w00 + w10 + w01 + w11;
+    float dFull = (wSum > 1e-5) ? (w00 * d00 + w10 * d10 + w01 * d01 + w11 * d11) / wSum : dVert;
+    // [3] Slope-safe horizontal cap preserves strict monotonicity on max-cliff Lipschitz ramps.
+    float hJump = max(abs(d10 - d00), abs(d11 - d01));
+    float curSlope = absOff * hJump * fSize.x;
+    float movieW = max(float(textureSize(rgbTex, 0).x), 1.0);
+    float maxHCorr = max(0.0, (0.45 - curSlope) / max(absOff * movieW, 1e-4));
+    float hDelta = clamp(dFull - dVert, -maxHCorr, maxHCorr);
+    return clamp(dVert + hDelta, dMin, dMax);
+}
+
+float midDepth(vec2 q,vec2 delta,float wb,float absOff){
+    float dA = safeDepth(sampleDepthJbuPair(DA, A, clamp(q - delta, 0., 1.), absOff));
+    float dB = safeDepth(sampleDepthJbuPair(DB, B, clamp(q + delta, 0., 1.), absOff));
+    return mix(dA, dB, wb);
 }
 
 vec3 midRgb(vec2 q,vec2 delta,float wb){
@@ -966,21 +1123,26 @@ void main(){
         if(edgeMode==1){float a=edgeFadeAlpha(uv);color=vec4(color.rgb*a,a);}
         return;
     }
-    float s=eye==0?-offset:offset;
+    float maxHpX = min(offset * 0.45, max(0.0, 0.044 - offset));
+    float hpX = clamp(headParallax.x, -maxHpX, maxHpX);
+    float hpY = clamp(headParallax.y, -offset * 0.25, offset * 0.25);
+    float s = (eye == 0 ? -offset : offset) + hpX;
     // Use the same inverse as stereo2d. Flow only supplies reprojected
     // samples from the two real frames, never a spatial background patch.
-    float absOff=abs(s);
-    float finalX=p.x, finalDisp=0.0;
+    float absOff = max(abs(s), offset);
+    float finalX = p.x, finalY = p.y, finalDisp = 0.0;
     for(int it=0;it<5;it++){
-        vec2 q=vec2(clamp(finalX,rect.x,rect.x+rect.z),p.y);
+        vec2 q=vec2(clamp(finalX,rect.x,rect.x+rect.z),clamp(finalY,rect.y,rect.y+rect.w));
         vec2 delta=mid==0?vec2(0.):midDelta(q);
         float wb=mid==0?0.0:flowBlendWeight(q,delta);
-        float d=midDepth(q,delta,wb);
+        float d=midDepth(q,delta,wb,absOff);
         finalDisp=comfortableDisp(d-.5-convBase,absOff);
         finalX = p.x + s * finalDisp * rect.z;
+        finalY = p.y - hpY * finalDisp * rect.w;
     }
     float cx = clamp(finalX, rect.x, rect.x + rect.z);
-    vec2 q=vec2(cx,p.y);
+    float cy = clamp(finalY, rect.y, rect.y + rect.w);
+    vec2 q=vec2(cx,cy);
     vec2 delta=mid==0?vec2(0.):midDelta(q);
     float wb=mid==0?0.0:flowBlendWeight(q,delta);
     // If flow lands on different layers, keep the reference frame
@@ -1016,6 +1178,7 @@ void main(){
         stereo2dInvMovieSize=uniform(stereo2d,"invMovieSize");
         stereo2dEdgeMode=uniform(stereo2d,"edgeMode");
         stereo2dFadeStrength=uniform(stereo2d,"fadeStrength");
+        stereo2dHeadParallax=uniform(stereo2d,"headParallax");
         const char* samplerNames[]={"A","B","DA","DB","F","R"};
         for(int i=0;i<6;i++) intermediateSamplers[i]=uniform(intermediate,samplerNames[i]);
         intermediateMid=uniform(intermediate,"mid");intermediateOffset=uniform(intermediate,"offset");
@@ -1027,6 +1190,7 @@ void main(){
         intermediateEdgeMode=uniform(intermediate,"edgeMode");
         intermediateFadeStrength=uniform(intermediate,"fadeStrength");
         intermediateRect=uniform(intermediate,"sourceRect");
+        intermediateHeadParallax=uniform(intermediate,"headParallax");
         grayDepth=uniform(gray,"depthMap");grayPx=uniform(gray,"px");grayInverse=uniform(gray,"invGamma");
         grayFpsReal=uniform(gray,"fpsReal");grayFpsInterp=uniform(gray,"fpsInterp");grayInterpOn=uniform(gray,"interpOn");
         grayTimings=uniform(gray,"timings");
@@ -1066,8 +1230,9 @@ void main(){
         LOGI("INTERPOLATE capability=%d block=%dx%d",motionReady?1:0,bx,by);
         LOGI("INTERPOLATE active=%d requested=%d capability=%d",
              (app.interpolate&&motionReady)?1:0,app.interpolate?1:0,motionReady?1:0);
+        GLint mt=4096; glGetIntegerv(GL_MAX_TEXTURE_SIZE,&mt); maxTexSize=std::clamp(int(mt),512,4096);
+        ensureSourceTextures(app.sourceWidth.load(), app.sourceHeight.load(), app.renderWidth.load(), 0);
         for(int i=0;i<2;i++){
-            rgb[i]=makeTexture(1920,1080);
             if(motionReady){
                 lum[i]=makeTexture(960,536,GL_R8);
                 motionMap[i]=makeTexture(120,67,GL_RGBA16F);
@@ -1370,6 +1535,8 @@ void main(){
         const float safeConv=computeSafeConv(convBase+convAdj,shift,scrW,scrD);
         glUniform1f(stereo2dConv,safeConv);
         glUniform1i(stereo2dSbs,sbs);
+        const bool hpOn = app.headParallax.load() && !sbs && !inspection && shift > 0.f;
+        glUniform2f(stereo2dHeadParallax, hpOn ? app.headParallaxX.load() : 0.f, hpOn ? app.headParallaxY.load() : 0.f);
         const float dstAspect=float(w)/float(h);
         const float sa=std::max(aspect,0.01f);
         if(useCover){
@@ -1508,6 +1675,8 @@ void main(){
         const float convAdj=std::clamp(app.convBias.load(),-30,30)*0.001f;
         const float safeConv=computeSafeConv(convBase+convAdj,shift,scrW,scrD);
         glUniform1f(intermediateConv,safeConv);
+        const bool hpOn = app.headParallax.load() && !inspection && shift > 0.f;
+        glUniform2f(intermediateHeadParallax, hpOn ? app.headParallaxX.load() : 0.f, hpOn ? app.headParallaxY.load() : 0.f);
         for(int i=0;i<2;i++){
             const int vx=i*W+(effSlot-w)/2, vy=(H-h)/2;
             glViewport(vx,vy,w,h);
@@ -1607,6 +1776,9 @@ void main(){
         int lastCaptionMode=-1;
         bool lastDanmakuEnabled=false;
         int previousIndex=-1;
+        int64_t lastInferPts=0; double lastInferMs=0.; int consecutivePropagated=0;
+        bool hasAnchorDepth=false, hasPrevSmall=false, lumaSeeded=false;
+        int propSlot=0, propagated=0;
         auto stats=Clock::now(), fpsWin=Clock::now();
         int fpsRealCnt=0, fpsOutCnt=0,graphCount=0;
         uint64_t signalBase=0;
@@ -1666,7 +1838,7 @@ void main(){
         auto copySource=[&](int index){
             attach(fbo,rgb[index]);
             use(reduce,reduceTransform,reduceMovie);
-            glViewport(0,0,1920,1080);glDrawArrays(GL_TRIANGLES,0,3);
+            glViewport(0,0,rgbW,rgbH);glDrawArrays(GL_TRIANGLES,0,3);
         };
         while(!app.quit){
             updatePower();
@@ -1731,6 +1903,21 @@ void main(){
                 app.realFps=app.interpFps=0.f;
                 app.interpActive=false;
                 havePrevious=false;previousIndex=-1;sourcePeriod=0;app.outputPeriodNs=0;
+                lastInferPts=0; lastInferMs=0.; consecutivePropagated=0;
+                hasAnchorDepth=false; hasPrevSmall=false; lumaSeeded=false;
+                propSlot=0; propagated=0;
+            }
+            if (ensureSourceTextures(app.sourceWidth.load(), app.sourceHeight.load(), W, stereoModeNow)) {
+                if(pending.valid){
+                    rgbaReadback.cancel(pending.rgbaToken);
+                    motionReadback.cancel(pending.motionToken[0]);
+                    motionReadback.cancel(pending.motionToken[1]);
+                    pending.clear();
+                }
+                havePrevious = false; previousIndex = -1; hasAnchorDepth = false;
+                hasPrevSmall = false; consecutivePropagated = 0;
+                lastInferPts = 0; lastInferMs = 0.; lumaSeeded = false; propSlot = 0;
+                sourcePeriod = 0; app.outputPeriodNs = 0;
             }
             const bool danmakuNow=app.danmakuEnabled.load();
             if(sourceChanged||danmakuNow!=lastDanmakuEnabled){
@@ -1803,7 +1990,13 @@ void main(){
                 bool tookSignal=false;
 #if defined(PILI_DA2_VARIANT) && !defined(PILI_DA2_E8)
                 const auto nextSignal=app.signaled.load();
-                if(!interpolation&&!changed&&nextSignal!=got&&app.playing&&!app.preview&&
+                const float pfTrackFps = app.trackFps.load();
+                const bool pfCanDecouple = !interpolation && motionReady && strength > 0 &&
+                    app.decoupledDepth.load() && disparityGpu.init() && disparityGpu.hasImgStore;
+                const bool pfHighRateOrSlow = (pfTrackFps >= 45.f) ||
+                    (sourcePeriod > 0 && sourcePeriod <= 22000000LL) ||
+                    (sourcePeriod > 0 && lastInferMs * 1.05 > double(sourcePeriod) * 1e-6);
+                if(!interpolation&&!changed&&!(pfCanDecouple&&pfHighRateOrSlow)&&nextSignal!=got&&app.playing&&!app.preview&&
                    !app.quit&&!app.videoSbs&&app.stream==stream&&app.epoch==epoch&&
                    app.revision.load()==serial){
                     tookSignal=true;
@@ -1844,15 +2037,16 @@ void main(){
                     app.outputPeriodNs=interpolation?std::max<int64_t>(1,sourcePeriod/2):sourcePeriod;
                 }
                 previousIndex=pi;previousPts=ppts;havePrevious=true;
+                lastInferPts = ppts; lastInferMs = aiMs; consecutivePropagated = 0; hasAnchorDepth = true; hasPrevSmall = true;
                 if(inspectionChanged||reset)
                     LOGI("DEPTH rendered=%d view=%d source=%dx%d",strength!=0||inspect,inspect,pzip.w,pzip.h);
                 flushFps(interpolation);
                 if(millis(stats)>3000){
-                    LOGI("VIDEO stream=%d mode=%d level=%d frames=%d inferred=%d skipped=%d fps=%.2f avg=%.2f max=%.2f infer=%.2f ncnn=%.2f mot=%.2f dispHostMs=%.2f pts=%lld eye=%dx%d pbo=async misses=%d scale=%.2f waits=%d prefetched=%d trackFps=%.3f signalFps=%.2f graphMs=%.2f",
+                    LOGI("VIDEO stream=%d mode=%d level=%d frames=%d inferred=%d skipped=%d fps=%.2f avg=%.2f max=%.2f infer=%.2f ncnn=%.2f mot=%.2f dispHostMs=%.2f pts=%lld eye=%dx%d pbo=async misses=%d scale=%.2f waits=%d prefetched=%d trackFps=%.3f signalFps=%.2f graphMs=%.2f propagated=%d",
                         stream,mode,strength,frames,inferred,skips,1000*frames/millis(stats),work/frames,maxMs,
                         inferTotal/inferred,ncnnTotal/inferred,motionTotal/inferred,dispTotal/inferred,
-                        (long long)ppts,W,videoHeight(W),pboMiss,pzip.sceneScale,pboWaits,prefetched,app.trackFps.load(),signalFps,graphMs);
-                    stats=Clock::now();frames=inferred=skips=pboMiss=pboWaits=prefetched=0;
+                        (long long)ppts,W,videoHeight(W),pboMiss,pzip.sceneScale,pboWaits,prefetched,app.trackFps.load(),signalFps,graphMs,propagated);
+                    stats=Clock::now();frames=inferred=skips=pboMiss=pboWaits=prefetched=0;propagated=0;
                     inferTotal=ncnnTotal=motionTotal=dispTotal=work=maxMs=0;
                 }
                 if(tookSignal)continue;
@@ -1916,6 +2110,68 @@ void main(){
 #endif
             const bool needFlow=interpolation||reproject;
             const int64_t delta=timestamp-previousPts;
+            bool smallSwapped=false;
+            const float trackFpsNow = app.trackFps.load();
+            const bool canDecouple = !interpolation && !reproject && motionReady && strength > 0 &&
+                app.decoupledDepth.load() && disparityGpu.init() && disparityGpu.hasImgStore;
+            const bool highRateOrSlow = (trackFpsNow >= 45.f) ||
+                (sourcePeriod > 0 && sourcePeriod <= 22000000LL) ||
+                (sourcePeriod > 0 && lastInferMs * 1.05 > double(sourcePeriod) * 1e-6);
+            if(canDecouple && highRateOrSlow){
+                copyLuma(rgb[cur], lum[cur]);
+                DepthCadenceInput dcIn;
+                dcIn.ptsNs = timestamp;
+                dcIn.lastInferPtsNs = lastInferPts;
+                dcIn.sourcePeriodNs = sourcePeriod;
+                dcIn.trackFps = trackFpsNow;
+                dcIn.lastInferMs = lastInferMs;
+                dcIn.consecutivePropagated = consecutivePropagated;
+                dcIn.enabled = app.decoupledDepth.load();
+                dcIn.motionReady = motionReady && lumaSeeded && hasPrevSmall;
+                dcIn.interpolating = interpolation;
+                dcIn.hasAnchorDepth = hasAnchorDepth;
+                dcIn.sceneCut = false;
+                dcIn.settingsChanged = changed || reset;
+                dcIn.pausedOrPreview = !app.playing.load() || preview;
+                if(havePrevious && previousIndex >= 0 && delta > 0 && decideDepthAction(dcIn) == DepthAction::PropagateFlow){
+                    while(glGetError()!=GL_NO_ERROR){}
+                    estimate(lum[previousIndex], lum[cur], motionMap[0]);
+                    estimate(lum[cur], lum[previousIndex], motionMap[1]);
+                    const GLenum flowErr = glGetError();
+                    if(flowErr == GL_NO_ERROR){
+                        zip.ensurePropagateTextures();
+                        std::swap(zip.small, zip.prevSmall);
+                        smallSwapped = true;
+                        reduceSource(zip, rgb[cur]);
+                        GLuint srcDepth = (consecutivePropagated == 0) ? zip.depth : zip.propDepth[propSlot ^ 1];
+                        GLuint dstDepth = zip.propDepth[propSlot];
+                        const float effShift = effectiveShift(strength, baseline, zip.sceneScale, spaceDepth);
+                        if(disparityGpu.propagateDepth(srcDepth, dstDepth, zip.small, zip.prevSmall, motionMap[0], motionMap[1], zip.w, zip.h, effShift, app.aspect.load(), true)){
+                            propSlot ^= 1;
+                            int slot=reserveFrame(); if(slot<0)break;
+                            auto& frame=app.frames[slot];
+                            draw2d(frame, rgb[cur], dstDepth, W, app.aspect.load(), strength, baseline, inspect, spaceDepth, stereoModeNow, zip.convState, zip.sceneScale, &zip, coverFit, edgeMode, fadeStrength);
+                            if(!publish(frame,slot,stream,mode,strength,timestamp,count,started))break;
+                            consecutivePropagated++; propagated++; frames++; fpsRealCnt++; fpsOutCnt++;
+                            work += millis(started); maxMs = std::max(maxMs, millis(started));
+                            if(havePrevious && timestamp>previousPts){
+                                const int64_t dNs = timestamp-previousPts;
+                                if(dNs>=1000000LL && dNs<=200000000LL)
+                                    sourcePeriod = sourcePeriod?std::llround(.8*double(sourcePeriod)+.2*double(dNs)):dNs;
+                            }
+                            app.outputPeriodNs = sourcePeriod;
+                            previousIndex = cur; previousPts = timestamp; havePrevious = true;
+                            lumaSeeded = true; hasPrevSmall = true;
+                            flushFps(false);
+                            continue;
+                        }
+                    } else {
+                        LOGE("glTexEstimateMotionQCOM failed in decoupled cadence (0x%x); disabling motion estimation",(unsigned)flowErr);
+                        motionReady=false; app.interpolationAvailable=false;
+                        interpolation=false; zip.history=false; zip.stabilizer.reset(); disparityGpu.resetTemporal();
+                    }
+                }
+            }
             bool pair=needFlow && havePrevious && delta>0;
             if(needFlow){
                 // Always seed the next pair even when this pair has a PTS gap.
@@ -1950,6 +2206,11 @@ void main(){
             }
             const int prevIndexBeforeQueue=previousIndex;
             const bool havePreviousBeforeQueue=havePrevious;
+            if(canDecouple && highRateOrSlow){
+                zip.ensurePropagateTextures();
+                if(hasPrevSmall && !smallSwapped) std::swap(zip.small, zip.prevSmall);
+                lumaSeeded = true;
+            }
             if(!queueCapture(zip,cur,timestamp,started,interpolation&&pair)){
                 previousIndex=prevIndexBeforeQueue;
                 havePrevious=havePreviousBeforeQueue;

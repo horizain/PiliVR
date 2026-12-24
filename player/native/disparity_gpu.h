@@ -1,5 +1,18 @@
 #pragma once
+#ifdef __ANDROID__
 #include "common.h"
+#else
+#include <EGL/egl.h>
+#include <GLES3/gl31.h>
+#include <GLES2/gl2ext.h>
+#endif
+#ifndef LOGI
+#define LOGI(...) ((void)0)
+#endif
+#ifndef LOGE
+#include <cstdio>
+#define LOGE(...) do { std::fprintf(stderr, __VA_ARGS__); std::fprintf(stderr, "\n"); } while(0)
+#endif
 #include "disparity.h"
 #include "temporal_depth.h"
 #include <algorithm>
@@ -34,11 +47,16 @@ struct DisparityGpu {
     GLuint pBox7Relief=0;
     GLuint pLipH=0,pLipV=0;
     GLuint pNarrowErode=0,pNarrowProtect=0,pLipProtH=0,pLipProtV=0,pLipProtVImg=0;
+    GLuint pDepthPropagate=0,pLipVImg=0;
     bool hasImgStore=false;
 
     ProgLoc lDespike, lGuidedInitH4, lGuidedV4AB, lBoxR2AB;
     ProgLoc lChromaDistBlend, lChromaBilat, lBox7Relief, lLipH, lLipV;
-    ProgLoc lNarrowErode, lNarrowProtect, lLipProtH, lLipProtV, lLipProtVImg;
+    ProgLoc lNarrowErode, lNarrowProtect, lLipProtH, lLipProtV, lLipProtVImg, lLipVImg;
+    struct PropLoc {
+        GLint uW=-1,uH=-1,uHalfLimit=-1;
+        GLint uPrevDepth=-1,uCurGuide=-1,uPrevGuide=-1,uFwd=-1,uRev=-1;
+    } lProp;
     struct TempLoc {
         GLint uW=-1, uH=-1, uGuide=-1, uReset=-1;
         GLint uFlow=-1, uFwd=-1, uRev=-1;
@@ -66,6 +84,7 @@ struct DisparityGpu {
     GLuint bDRD=0,bV=0,bBoxTmp=0;
 
     static GLuint compileCompute(const char* src,const char* name,const char* fullHeader=nullptr){
+        (void)name;
         GLuint s=glCreateShader(GL_COMPUTE_SHADER);
 #ifdef PILI_DA2_E8
         if(std::strcmp(name,"temporal")==0){
@@ -461,6 +480,135 @@ void main(){
 }
 )glsl","lipV");
 
+        const char* lipVStoreSrc=R"glsl(#version 310 es
+layout(local_size_x=64,local_size_y=1,local_size_z=1) in;
+layout(std430,binding=0) buffer UpperB { float upperB[]; };
+layout(std430,binding=1) buffer SurfB { float surfB[]; };
+#ifdef STORE_IMG
+layout(rgba16f,binding=0) writeonly uniform highp image2D uOutImg;
+#endif
+uniform int uW,uH;
+uniform float uDx,uDy;
+float combineEnvelopes(float upper,float lower){
+    const float knee=0.42;
+    float gap=max(0.0,upper-lower);
+    float t=min(gap,knee);
+    return lower+(gap-t)+t*t*(0.5/knee);
+}
+void main(){
+    int x=int(gl_GlobalInvocationID.x);
+    if(x>=uW) return;
+    float u=upperB[x];
+    float s=surfB[x];
+    for(int y=1;y<uH;y++){
+        int i=y*uW+x;
+        u=max(upperB[i],u-uDy);
+        s=min(surfB[i],s+uDy);
+        upperB[i]=u;
+        surfB[i]=s;
+    }
+    u=upperB[(uH-1)*uW+x];
+    s=surfB[(uH-1)*uW+x];
+    float room=uDx*float(min(x,uW-1-x));
+    float val=clamp(combineEnvelopes(u,s),0.5-room,0.5+room);
+    surfB[(uH-1)*uW+x]=val;
+#ifdef STORE_IMG
+    imageStore(uOutImg,ivec2(x,uH-1),vec4(val,0.0,0.0,1.0));
+#endif
+    for(int y=uH-2;y>=0;y--){
+        int i=y*uW+x;
+        u=max(upperB[i],u-uDy);
+        s=min(surfB[i],s+uDy);
+        upperB[i]=u;
+        val=clamp(combineEnvelopes(u,s),0.5-room,0.5+room);
+        surfB[i]=val;
+#ifdef STORE_IMG
+        imageStore(uOutImg,ivec2(x,y),vec4(val,0.0,0.0,1.0));
+#endif
+    }
+}
+)glsl";
+        pLipVImg=compileCompute(lipVStoreSrc,"lipVImg","#version 310 es\n#define STORE_IMG 1\n");
+
+        // Optical-flow depth propagation for decoupled cadence: warps prevDepth via
+        // QCOM flow with FB + photometric confidence, snaps to current RGB edges,
+        // and leaves temporal history untouched.
+        pDepthPropagate=compileCompute(R"glsl(#version 310 es
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+layout(std430,binding=0) writeonly buffer OutUpper { float upperB[]; };
+layout(std430,binding=1) writeonly buffer OutSurf { float surfB[]; };
+uniform sampler2D uPrevDepth;
+uniform sampler2D uCurGuide;
+uniform sampler2D uPrevGuide;
+uniform highp sampler2D uFwd;
+uniform highp sampler2D uRev;
+uniform int uW, uH;
+uniform float uHalfLimit;
+
+float fastExpNeg(float x){
+    return 1.0/(1.0+x+0.5*x*x+0.166667*x*x*x);
+}
+float rgbDist2(vec3 a, vec3 b){
+    vec3 d=a-b;
+    return dot(d,d);
+}
+float sampleMixed(vec2 pUv, vec2 sUv, float w){
+    float dw=textureLod(uPrevDepth,clamp(pUv,vec2(0.0),vec2(1.0)),0.0).r;
+    float ds=textureLod(uPrevDepth,clamp(sUv,vec2(0.0),vec2(1.0)),0.0).r;
+    if(isnan(dw)||isinf(dw)) dw=ds;
+    if(isnan(ds)||isinf(ds)) ds=0.5;
+    return mix(ds,dw,w);
+}
+void main(){
+    int x=int(gl_GlobalInvocationID.x);
+    int y=int(gl_GlobalInvocationID.y);
+    if(x>=uW||y>=uH) return;
+    int i=y*uW+x;
+    vec2 size=vec2(float(uW),float(uH));
+    vec2 uv=(vec2(float(x),float(y))+0.5)/size;
+    float minD=0.5-uHalfLimit, maxD=0.5+uHalfLimit;
+
+    vec2 rev=textureLod(uRev,uv,0.0).rg;
+    bool revOk=!any(isnan(rev))&&!any(isinf(rev))&&dot(rev,rev)<=16384.0;
+    if(!revOk) rev=vec2(0.0);
+    vec2 refSize=max(vec2(textureSize(uRev,0))*8.0,vec2(1.0));
+    vec2 prevUv=uv+rev/refSize;
+    bool inBounds=all(greaterThanEqual(prevUv,vec2(0.0)))&&all(lessThanEqual(prevUv,vec2(1.0)));
+    vec2 prevUvC=clamp(prevUv,vec2(0.0),vec2(1.0));
+
+    vec2 fwd=textureLod(uFwd,prevUvC,0.0).rg;
+    bool fwdOk=!any(isnan(fwd))&&!any(isinf(fwd))&&dot(fwd,fwd)<=16384.0;
+    float err=length(rev+fwd);
+    float mag=length(rev)+length(fwd);
+    float fbConf=(inBounds&&revOk&&fwdOk)?clamp(1.0-err/(2.5+0.08*mag),0.0,1.0):0.0;
+
+    vec3 cCur=texelFetch(uCurGuide,ivec2(x,y),0).rgb;
+    vec3 cPrevW=textureLod(uPrevGuide,prevUvC,0.0).rgb;
+    vec3 cPrev0=texelFetch(uPrevGuide,ivec2(x,y),0).rgb;
+    float eW=length(cCur-cPrevW);
+    float e0=length(cCur-cPrev0);
+    float photoConf=clamp(1.0-eW/0.25,0.0,1.0);
+    if(eW>e0+0.08) photoConf*=0.25;
+    float warpW=fbConf*photoConf;
+
+    float dBase=sampleMixed(prevUvC,uv,warpW);
+    vec2 dxStep=vec2(1.0/size.x,0.0), dyStep=vec2(0.0,1.0/size.y);
+    float dL=sampleMixed(prevUv-dxStep,uv-dxStep,warpW);
+    float dR=sampleMixed(prevUv+dxStep,uv+dxStep,warpW);
+    float dU=sampleMixed(prevUv-dyStep,uv-dyStep,warpW);
+    float dD=sampleMixed(prevUv+dyStep,uv+dyStep,warpW);
+    float wL=fastExpNeg(rgbDist2(cCur,texelFetch(uCurGuide,ivec2(max(x-1,0),y),0).rgb)*28.0);
+    float wR=fastExpNeg(rgbDist2(cCur,texelFetch(uCurGuide,ivec2(min(uW-1,x+1),y),0).rgb)*28.0);
+    float wU=fastExpNeg(rgbDist2(cCur,texelFetch(uCurGuide,ivec2(x,max(y-1,0)),0).rgb)*28.0);
+    float wD=fastExpNeg(rgbDist2(cCur,texelFetch(uCurGuide,ivec2(x,min(uH-1,y+1)),0).rgb)*28.0);
+    float dOut=(dBase+wL*dL+wR*dR+wU*dU+wD*dD)/(1.0+wL+wR+wU+wD);
+    if(isnan(dOut)||isinf(dOut)) dOut=0.5;
+    dOut=clamp(dOut,minD,maxD);
+    upperB[i]=dOut;
+    surfB[i]=dOut;
+}
+)glsl","depthPropagate");
+
         // 9c. Multi-scale 1D horizontal flat erosion (shared-memory tiled; also preserves remapped d_rem copy)
         pNarrowErode=compileCompute(R"glsl(#version 310 es
 layout(local_size_x=64,local_size_y=1,local_size_z=1) in;
@@ -786,7 +934,8 @@ void main(){
 
         ok = pTemporal && pDespike && pGuidedInitH4 && pGuidedV4AB && pBoxR2AB
           && pChromaDistBlend && pChromaBilat && pBox7Relief
-          && pLipH && pLipV && pNarrowErode && pNarrowProtect && pLipProtH && pLipProtV;
+          && pLipH && pLipV && pNarrowErode && pNarrowProtect && pLipProtH && pLipProtV
+          && pDepthPropagate;
         if(ok){
             auto cacheLoc=[](GLuint p,const char* e1=nullptr,const char* e2=nullptr){
                 ProgLoc l;
@@ -811,6 +960,17 @@ void main(){
             lLipProtH=cacheLoc(pLipProtH,"uDx");
             lLipProtV=cacheLoc(pLipProtV,"uDx","uDy");
             if(pLipProtVImg) lLipProtVImg=cacheLoc(pLipProtVImg,"uDx","uDy");
+            if(pLipVImg) lLipVImg=cacheLoc(pLipVImg,"uDx","uDy");
+            if(pDepthPropagate){
+                lProp.uW=glGetUniformLocation(pDepthPropagate,"uW");
+                lProp.uH=glGetUniformLocation(pDepthPropagate,"uH");
+                lProp.uHalfLimit=glGetUniformLocation(pDepthPropagate,"uHalfLimit");
+                lProp.uPrevDepth=glGetUniformLocation(pDepthPropagate,"uPrevDepth");
+                lProp.uCurGuide=glGetUniformLocation(pDepthPropagate,"uCurGuide");
+                lProp.uPrevGuide=glGetUniformLocation(pDepthPropagate,"uPrevGuide");
+                lProp.uFwd=glGetUniformLocation(pDepthPropagate,"uFwd");
+                lProp.uRev=glGetUniformLocation(pDepthPropagate,"uRev");
+            }
 
             lTemp.uW=glGetUniformLocation(pTemporal,"uW");
             lTemp.uH=glGetUniformLocation(pTemporal,"uH");
@@ -1087,6 +1247,94 @@ void main(){
         return true;
     }
 
+    // Decoupled-cadence propagation pass: warps prevDepth into the current frame's
+    // guide/flow and writes a Lipschitz surface into outDepthTex without reading or
+    // mutating temporal stabilizer state or fgScaleState.
+    bool propagateDepth(GLuint prevDepthTex, GLuint outDepthTex, GLuint curGuideTex, GLuint prevGuideTex,
+                        GLuint fwdFlowTex, GLuint revFlowTex, int w, int h, float shift, float aspect,
+                        bool outRgba16f = true){
+        if(!init()||!pDepthPropagate||!prevDepthTex||!outDepthTex||!curGuideTex||!prevGuideTex
+           ||!fwdFlowTex||!revFlowTex||w<=0||h<=0||!std::isfinite(shift)||shift<=0.f) return false;
+        if(outRgba16f&&!pLipVImg) return false;
+        if(!std::isfinite(aspect)||aspect<=0.f) aspect=float(w)/float(std::max(1,h));
+        if(!ensureSize(w,h)) return false;
+
+        const GLuint gx=(GLuint(w)+7u)/8u;
+        const GLuint gy=(GLuint(h)+7u)/8u;
+        const GLuint gh=(GLuint(h)+63u)/64u;
+        const GLuint gw=(GLuint(w)+63u)/64u;
+        const float dx=std::min(Disparity::kLipDx,Disparity::kLipDxShift*shift)/(shift*w);
+        const float dy=std::min(Disparity::kLipDy,Disparity::kLipDyShift*shift)/(shift*h*aspect);
+        const float halfLimit=std::min(.5f,.045f/std::max(shift,1.e-6f));
+
+        const GLuint bOut=bOutRing[outSlot];
+        outSlot=(outSlot+1)%kOutSlots;
+        bOutLast=bOut;
+
+        while(glGetError()!=GL_NO_ERROR){}
+
+        // 1. Flow warp + confidence blend + single-pass 5-tap bilateral edge snap.
+        glUseProgram(pDepthPropagate);
+        glUniform1i(lProp.uW,w);
+        glUniform1i(lProp.uH,h);
+        glUniform1f(lProp.uHalfLimit,halfLimit);
+        const GLuint texes[5]={prevDepthTex,curGuideTex,prevGuideTex,fwdFlowTex,revFlowTex};
+        const GLint samplers[5]={lProp.uPrevDepth,lProp.uCurGuide,lProp.uPrevGuide,lProp.uFwd,lProp.uRev};
+        for(int i=0;i<5;++i){
+            glActiveTexture(GL_TEXTURE0+i);
+            glBindTexture(GL_TEXTURE_2D,texes[i]);
+            glUniform1i(samplers[i],i);
+        }
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bV);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bOut);
+        glDispatchCompute(gx,gy,1);
+        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+
+        // 2. Lipschitz Horizontal.
+        glUseProgram(pLipH);
+        glUniform1i(lLipH.uW,w);
+        glUniform1i(lLipH.uH,h);
+        glUniform1f(lLipH.uExtra1,dx);
+        glDispatchCompute(gh,1,1);
+        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+
+        // 3. Lipschitz Vertical + Combine (+ imageStore into outDepthTex).
+        if(outRgba16f&&pLipVImg){
+            glUseProgram(pLipVImg);
+            glUniform1i(lLipVImg.uW,w);
+            glUniform1i(lLipVImg.uH,h);
+            glUniform1f(lLipVImg.uExtra1,dx);
+            glUniform1f(lLipVImg.uExtra2,dy);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bV);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bOut);
+            glBindImageTexture(0,outDepthTex,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA16F);
+            glDispatchCompute(gw,1,1);
+            glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT|GL_SHADER_STORAGE_BARRIER_BIT);
+            glBindImageTexture(0,0,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA16F);
+        }else{
+            glUseProgram(pLipV);
+            glUniform1i(lLipV.uW,w);
+            glUniform1i(lLipV.uH,h);
+            glUniform1f(lLipV.uExtra1,dx);
+            glUniform1f(lLipV.uExtra2,dy);
+            glDispatchCompute(gw,1,1);
+            glMemoryBarrier(GL_PIXEL_BUFFER_BARRIER_BIT|GL_SHADER_STORAGE_BARRIER_BIT);
+            glBindBuffer(GL_PIXEL_UNPACK_BUFFER,bOut);
+            glBindTexture(GL_TEXTURE_2D,outDepthTex);
+            glTexSubImage2D(GL_TEXTURE_2D,0,0,0,w,h,GL_RED,GL_FLOAT,nullptr);
+            glBindBuffer(GL_PIXEL_UNPACK_BUFFER,0);
+        }
+
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER,0);
+        for(int i=4;i>=0;--i){
+            glActiveTexture(GL_TEXTURE0+i);
+            glBindTexture(GL_TEXTURE_2D,0);
+        }
+        glActiveTexture(GL_TEXTURE0);
+        glUseProgram(0);
+        return glGetError()==GL_NO_ERROR;
+    }
+
     // Optional low-frequency telemetry readback (called once every 3s for stats log).
     bool readback(std::vector<float>& dst,int w,int h){
         if(!ok||!bOutLast||w!=allocW||h!=allocH) return false;
@@ -1105,7 +1353,8 @@ void main(){
     ~DisparityGpu(){
         GLuint progs[]={pTemporal,pDespike,pGuidedInitH4,pGuidedV4AB,pBoxR2AB,
                         pChromaDistBlend,pChromaBilat,pBox7Relief,pLipH,pLipV,
-                        pNarrowErode,pNarrowProtect,pLipProtH,pLipProtV,pLipProtVImg};
+                        pNarrowErode,pNarrowProtect,pLipProtH,pLipProtV,pLipProtVImg,
+                        pDepthPropagate,pLipVImg};
         for(GLuint p:progs) if(p) glDeleteProgram(p);
         for(GLuint b:bRawRing) if(b) glDeleteBuffers(1,&b);
         for(GLuint b:bOutRing) if(b) glDeleteBuffers(1,&b);
