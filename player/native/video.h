@@ -2,6 +2,8 @@
 #include "common.h"
 #include "qnn_depth.h"
 #include "caption_gl.h"
+#include "caption.h"
+#include "overlay_mask.h"
 #include "temporal_depth.h"
 #include "disparity.h"
 #include "disparity_gpu.h"
@@ -114,6 +116,7 @@ struct Zip {
     pilivr::TemporalFrameParams lastTempParams{};
     ActiveFrameRect lastActiveRect{};
     GLuint small=0,depth=0,priorDepthTex=0;
+    GLuint overlayMaskTex = 0;
     GLuint prevSmall=0, propDepth[2]{};
     std::vector<uint8_t> rgba;
     std::vector<float> smooth,lastLuma,previousDepth,previousLuma,motFwdF,motRevF;
@@ -179,7 +182,7 @@ struct Zip {
         LOGI("ZipDepth %dx%d %s ready %.0f ms",w,h,usingQnn?"QNN-HTP-V69":"Vulkan",millis(t));
     }
     ~Zip(){glDeleteTextures(1,&small);glDeleteTextures(1,&depth);glDeleteTextures(1,&priorDepthTex);
-        glDeleteTextures(1,&prevSmall);glDeleteTextures(2,propDepth);}
+        glDeleteTextures(1,&prevSmall);glDeleteTextures(2,propDepth);glDeleteTextures(1,&overlayMaskTex);}
     void retainMotionPrior(){
         // Normal stabilization owns its history. A valid midpoint also needs
         // the previous maps while normalization overwrites both current maps.
@@ -195,6 +198,13 @@ struct Zip {
         std::swap(depth,priorDepthTex);
     }
     void ensurePropagateTextures(){ if(!prevSmall)prevSmall=makeTexture(w,h); if(!propDepth[0])propDepth[0]=makeTexture(w,h,GL_RGBA16F); if(!propDepth[1])propDepth[1]=makeTexture(w,h,GL_RGBA16F); }
+    void uploadOverlayMask(const uint8_t* data){
+        if(!data)return;
+        if(!overlayMaskTex)overlayMaskTex=makeTexture(w,h,GL_R8);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D,overlayMaskTex);
+        glTexSubImage2D(GL_TEXTURE_2D,0,0,0,w,h,GL_RED,GL_UNSIGNED_BYTE,data);
+    }
     static float luma709(const uint8_t* p){
         return (0.2126f*p[0]+0.7152f*p[1]+0.0722f*p[2])*(1.f/255.f);
     }
@@ -286,7 +296,8 @@ struct Zip {
         return sampled>0 && changed*10>sampled*3;
     }
     bool infer(bool useMotionPrior=false,bool externalCut=false,bool skipCpuTemporal=false,
-               bool keepMotionHistory=false,bool inspect=false,DepthCadenceInput frame={}) {
+               bool keepMotionHistory=false,bool inspect=false,DepthCadenceInput frame={},
+               const uint8_t* overlayMask=nullptr) {
         const float* raw=nullptr;
         if(usingQnn){
             if(qnn->recurrent()){
@@ -312,24 +323,35 @@ struct Zip {
             raw=static_cast<const float*>(output.data);
         }
 #endif
-        const bool cut=normalize(raw,useMotionPrior,externalCut,skipCpuTemporal,keepMotionHistory);
+        const bool cut=normalize(raw,useMotionPrior,externalCut,skipCpuTemporal,keepMotionHistory,overlayMask);
         if(usingQnn && (!history || (cut && !frame.sceneCut)))qnn->resetState();
         return cut;
     }
     bool normalize(const float* raw,bool useMotionPrior,bool externalCut,bool skipCpuTemporal,
-                   bool keepMotionHistory){
+                   bool keepMotionHistory,const uint8_t* overlayMask=nullptr){
         // Detect and exclude cinemascope letterbox / 4:3 pillarbox black bars from
         // percentile normalization and scene-cut statistics so black bars never crush
         // dark-scene dynamic range or trigger depth breathing.
         const ActiveFrameRect active=detectActiveFrameRGBA(rgba.data(),w,h);
         lastActiveRect=active;
         const int activeN=active.width()*active.height();
+        int unmaskedN=0,firstIdx=active.y0*w+active.x0;
+        if(overlayMask){
+            for(int y=active.y0;y<active.y1;++y){
+                const int row=y*w;
+                for(int x=active.x0;x<active.x1;++x){
+                    if(overlayMask[row+x]<128){if(unmaskedN==0)firstIdx=row+x;++unmaskedN;}
+                }
+            }
+            if(unmaskedN<32){overlayMask=nullptr;unmaskedN=activeN;firstIdx=active.y0*w+active.x0;}
+        }
+        const int histN=overlayMask?unmaskedN:activeN;
         // Check the entire prediction, including bars. A reduction vectorizes
         // without an early-exit branch at every pixel.
         unsigned invalid=0;
         for(int i=0;i<n;++i)invalid|=unsigned(!std::isfinite(raw[i]));
         if(invalid){flat();return true;}
-        const float first=raw[active.y0*w+active.x0];
+        const float first=raw[firstIdx];
         float lower[4]={first,first,first,first},upper[4]={first,first,first,first};
         int lumMin=255,lumMax=0,changed=0,sampled=0;
         const bool fullLuma=keepMotionHistory||useMotionPrior;
@@ -345,12 +367,20 @@ struct Zip {
                 const float previous=lastLuma[index];
                 if(!fullLuma)lastLuma[index]=ly;
                 if(!inside||i<begin||i>=end)continue;
+                if(overlayMask && overlayMask[i]>=128)continue;
                 const int yi=int(ly*255.f);
                 lumMin=std::min(lumMin,yi);lumMax=std::max(lumMax,yi);
                 changed+=(std::abs(ly-previous)>.14f);
                 ++sampled;
             }
             if(!inside)continue;
+            if(overlayMask){
+                for(int i=begin;i<end;++i){
+                    if(overlayMask[i]>=128)continue;
+                    lower[0]=std::min(raw[i],lower[0]);upper[0]=std::max(raw[i],upper[0]);
+                }
+                continue;
+            }
             // Independent lanes avoid a frame-long serial min/max reduction.
             int i=begin;
             for(;i+4<=end;i+=4){
@@ -370,11 +400,12 @@ struct Zip {
         for(int y=active.y0;y<active.y1;y++){
             const int row=y*w;
             for(int x=active.x0;x<active.x1;x++){
+                if(overlayMask && overlayMask[row+x]>=128)continue;
                 counts[std::clamp(int((raw[row+x]-lo)*scale),0,511)]++;
             }
         }
         auto pctBin=[&](int p)->int{
-            int acc=0,target=activeN*p/100;
+            int acc=0,target=histN*p/100;
             for(int k=0;k<512;k++){
                 acc+=counts[k];
                 if(acc>=target) return k;
@@ -428,12 +459,12 @@ struct Zip {
         if(!useMotionPrior){
             if(skipCpuTemporal){
                 lastTempParams=stabilizer.estimateParamsRGBA(smooth.data(),rgba.data(),sceneCut,
-                    active.x0,active.y0,active.x1,active.y1);
+                    active.x0,active.y0,active.x1,active.y1,overlayMask);
                 finalCut=lastTempParams.sceneCut;
             }else{
                 lastTempParams=pilivr::TemporalFrameParams{};
                 const auto tst=stabilizer.processRGBA(smooth.data(),rgba.data(),sceneCut,
-                    active.x0,active.y0,active.x1,active.y1);
+                    active.x0,active.y0,active.x1,active.y1,overlayMask);
                 finalCut=tst.sceneCut;
             }
         }else{
@@ -477,6 +508,7 @@ struct Movie {
     bool gpuSurface=false;
 #endif
     CaptionFilter captionFilter;
+    pilivr::OverlayMaskBuilder overlayMaskBuilder;
     CaptionLayers captions;
     CaptionBox captionBox;
     int captionBoxW=0,captionBoxH=0;
@@ -1489,11 +1521,15 @@ void main(){
                                 GL_RGBA,GL_UNSIGNED_BYTE,zip.rgba.data()+4*zip.w*captionBox.top);
             }
         }
+        const bool hudEnabled = app.hudMaskEnabled.load();
+        overlayMaskBuilder.update(zip.rgba.data(), zip.w, zip.h, captionBox, hudEnabled, cut);
+        const uint8_t* overlayMaskPtr = overlayMaskBuilder.maskPtrIfActive();
+        if (overlayMaskPtr) zip.uploadOverlayMask(overlayMaskPtr);
         const auto tNcnn=Clock::now();
         DepthCadenceInput frame;
         frame.ptsNs=pending.timestamp;
         frame.pausedOrPreview=pending.pausedOrPreview||!app.playing.load();
-        const bool inferCut=zip.infer(useMotion,cut,gpuTemporal,interpolation,app.inspection!=0,frame);
+        const bool inferCut=zip.infer(useMotion,cut,gpuTemporal,interpolation,app.inspection!=0,frame,overlayMaskPtr);
         if(inferCut) cut=true;
         ncnnMs=millis(tNcnn);
         motionMs=0;
@@ -1510,9 +1546,10 @@ void main(){
 #if PILI_TEST
         diag.begin("disp",zip.w);
 #endif
+        const DisparityPreset preset = DisparityPreset::fromInt(app.contentPreset.load());
         const bool gpuOk=disparityGpu.run(zip.smooth.data(),zip.small,zip.depth,zip.w,zip.h,effectiveShift,aspect,
                              runGpuTemp ? &zip.lastTempParams : nullptr,
-                             pending.reproject ? motionMap[0] : 0, pending.reproject ? motionMap[1] : 0, true);
+                             pending.reproject ? motionMap[0] : 0, pending.reproject ? motionMap[1] : 0, true,preset);
 #if PILI_TEST
         diag.end(gpuOk);
         gpuSurface=gpuOk;
@@ -1521,9 +1558,9 @@ void main(){
             if(gpuTemporal){
                 const auto& active=zip.lastActiveRect;
                 zip.stabilizer.processRGBA(zip.smooth.data(),zip.rgba.data(),cut,
-                    active.x0,active.y0,active.x1,active.y1);
+                    active.x0,active.y0,active.x1,active.y1,overlayMaskPtr);
             }
-            const float* data=disparity.prepare(zip.smooth.data(),zip.w,zip.h,effectiveShift,aspect,1.f,zip.rgba.data());
+            const float* data=disparity.prepare(zip.smooth.data(),zip.w,zip.h,effectiveShift,aspect,1.f,zip.rgba.data(),preset);
             const size_t nPix=size_t(zip.w)*size_t(zip.h);
             cpuDepthRgba.resize(nPix*4);
             for(size_t i=0;i<nPix;++i){
@@ -1932,6 +1969,7 @@ void main(){
             }
             if(reset){
                 captionBox={};
+                overlayMaskBuilder.reset();
                 if(sourceChanged||captionsNow!=lastCaptionMode){
                     hasSubtitle=false;
                     subtitleRetries=0;
@@ -2225,7 +2263,7 @@ void main(){
                     } else {
                         LOGE("glTexEstimateMotionQCOM failed in decoupled cadence (0x%x); disabling motion estimation",(unsigned)flowErr);
                         motionReady=false; app.interpolationAvailable=false;
-                        interpolation=false; zip.history=false; zip.stabilizer.reset(); disparityGpu.resetTemporal();
+                        interpolation=false; zip.history=false; zip.stabilizer.reset(); overlayMaskBuilder.reset(); disparityGpu.resetTemporal();
                     }
                 }
             }
@@ -2241,6 +2279,7 @@ void main(){
                     pair=false;
                     zip.history=false;
                     zip.stabilizer.reset();
+                    overlayMaskBuilder.reset();
                     disparityGpu.resetTemporal();
                 }
                 if(pair){
@@ -2253,7 +2292,7 @@ void main(){
                         motionReady=false;
                         app.interpolationAvailable=false;
                         interpolation=false;reproject=false;pair=false;
-                        zip.history=false;zip.stabilizer.reset();
+                        zip.history=false;zip.stabilizer.reset();overlayMaskBuilder.reset();
                         disparityGpu.resetTemporal();
                     }
                 }

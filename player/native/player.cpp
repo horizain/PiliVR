@@ -340,6 +340,20 @@ JNI_FN(stereoMode)(JNIEnv* env,jobject self,jint mode){
         app->refresh();
     }
 }
+JNI_FN(contentPreset)(JNIEnv* env,jobject self,jint preset){
+    if(auto app=get(env,self)){
+        app->contentPreset=std::clamp(int(preset),0,1);
+        LOGI("CONTENT_PRESET=%d",int(app->contentPreset.load()));
+        app->refresh();
+    }
+}
+JNI_FN(hudMask)(JNIEnv* env,jobject self,jboolean enabled){
+    if(auto app=get(env,self)){
+        app->hudMaskEnabled=enabled;
+        LOGI("HUD_MASK=%d",enabled?1:0);
+        app->refresh();
+    }
+}
 JNI_FN(theaterLayout)(JNIEnv* env,jobject self,jboolean dualPane,jboolean playlistOpen,jboolean settingsOpen,jboolean dockOpen,jboolean coverFit){
     if(auto app=get(env,self)){
         {

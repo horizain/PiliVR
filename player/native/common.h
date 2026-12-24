@@ -182,6 +182,8 @@ struct App {
     jmethodID command=nullptr,focus=nullptr,makeSurface=nullptr,ready=nullptr,stopped=nullptr,failed=nullptr,pointer=nullptr,eyes=nullptr,display=nullptr;
     std::atomic<bool> quit{false},playing{false},preview{false},videoSbs{false},interpolate{false},interpolationAvailable{false};
     std::atomic<int> captionMode{0};
+    std::atomic<int> contentPreset{0}; // 0=Standard, 1=Anime
+    std::atomic<bool> hudMaskEnabled{false}; // default false -> bit-exact unchanged baseline
     std::atomic<uint64_t> subtitleSerial{0},subtitleResetSerial{0};
     std::atomic<bool> danmakuEnabled{false};
     std::atomic<uint64_t> danmakuSerial{0},danmakuResetSerial{0};

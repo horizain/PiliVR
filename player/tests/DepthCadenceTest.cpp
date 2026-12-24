@@ -3,10 +3,12 @@
 #include <GLES3/gl31.h>
 #include <GLES2/gl2ext.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -580,6 +582,127 @@ void testGpuTrailingDisocclusion() {
     std::printf("[PASS] GPU trailing-edge disocclusion recovery test\n");
 }
 
+float interiorVariance(const std::vector<float>& s, int w, const std::vector<uint8_t>& mask) {
+    double sum = 0.0, sq = 0.0;
+    int n = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (!mask[i]) continue;
+        sum += s[i];
+        sq += double(s[i]) * double(s[i]);
+        ++n;
+    }
+    const double mean = sum / std::max(1, n);
+    return float(sq / std::max(1, n) - mean * mean);
+}
+
+void testGpuPresetParity() {
+    setupEgl();
+
+    const int w = 518, h = 294;
+    const float shift = 0.021f, aspect = 16.f / 9.f;
+    const size_t nPix = size_t(w) * size_t(h);
+
+    std::vector<float> raw(nPix, 0.20f);
+    std::vector<uint8_t> rgba(nPix * 4, 255), faceMask(nPix, 0);
+    std::mt19937 rng(20261225);
+    std::normal_distribution<float> noise(0.f, 0.004f);
+    auto setPx = [&](int x, int y, int r, int g, int b) {
+        const size_t i = (size_t(y) * w + size_t(x)) * 4;
+        rgba[i] = uint8_t(r); rgba[i + 1] = uint8_t(g); rgba[i + 2] = uint8_t(b); rgba[i + 3] = 255;
+    };
+    const float cx = 250.f, cy = 148.f, rx = 96.f, ry = 106.f;
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const size_t i = size_t(y) * w + x;
+            // Background cliff: far plain at 0.16, nearer rock shelf at 0.44 with a sharp step.
+            float d = 0.16f + 0.015f * std::sin(float(x) * 0.05f) * std::cos(float(y) * 0.04f);
+            int r = 42, g = 70, b = 120;
+            if (x > 430 && y > 70) { d = 0.44f; r = 96; g = 110; b = 78; }
+            if (x < 48 && y > 180) { d = 0.38f; r = 80; g = 62; b = 52; }
+
+            const float nx = (x - cx) / rx, ny = (y - cy) / ry;
+            const float rn2 = nx * nx + ny * ny;
+            if (rn2 <= 1.f) {
+                // Cel-shaded face with multi-scale interior bulges/texture.
+                d = 0.80f + 0.030f * std::cos((x - (cx - 12.f)) / 26.f) * std::cos((y - cy) / 24.f)
+                    + 0.014f * std::sin(float(x) * 0.21f + float(y) * 0.17f) + noise(rng);
+                r = 250; g = 222; b = 198;
+                if (rn2 <= 0.55f * 0.55f) faceMask[i] = 1;
+            }
+            raw[i] = std::clamp(d, 0.f, 1.f);
+            setPx(x, y, r, g, b);
+        }
+    }
+    // Sharp cel shadow boundary cutting across the face, plus a narrow nose/limb ridge.
+    for (int y = 58; y < 242; ++y) {
+        const int xs = int(std::lround(272.0 + 0.12 * (y - 150.0)));
+        for (int x = xs; x < w; ++x) {
+            const float nx = (float(x) - cx) / rx, ny = (float(y) - cy) / ry;
+            if (nx * nx + ny * ny <= 1.f) setPx(x, y, 214, 152, 146);
+        }
+    }
+    for (int y = 118; y < 186; ++y) {
+        for (int x = 238; x < 254; ++x) {
+            raw[size_t(y) * w + x] = 0.90f + 0.01f * std::sin(float(y) * 0.4f);
+            setPx(x, y, 255, 236, 214);
+        }
+    }
+
+    Disparity cpuStdDefault, cpuStdExplicit, cpuAnime;
+    const float* pStd0 = cpuStdDefault.prepare(raw.data(), w, h, shift, aspect, 1.f, rgba.data());
+    const std::vector<float> cpuStdDef(pStd0, pStd0 + nPix);
+    const float* pStd1 = cpuStdExplicit.prepare(raw.data(), w, h, shift, aspect, 1.f, rgba.data(),
+                                                DisparityPreset::standard());
+    const std::vector<float> cpuStd(pStd1, pStd1 + nPix);
+    const float* pAni = cpuAnime.prepare(raw.data(), w, h, shift, aspect, 1.f, rgba.data(),
+                                         DisparityPreset::anime());
+    const std::vector<float> cpuAni(pAni, pAni + nPix);
+
+    GLuint guideTex = makeTex(w, h, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data(), GL_NEAREST);
+    std::vector<float> outZero(nPix, 0.f);
+    GLuint outTex = makeTex(w, h, GL_R32F, GL_RED, GL_FLOAT, outZero.data(), GL_NEAREST);
+
+    auto runGpu = [&](const DisparityPreset* preset) {
+        DisparityGpu gpu;
+        require(gpu.init(), "DisparityGpu init failed (preset parity)");
+        const bool ok = preset
+            ? gpu.run(raw.data(), guideTex, outTex, w, h, shift, aspect, nullptr, 0, 0, false, *preset)
+            : gpu.run(raw.data(), guideTex, outTex, w, h, shift, aspect, nullptr);
+        require(ok, "DisparityGpu::run failed (preset parity)");
+        std::vector<float> out;
+        require(gpu.readback(out, w, h), "readback failed (preset parity)");
+        return out;
+    };
+
+    const DisparityPreset stdPreset = DisparityPreset::standard();
+    const DisparityPreset aniPreset = DisparityPreset::anime();
+    const std::vector<float> gpuDefault = runGpu(nullptr);
+    const std::vector<float> gpuStd = runGpu(&stdPreset);
+    const std::vector<float> gpuAni = runGpu(&aniPreset);
+
+    float defVsExplicit = 0.f, maxStd = 0.f, maxAni = 0.f;
+    for (size_t i = 0; i < nPix; ++i) {
+        defVsExplicit = std::max(defVsExplicit, std::fabs(gpuDefault[i] - gpuStd[i]));
+        maxStd = std::max(maxStd, std::fabs(gpuStd[i] - cpuStd[i]));
+        maxAni = std::max(maxAni, std::fabs(gpuAni[i] - cpuAni[i]));
+    }
+    const float varStd = interiorVariance(gpuStd, w, faceMask);
+    const float varAni = interiorVariance(gpuAni, w, faceMask);
+    std::printf("[INFO] Preset parity: standard default-vs-explicit=%.9g, std maxErr=%.9g, anime maxErr=%.9g; "
+                "GPU face interior variance std=%.9g anime=%.9g\n",
+                defVsExplicit, maxStd, maxAni, varStd, varAni);
+
+    require(defVsExplicit < 1e-6f, "Standard default-arg GPU output must be identical to explicit standard()");
+    require(maxStd < 5e-4f, "Standard CPU-vs-GPU maxErr=" + std::to_string(maxStd));
+    require(maxAni < 5e-4f, "Anime CPU-vs-GPU maxErr=" + std::to_string(maxAni));
+    require(varAni < 0.80f * varStd,
+            "Anime GPU output should noticeably reduce interior face-bulge variance vs Standard");
+
+    glDeleteTextures(1, &guideTex);
+    glDeleteTextures(1, &outTex);
+    std::printf("[PASS] GPU DisparityPreset parity tests (Standard + Anime)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -587,6 +710,7 @@ int main() {
         testCadence();
         testGpuPropagation();
         testGpuTrailingDisocclusion();
+        testGpuPresetParity();
         if (gContext != EGL_NO_CONTEXT) {
             eglMakeCurrent(gDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
             eglDestroyContext(gDisplay, gContext);

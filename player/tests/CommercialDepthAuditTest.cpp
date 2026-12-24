@@ -4,6 +4,7 @@
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <random>
 #include <thread>
 #include <vector>
 
@@ -767,6 +768,188 @@ int main(){
         }
     }
 
-    std::cout<<"ALL 13 COMMERCIAL AUDIT TESTS PASSED\n";
+    // 14. Anime ContentPreset: standard() is bit-identical to default prepare(); anime()
+    //     suppresses cel-shaded flat-face puffing & false shadow-line step while keeping
+    //     strong FG/BG layer separation and strict (dx, dy) Lipschitz bounds.
+    {
+        constexpr int AW=518, AH=294;
+        const float shift=0.027f, asp=float(AW)/float(AH);
+        const float dx=std::min(Disparity::kLipDx,Disparity::kLipDxShift*shift)/(shift*AW);
+        const float dy=std::min(Disparity::kLipDy,Disparity::kLipDyShift*shift)/(shift*AH*asp);
+
+        std::vector<float> zA(size_t(AW)*AH,0.18f);
+        std::vector<unsigned char> rgbaA(size_t(AW)*AH*4);
+        std::vector<int> shadowXs(AH,0);
+        std::vector<uint8_t> faceInner(size_t(AW)*AH,0);
+        const float cx=259.f,cy=150.f,rx=100.f,ry=115.f;
+        std::mt19937 rng(20261225);
+        std::normal_distribution<float> noise(0.f,0.0035f);
+        auto setPx=[](std::vector<unsigned char>& im,int x,int y,int r,int g,int b){
+            const size_t i=(size_t(y)*AW+size_t(x))*4;
+            im[i]=static_cast<unsigned char>(r); im[i+1]=static_cast<unsigned char>(g);
+            im[i+2]=static_cast<unsigned char>(b); im[i+3]=255;
+        };
+        for(int y=0;y<AH;y++){
+            for(int x=0;x<AW;x++){
+                const size_t i=size_t(y)*AW+x;
+                const float nx=(x-cx)/rx, ny=(y-cy)/ry;
+                const float rn2=nx*nx+ny*ny;
+                const bool inFace=rn2<=1.f;
+                if(rn2<=0.62f*0.62f) faceInner[i]=1;
+                if(inFace){
+                    zA[i]=0.82f+0.025f*std::cos((x-(cx-10.f))/72.f)*std::cos((y-(cy-6.f))/80.f)+noise(rng);
+                }
+                int r=36,g=48,b=88;
+                if(y>205 && !inFace){ r=24+int(x/19)%3*6; g=32; b=64; }
+                if(inFace){ r=255; g=226; b=204; }
+                setPx(rgbaA,x,y,r,g,b);
+            }
+        }
+        for(int y=106;y<204;y++){
+            const int xs=int(std::lround(322.0+0.10*(y-150.0)));
+            shadowXs[y]=xs;
+            for(int x=xs;x<AW;x++){
+                const float nx=(x-cx)/rx, ny=(y-cy)/ry;
+                if(nx*nx+ny*ny<=1.f) setPx(rgbaA,x,y,218,164,152);
+            }
+        }
+        auto ellipse=[&](float ex,float ey,float erx,float ery,int r,int g,int b){
+            for(int y=int(ey-ery-1);y<=int(ey+ery+1);y++){
+                if(y<0||y>=AH) continue;
+                for(int x=int(ex-erx-1);x<=int(ex+erx+1);x++){
+                    if(x<0||x>=AW) continue;
+                    const float dxn=(x-ex)/erx,dyn=(y-ey)/ery;
+                    const float nx=(x-cx)/rx,ny=(y-cy)/ry;
+                    if(dxn*dxn+dyn*dyn<=1.f && nx*nx+ny*ny<=1.f) setPx(rgbaA,x,y,r,g,b);
+                }
+            }
+        };
+        for(float ex : {214.f,284.f}){
+            ellipse(ex,130.f,23.f,9.f,26,20,30);
+            ellipse(ex,131.f,14.f,6.5f,86,138,216);
+            ellipse(ex-3.f,128.f,3.5f,3.f,240,246,255);
+        }
+        ellipse(250.f,168.f,3.5f,7.5f,70,44,44);
+        ellipse(248.f,197.f,17.f,3.2f,48,26,32);
+
+        // (c) Layered FG character + midground prop + far sky scene for layer separation.
+        std::vector<float> zC(size_t(AW)*AH,0.18f);
+        for(int y=0;y<AH;y++) for(int x=0;x<AW;x++){
+            const float ex=(x-165.f)/95.f, ey=(y-165.f)/125.f;
+            if(x>=318&&x<=362&&y>=62&&y<=258) zC[size_t(y)*AW+x]=0.55f;
+            if(ex*ex+ey*ey<=1.f) zC[size_t(y)*AW+x]=0.84f;
+        }
+
+        Disparity dStdDefault,dStdExplicit,dAni;
+        const float* p0=dStdDefault.prepare(zA.data(),AW,AH,shift,asp,1.f,rgbaA.data());
+        std::vector<float> outDefault(p0,p0+size_t(AW)*AH);
+        const float* p1=dStdExplicit.prepare(zA.data(),AW,AH,shift,asp,1.f,rgbaA.data(),DisparityPreset::standard());
+        std::vector<float> outStd(p1,p1+size_t(AW)*AH);
+        float maxErr=0.f;
+        for(size_t i=0;i<outStd.size();i++) maxErr=std::max(maxErr,std::abs(outDefault[i]-outStd[i]));
+        assert(maxErr==0.f);
+
+        const auto ps1=DisparityPreset::forContent(ContentPreset::Standard);
+        const auto pa1=DisparityPreset::forContent(ContentPreset::Anime);
+        const auto pa2=DisparityPreset::fromInt(1);
+        assert(DisparityPreset::fromInt(0).reliefGain==0.22f && ps1.reliefGain==0.22f);
+        assert(pa1.reliefGain==0.06f && pa2.sCurveGain==0.12f && pa2.chromaTrustScale==0.40f && pa2.depthScale==0.88f);
+        const float* pa=dAni.prepare(zA.data(),AW,AH,shift,asp,1.f,rgbaA.data(),DisparityPreset::anime());
+        std::vector<float> outAni(pa,pa+size_t(AW)*AH);
+
+        // Masked box mean (r=12) over eroded face interior for high-frequency puffing residual.
+        auto faceResidualStats=[&](const std::vector<float>& surf){
+            constexpr int R=12;
+            // Separable exact masked window sums.
+            std::vector<double> sumV(size_t(AW)*AH,0.0),sumM(size_t(AW)*AH,0.0);
+            for(int y=0;y<AH;y++) for(int x=0;x<AW;x++){
+                double sv=0,sm=0;
+                for(int k=-R;k<=R;k++){
+                    const int xx=x+k;
+                    if(xx<0||xx>=AW) continue;
+                    const size_t j=size_t(y)*AW+xx;
+                    sv+=surf[j]*faceInner[j]; sm+=faceInner[j];
+                }
+                sumV[size_t(y)*AW+x]=sv; sumM[size_t(y)*AW+x]=sm;
+            }
+            double sq=0; int cnt=0; float mx=0.f;
+            for(int y=0;y<AH;y++) for(int x=0;x<AW;x++){
+                const size_t i=size_t(y)*AW+x;
+                if(!faceInner[i]) continue;
+                double sv=0,sm=0;
+                for(int k=-R;k<=R;k++){
+                    const int yy=y+k;
+                    if(yy<0||yy>=AH) continue;
+                    const size_t j=size_t(yy)*AW+x;
+                    sv+=sumV[j]; sm+=sumM[j];
+                }
+                const float m=float(sv/std::max(sm,1.0));
+                const float r=surf[i]-m;
+                sq+=double(r)*double(r); ++cnt; mx=std::max(mx,std::abs(r));
+            }
+            return std::pair<float,float>{float(std::sqrt(sq/std::max(cnt,1))),mx};
+        };
+        const auto bulgeStd=faceResidualStats(outStd), bulgeAni=faceResidualStats(outAni);
+
+        auto shadowStep=[&](const std::vector<float>& surf){
+            double acc=0; int n=0;
+            for(int y=114;y<=196;y++){
+                const int xs=shadowXs[y];
+                auto meanBand=[&](int a,int b){
+                    double s=0; for(int x=a;x<b;x++) s+=surf[size_t(y)*AW+x]; return s/(b-a);
+                };
+                const double il=meanBand(xs-5,xs), ir=meanBand(xs,xs+5);
+                const double ol=meanBand(xs-24,xs-14), orr=meanBand(xs+14,xs+24);
+                const double slope=(orr-ol)/38.0;
+                acc+=std::abs((ir-il)-slope*5.0); ++n;
+            }
+            return float(acc/n);
+        };
+        const float stepStd=shadowStep(outStd), stepAni=shadowStep(outAni);
+
+        auto lipViol=[&](const std::vector<float>& s){
+            int v=0;
+            for(int y=0;y<AH;y++) for(int x=0;x<AW;x++){
+                const size_t i=size_t(y)*AW+x;
+                const float room=dx*std::min(x,AW-1-x);
+                if(s[i]<.5f-room-1e-5f || s[i]>.5f+room+1e-5f) ++v;
+                if(x+1<AW && std::abs(s[i+1]-s[i])>dx+1e-5f) ++v;
+                if(y+1<AH && std::abs(s[i+AW]-s[i])>dy+1e-5f) ++v;
+            }
+            return v;
+        };
+        assert(lipViol(outStd)==0 && lipViol(outAni)==0);
+
+        Disparity dcStd,dcAni;
+        const float* pc0=dcStd.prepare(zC.data(),AW,AH,shift,asp,1.f,nullptr);
+        std::vector<float> cStd(pc0,pc0+size_t(AW)*AH);
+        const float* pc1=dcAni.prepare(zC.data(),AW,AH,shift,asp,1.f,nullptr,DisparityPreset::anime());
+        std::vector<float> cAni(pc1,pc1+size_t(AW)*AH);
+        auto sepIn=[&](const std::vector<float>& s){
+            double fg=0,bg=0; int nf=0,nb=0;
+            for(int y=85;y<=245;y++) for(int x=105;x<=225;x++){
+                const float ex=(x-165.f)/60.f, ey=(y-165.f)/80.f;
+                if(ex*ex+ey*ey<=1.f){ fg+=s[size_t(y)*AW+x]; ++nf; }
+            }
+            for(int y=50;y<=190;y++) for(int x=430;x<=495;x++){ bg+=s[size_t(y)*AW+x]; ++nb; }
+            return float(fg/nf-bg/nb);
+        };
+        const float sepStd=sepIn(cStd), sepAni=sepIn(cAni);
+        assert(lipViol(cAni)==0);
+
+        assert(bulgeAni.first<0.80f*bulgeStd.first);
+        assert(bulgeAni.second<0.65f*bulgeStd.second);
+        assert(stepAni<0.80f*stepStd);
+        assert(sepAni>=0.80f*sepStd);
+
+        std::cout<<"PASS [14] Anime ContentPreset: bitExact maxErr="<<maxErr
+                 <<", faceBulgeRMS="<<bulgeStd.first<<"->"<<bulgeAni.first
+                 <<", faceBulgeMax="<<bulgeStd.second<<"->"<<bulgeAni.second
+                 <<", shadowStep="<<stepStd<<"->"<<stepAni
+                 <<", layerSepRatio="<<(sepAni/sepStd)
+                 <<", Lipschitz (dx,dy) & cone OK (0 violations)\n";
+    }
+
+    std::cout<<"ALL 14 COMMERCIAL AUDIT TESTS PASSED\n";
     return 0;
 }

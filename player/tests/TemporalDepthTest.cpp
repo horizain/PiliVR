@@ -927,6 +927,136 @@ int main(int argc, char** argv) {
         assert(relAmp < offAmp * 1.05f);
     }
 
+    // 22. Optional overlayMask exclusion of flashing / depth-corrupted HUD strips in both
+    // estimateParamsRGBA (GPU hybrid params) and processRGBA (CPU fallback).
+    {
+        constexpr int W = 160, H = 90, N = W * H;
+        std::vector<uint8_t> mask(N, 0);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                if (y >= H - 28 || (x < 36 && y < 18)) mask[y * W + x] = 255;
+            }
+        }
+
+        std::vector<uint8_t> rClean(N * 4, 255), rFlash0(N * 4, 255), rFlash1(N * 4, 255),
+                              rStill(N * 4, 255), rStillHud(N * 4, 255);
+        std::vector<float> baseD(N), dScene(N), dClean(N), dHudBad(N);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const size_t i = static_cast<size_t>(y * W + x);
+                const bool inHud = mask[i] >= 128;
+                const uint8_t v = static_cast<uint8_t>(50 + 150 * x / W + 30 * y / H);
+                for (int c = 0; c < 3; ++c) {
+                    rClean[i * 4 + c] = inHud ? 90 : v;
+                    rFlash0[i * 4 + c] = inHud ? 20 : v;
+                    rFlash1[i * 4 + c] = inHud ? 250 : v;
+                    rStill[i * 4 + c] = inHud ? 110 : v;
+                    rStillHud[i * 4 + c] = inHud ? 117 : v; // dY ~ 0.027 < alignLumaTol (0.045)
+                }
+                baseD[i] = 0.22f + 0.36f * (static_cast<float>(x) / W) + 0.04f * (static_cast<float>(y) / H);
+                dScene[i] = std::clamp(baseD[i] * 1.07f - 0.02f, 0.f, 1.f);
+                dHudBad[i] = std::clamp(baseD[i] * 1.15f + 0.06f, 0.f, 1.f);
+            }
+        }
+        dClean = dScene; // clean reference has no HUD corruption
+        for (size_t i = 0; i < N; ++i) {
+            if (!mask[i]) dHudBad[i] = dScene[i];
+        }
+        std::vector<float> dCorruptClean = baseD; // scene unchanged, only HUD depth corrupted (Part B)
+        std::vector<float> dHudOnlyBad = baseD;
+        for (size_t i = 0; i < N; ++i) if (mask[i]) dHudOnlyBad[i] = dHudBad[i];
+
+        // Part A: flashing bottom/corner HUD strip (luma 20 <-> 250 + random depth) -> false cut without mask.
+        {
+            pilivr::TemporalDepthStabilizer cpuRef(W, H, preset), cpuMask(W, H, preset), cpuNo(W, H, preset);
+            pilivr::TemporalDepthStabilizer gpuRef(W, H, preset), gpuMask(W, H, preset), gpuNo(W, H, preset);
+            std::vector<float> d0 = baseD, dRef0 = baseD, dNo0 = baseD;
+            cpuRef.processRGBA(dRef0.data(), rClean.data(), false, 0, 0, 0, 0, nullptr);
+            cpuMask.processRGBA(d0.data(), rFlash0.data(), false, 0, 0, 0, 0, mask.data());
+            cpuNo.processRGBA(dNo0.data(), rFlash0.data(), false);
+            gpuRef.estimateParamsRGBA(baseD.data(), rClean.data(), false, 0, 0, 0, 0, nullptr);
+            gpuMask.estimateParamsRGBA(baseD.data(), rFlash0.data(), false, 0, 0, 0, 0, mask.data());
+            gpuNo.estimateParamsRGBA(baseD.data(), rFlash0.data(), false);
+
+            std::vector<float> dRef1 = dClean, dMask1 = dScene, dNo1 = dHudBad;
+            for (size_t i = 0; i < N; ++i) if (!mask[i]) { dNo1[i] = dScene[i]; dMask1[i] = dScene[i]; }
+            const auto sRef = cpuRef.processRGBA(dRef1.data(), rClean.data(), false, 0, 0, 0, 0, nullptr);
+            const auto sMask = cpuMask.processRGBA(dMask1.data(), rFlash1.data(), false, 0, 0, 0, 0, mask.data());
+            const auto sNo = cpuNo.processRGBA(dNo1.data(), rFlash1.data(), false);
+
+            const auto pRef = gpuRef.estimateParamsRGBA(dClean.data(), rClean.data(), false, 0, 0, 0, 0, nullptr);
+            auto dGpuMask = dScene;
+            const auto pMask = gpuMask.estimateParamsRGBA(dGpuMask.data(), rFlash1.data(), false, 0, 0, 0, 0, mask.data());
+            auto dGpuNo = dHudBad;
+            const auto pNo = gpuNo.estimateParamsRGBA(dGpuNo.data(), rFlash1.data(), false);
+
+            std::printf("[Test 22a] Flashing HUD: noMask cut=(%d,%d) vs mask cut=(%d,%d) refCut=(%d,%d); "
+                        "mask affine a=(%.4f,%.4f) b=(%.4f,%.4f) vs clean (%.4f,%.4f) (%.4f,%.4f)\n",
+                        sNo.sceneCut ? 1 : 0, pNo.sceneCut ? 1 : 0,
+                        sMask.sceneCut ? 1 : 0, pMask.sceneCut ? 1 : 0,
+                        sRef.sceneCut ? 1 : 0, pRef.sceneCut ? 1 : 0,
+                        sMask.affineScale, pMask.affineScale, sMask.affineShift, pMask.affineShift,
+                        sRef.affineScale, pRef.affineScale, sRef.affineShift, pRef.affineShift);
+            assert(sNo.sceneCut && pNo.sceneCut && pNo.reset); // stimulus really fools unprotected stabilizer
+            assert(!sMask.sceneCut && !pMask.sceneCut && !pMask.reset);
+            assert(sMask.affineApplied && pMask.affineApplied);
+            assert(std::abs(sMask.affineScale - sRef.affineScale) < 1e-5f);
+            assert(std::abs(sMask.affineShift - sRef.affineShift) < 1e-5f);
+            assert(std::abs(pMask.affineScale - pRef.affineScale) < 1e-5f);
+            assert(std::abs(pMask.affineShift - pRef.affineShift) < 1e-5f);
+            assert(std::abs(sMask.meanAbsLumaDiff - sRef.meanAbsLumaDiff) < 1e-5f);
+            assert(std::abs(pMask.expShift - pRef.expShift) < 1e-5f);
+            assert(std::abs(pMask.affineScale - (1.f / 1.07f)) < 0.03f && std::abs(pMask.affineShift - (0.02f / 1.07f)) < 0.03f);
+        }
+
+        // Part B: photometrically static HUD strip (luma unchanged) with corrupted depth skews IRLS without mask.
+        {
+            pilivr::TemporalDepthStabilizer cpuRef(W, H, preset), cpuMask(W, H, preset), cpuNo(W, H, preset);
+            pilivr::TemporalDepthStabilizer gpuRef(W, H, preset), gpuMask(W, H, preset), gpuNo(W, H, preset);
+            std::vector<float> d0 = baseD;
+            cpuRef.processRGBA(d0.data(), rStill.data(), false, 0, 0, 0, 0, nullptr);
+            cpuMask.processRGBA(d0.data(), rStill.data(), false, 0, 0, 0, 0, mask.data());
+            cpuNo.processRGBA(d0.data(), rStill.data(), false);
+            gpuRef.estimateParamsRGBA(d0.data(), rStill.data(), false, 0, 0, 0, 0, nullptr);
+            gpuMask.estimateParamsRGBA(d0.data(), rStill.data(), false, 0, 0, 0, 0, mask.data());
+            gpuNo.estimateParamsRGBA(d0.data(), rStill.data(), false);
+
+            std::vector<float> dRef1 = d0, dMask1 = dHudOnlyBad, dNo1 = dHudOnlyBad;
+            const auto sRef = cpuRef.processRGBA(dRef1.data(), rStill.data(), false, 0, 0, 0, 0, nullptr);
+            const auto sMask = cpuMask.processRGBA(dMask1.data(), rStillHud.data(), false, 0, 0, 0, 0, mask.data());
+            const auto sNo = cpuNo.processRGBA(dNo1.data(), rStillHud.data(), false);
+            const auto pRef = gpuRef.estimateParamsRGBA(baseD.data(), rStill.data(), false, 0, 0, 0, 0, nullptr);
+            auto dMaskGpu = dHudOnlyBad;
+            const auto pMask = gpuMask.estimateParamsRGBA(dMaskGpu.data(), rStillHud.data(), false, 0, 0, 0, 0, mask.data());
+            auto dNoGpu = dHudOnlyBad;
+            const auto pNo = gpuNo.estimateParamsRGBA(dNoGpu.data(), rStillHud.data(), false);
+
+            const float cpuSkew = std::abs(sNo.affineScale - sRef.affineScale) + std::abs(sNo.affineShift - sRef.affineShift);
+            const float gpuSkew = std::abs(pNo.affineScale - pRef.affineScale) + std::abs(pNo.affineShift - pRef.affineShift);
+            std::printf("[Test 22b] Static-luma HUD depth corruption: noMask skew cpu=%.4f gpu=%.4f; "
+                        "mask a=(%.5f,%.5f) b=(%.5f,%.5f) vs clean (%.5f,%.5f) (%.5f,%.5f)\n",
+                        cpuSkew, gpuSkew, sMask.affineScale, pMask.affineScale, sMask.affineShift, pMask.affineShift,
+                        sRef.affineScale, pRef.affineScale, sRef.affineShift, pRef.affineShift);
+            assert(!sMask.sceneCut && !pMask.sceneCut);
+            assert(cpuSkew > 0.01f || gpuSkew > 0.01f); // corruption would have skewed unprotected fit
+            assert(std::abs(sMask.affineScale - sRef.affineScale) < 1e-5f);
+            assert(std::abs(sMask.affineShift - sRef.affineShift) < 1e-5f);
+            assert(std::abs(pMask.affineScale - pRef.affineScale) < 1e-5f);
+            assert(std::abs(pMask.affineShift - pRef.affineShift) < 1e-5f);
+
+            // Bit-identical output parity with nullptr mask vs default argument on unmasked scene interior.
+            pilivr::TemporalDepthStabilizer a(W, H, preset), b(W, H, preset);
+            auto da = d0, db = d0;
+            a.processRGBA(da.data(), rStill.data(), false);
+            b.processRGBA(db.data(), rStill.data(), false, 0, 0, 0, 0, nullptr);
+            assert(maxAbsErr(da, db) == 0.f);
+            auto ea = dHudOnlyBad, eb = dHudOnlyBad;
+            a.estimateParamsRGBA(ea.data(), rStill.data(), false);
+            b.estimateParamsRGBA(eb.data(), rStill.data(), false, 0, 0, 0, 0, nullptr);
+            assert(maxAbsErr(ea, eb) == 0.f);
+        }
+    }
+
     // Throughput benchmark @ DA2 unified tiers (322x182, 448x252, 518x294, 644x364):
     //     full CPU processRGBA vs GPU-offloaded estimateParamsRGBA (< 0.10 ms CPU).
     for (auto res : {std::pair<int, int>{322, 182}, std::pair<int, int>{448, 252}, std::pair<int, int>{518, 294}, std::pair<int, int>{644, 364}}) {

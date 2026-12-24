@@ -257,7 +257,8 @@ public:
     // Touches only ~1,600 pixels (L1-resident) to compute sceneCut, expShift,
     // globalMotion/panScale, and 2-iter Huber-IRLS affine alignment for `DisparityGpu`.
     TemporalFrameParams estimateParamsRGBA(const float* rawDepth, const uint8_t* rgba, bool externalCut = false,
-                                           int activeX0 = 0, int activeY0 = 0, int activeX1 = 0, int activeY1 = 0) {
+                                           int activeX0 = 0, int activeY0 = 0, int activeX1 = 0, int activeY1 = 0,
+                                           const uint8_t* overlayMask = nullptr) {
         TemporalFrameParams out;
         out.enabled = true;
         out.cfg = cfg_;
@@ -321,6 +322,7 @@ public:
             for (int sx = gx0; sx < gx1; ++sx) {
                 const int x = sx * subStep_;
                 const size_t i = row + static_cast<size_t>(x);
+                if (overlayMask && overlayMask[i] >= 128) continue;
                 const int s = slotY + sx;
                 const uint8_t* p = rgba + i * 4;
                 const float r = static_cast<float>(p[0]) * kInv255;
@@ -470,12 +472,13 @@ public:
 
     // Luma-only entry point (backward compatible with unit tests & grayscale pipelines).
     TemporalDepthStats process(float* depth, const float* luma, bool externalCut = false) {
-        return processImpl(depth, luma, nullptr, nullptr, externalCut, 0, 0, 0, 0);
+        return processImpl(depth, luma, nullptr, nullptr, externalCut, 0, 0, 0, 0, nullptr);
     }
 
     // Full RGBA CPU entry point (used for host verification and non-GLES-3.1 fallback).
     TemporalDepthStats processRGBA(float* depth, const uint8_t* rgba, bool externalCut = false,
-                                   int activeX0 = 0, int activeY0 = 0, int activeX1 = 0, int activeY1 = 0) {
+                                   int activeX0 = 0, int activeY0 = 0, int activeX1 = 0, int activeY1 = 0,
+                                   const uint8_t* overlayMask = nullptr) {
         if (!depth || !rgba || w_ <= 0 || h_ <= 0) return {};
         const size_t n = static_cast<size_t>(w_) * static_cast<size_t>(h_);
         constexpr float kInv255 = 1.f / 255.f;
@@ -490,7 +493,7 @@ public:
             curCbScratch_[i] = b - y;
         }
         return processImpl(depth, curLumaScratch_.data(), curCbScratch_.data(), curCrScratch_.data(), externalCut,
-                           activeX0, activeY0, activeX1, activeY1);
+                           activeX0, activeY0, activeX1, activeY1, overlayMask);
     }
 
 private:
@@ -519,7 +522,7 @@ private:
 
     TemporalDepthStats processImpl(
         float* depth, const float* luma, const float* cb, const float* cr, bool externalCut,
-        int activeX0, int activeY0, int activeX1, int activeY1) {
+        int activeX0, int activeY0, int activeX1, int activeY1, const uint8_t* overlayMask) {
         TemporalDepthStats stats;
         if (!depth || !luma || w_ <= 0 || h_ <= 0) return stats;
         const size_t n = static_cast<size_t>(w_) * static_cast<size_t>(h_);
@@ -562,6 +565,7 @@ private:
             const size_t row = static_cast<size_t>(y) * static_cast<size_t>(w_);
             for (int x = ax0; x < ax1; x += step) {
                 const size_t i = row + static_cast<size_t>(x);
+                if (overlayMask && overlayMask[i] >= 128) continue;
                 const float py = prevLuma_[i];
                 const float cy = std::isfinite(luma[i]) ? luma[i] : py;
                 const float ady = std::abs(cy - py);
@@ -586,6 +590,7 @@ private:
             const size_t row = static_cast<size_t>(y) * static_cast<size_t>(w_);
             for (int x = ax0; x < ax1; x += step) {
                 const size_t i = row + static_cast<size_t>(x);
+                if (overlayMask && overlayMask[i] >= 128) continue;
                 const float cy = std::isfinite(luma[i]) ? luma[i] : prevLuma_[i];
                         float pd = std::abs((cy - prevLuma_[i]) - expShift);
                 if (chromaReady) {
@@ -646,6 +651,7 @@ private:
                     const size_t row = static_cast<size_t>(y) * static_cast<size_t>(w_);
                     for (int x = ax0; x < ax1; x += step) {
                         const size_t i = row + static_cast<size_t>(x);
+                        if (overlayMask && overlayMask[i] >= 128) continue;
                         const float cy = std::isfinite(luma[i]) ? luma[i] : prevLuma_[i];
                         float pd = std::abs((cy - prevLuma_[i]) - expShift);
                         if (chromaReady) {

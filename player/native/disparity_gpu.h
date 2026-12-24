@@ -36,7 +36,7 @@ struct DisparityGpu {
     int allocW=0,allocH=0;
 
     struct ProgLoc {
-        GLint uW=-1, uH=-1, uGuide=-1, uExtra1=-1, uExtra2=-1, uExtra3=-1;
+        GLint uW=-1, uH=-1, uGuide=-1, uExtra1=-1, uExtra2=-1, uExtra3=-1, uExtra4=-1;
     };
     GLuint pTemporal=0;
     GLuint pDespike=0;
@@ -292,6 +292,7 @@ layout(std430,binding=2) writeonly buffer OutD { vec2 dRD[]; };
 layout(std430,binding=3) writeonly buffer OutV { float vBuf[]; };
 uniform sampler2D uGuide;
 uniform int uW,uH;
+uniform float uChromaTrustScale;
 void main(){
     int x=int(gl_GlobalInvocationID.x);
     int y=int(gl_GlobalInvocationID.y);
@@ -319,7 +320,7 @@ void main(){
     vec2 ab=mAB[i];
     float g=clamp(ab.x*L+ab.y,0.0,1.0);
     float maxE=max(max(dL,dR),max(dU,dD));
-    float trust=clamp((maxE-0.035)*(1.0/0.12),0.0,1.0);
+    float trust=clamp((maxE-0.035)*(1.0/0.12),0.0,1.0)*clamp(uChromaTrustScale,0.0,1.0);
     vBuf[i]=g+trust*(pBuf[i]-g);
 }
 )glsl","chromaDistBlend");
@@ -368,6 +369,7 @@ layout(std430,binding=2) writeonly buffer OutD { float surfB[]; };
 layout(std430,binding=3) writeonly buffer OutRem { float remB[]; };
 uniform int uW,uH;
 uniform float uHalfLimit, uFgScale;
+uniform float uReliefGain, uSCurveGain;
 shared float sSrc[1012];
 shared float sHoriz[704];
 void main(){
@@ -402,9 +404,9 @@ void main(){
     float detail=v-m;
     float tCliff=clamp((abs(detail)-0.035)*(1.0/0.070),0.0,1.0);
     float cliffKeep=1.0-tCliff*tCliff*(3.0-2.0*tCliff);
-    float r=clamp(v+0.22*detail*cliffKeep,0.0,1.0);
+    float r=clamp(v+uReliefGain*detail*cliffKeep,0.0,1.0);
     float c=r-0.5;
-    r=clamp(r+0.35*c*(0.25-c*c),0.0,1.0);
+    r=clamp(r+uSCurveGain*c*(0.25-c*c),0.0,1.0);
     float d=0.5+0.5*((r>0.0)?pow(r,1.30):0.0);
     if(d>0.5) d=0.5+(d-0.5)*uFgScale;
     d=clamp(d,0.5-uHalfLimit,0.5+uHalfLimit);
@@ -1056,7 +1058,7 @@ void main(){
           && pLipH && pLipV && pNarrowProtect && pLipProtH && pLipProtV
           && pDepthPropagate;
         if(ok){
-            auto cacheLoc=[](GLuint p,const char* e1=nullptr,const char* e2=nullptr,const char* e3=nullptr){
+            auto cacheLoc=[](GLuint p,const char* e1=nullptr,const char* e2=nullptr,const char* e3=nullptr,const char* e4=nullptr){
                 ProgLoc l;
                 l.uW=glGetUniformLocation(p,"uW");
                 l.uH=glGetUniformLocation(p,"uH");
@@ -1064,15 +1066,16 @@ void main(){
                 if(e1) l.uExtra1=glGetUniformLocation(p,e1);
                 if(e2) l.uExtra2=glGetUniformLocation(p,e2);
                 if(e3) l.uExtra3=glGetUniformLocation(p,e3);
+                if(e4) l.uExtra4=glGetUniformLocation(p,e4);
                 return l;
             };
             lDespike=cacheLoc(pDespike);
             lGuidedInitH4=cacheLoc(pGuidedInitH4);
             lGuidedV4AB=cacheLoc(pGuidedV4AB);
             lBoxR2AB=cacheLoc(pBoxR2AB);
-            lChromaDistBlend=cacheLoc(pChromaDistBlend);
+            lChromaDistBlend=cacheLoc(pChromaDistBlend,nullptr,nullptr,nullptr,"uChromaTrustScale");
             lChromaBilat=cacheLoc(pChromaBilat);
-            lBox7Relief=cacheLoc(pBox7Relief,"uHalfLimit","uFgScale");
+            lBox7Relief=cacheLoc(pBox7Relief,"uHalfLimit","uFgScale","uReliefGain","uSCurveGain");
             lLipH=cacheLoc(pLipH,"uDx");
             lLipV=cacheLoc(pLipV,"uDx","uDy");
             lNarrowProtect=cacheLoc(pNarrowProtect,"uRadii","uHasGuide","uNarrowGain");
@@ -1148,7 +1151,7 @@ void main(){
     bool run(const float* rawDepth,GLuint guideTex,GLuint outDepthTex,int w,int h,float shift,float aspect,
              const pilivr::TemporalFrameParams* temporal=nullptr,
              [[maybe_unused]] GLuint forward=0, [[maybe_unused]] GLuint reverse=0,
-             bool outRgba16f=false){
+             bool outRgba16f=false, DisparityPreset preset=DisparityPreset::standard()){
         if(!init()||!rawDepth||w<=0||h<=0||!std::isfinite(shift)||shift<=0.f) return false;
         if(outRgba16f&&!hasImgStore) return false;
         if(!std::isfinite(aspect)||aspect<=0.f) aspect=float(w)/float(std::max(1,h));
@@ -1263,6 +1266,7 @@ void main(){
 
         // 5. chromaDist + chromaBlend -> bDRD, bV (vBuf)
         bindProg(pChromaDistBlend,lChromaDistBlend);
+        glUniform1f(lChromaDistBlend.uExtra4,preset.chromaTrustScale);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bABTmp);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bClean);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,2,bDRD);
@@ -1285,11 +1289,14 @@ void main(){
         const bool fgCut=(temporal&&(temporal->reset||temporal->sceneCut));
         fgScaleState=Disparity::smoothFgScale(targetFg,fgScaleState,fgScaleHasHistory,fgCut);
         fgScaleHasHistory=true;
+        const float effFgScale=std::clamp(fgScaleState*preset.depthScale,0.35f,1.0f);
 
         // 7. Shared-tile 15x15 box mean + relief + S-curve + remap -> bV (upper), bOut (surf), bBoxTmp (remCopy)
         bindProg(pBox7Relief,lBox7Relief);
         glUniform1f(lBox7Relief.uExtra1,halfLimit);
-        glUniform1f(lBox7Relief.uExtra2,fgScaleState);
+        glUniform1f(lBox7Relief.uExtra2,effFgScale);
+        glUniform1f(lBox7Relief.uExtra3,preset.reliefGain);
+        glUniform1f(lBox7Relief.uExtra4,preset.sCurveGain);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bClean);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bV);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,2,bOut);
@@ -1321,7 +1328,7 @@ void main(){
         bindProg(pNarrowProtect,lNarrowProtect);
         glUniform4i(lNarrowProtect.uExtra1,rads[0],rads[1],rads[2],rads[3]);
         glUniform1i(lNarrowProtect.uExtra2,1);
-        glUniform1f(lNarrowProtect.uExtra3,Disparity::narrowLiftGainForFg(fgScaleState));
+        glUniform1f(lNarrowProtect.uExtra3,Disparity::narrowLiftGainForFg(effFgScale));
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bBoxTmp);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bOut);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,2,bV);

@@ -1,4 +1,5 @@
 #include "../native/disparity.h"
+#include "../native/overlay_mask.h"
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -322,6 +323,88 @@ int main() {
     assert(temporalWeight(0.f)==.5f);
     std::cout << "PASS [9] reject occluded motion samples\n";
 
-    std::cout << "ALL 9 STAGE B COMMERCIAL-GRADE QUALITY & SYMMETRY TESTS PASSED\n";
+    // [10] uOverlayMask / contentPreset / hudMask wiring and exclusion contract.
+    {
+        auto readFile = [](const char* path) {
+            std::ifstream f(path);
+            assert(f.good());
+            std::stringstream ss;
+            ss << f.rdbuf();
+            return ss.str();
+        };
+        const std::string commonCode = readFile("player/native/common.h");
+        const std::string playerCode = readFile("player/native/player.cpp");
+        const std::string videoCode = readFile("player/native/video.h");
+
+        assert(commonCode.find("std::atomic<int> contentPreset{0};") != std::string::npos);
+        assert(commonCode.find("std::atomic<bool> hudMaskEnabled{false};") != std::string::npos);
+        assert(playerCode.find("JNI_FN(contentPreset)") != std::string::npos);
+        assert(playerCode.find("JNI_FN(hudMask)") != std::string::npos);
+        assert(videoCode.find("#include \"overlay_mask.h\"") != std::string::npos);
+        assert(videoCode.find("overlayMaskBuilder") != std::string::npos);
+        assert(videoCode.find("overlayMaskTex") != std::string::npos);
+        assert(videoCode.find("uploadOverlayMask") != std::string::npos);
+        assert(videoCode.find("DisparityPreset::fromInt") != std::string::npos);
+        assert(videoCode.find("GL_R8") != std::string::npos);
+
+        const DisparityPreset stdPreset = DisparityPreset::fromInt(0);
+        const DisparityPreset animePreset = DisparityPreset::fromInt(1);
+        assert(stdPreset.reliefGain == DisparityPreset::standard().reliefGain);
+        assert(animePreset.reliefGain == DisparityPreset::anime().reliefGain);
+        assert(animePreset.chromaTrustScale < stdPreset.chromaTrustScale);
+
+        pilivr::OverlayMaskConfig cfg;
+        cfg.hudMinPersistFrames = 4;
+        cfg.cellMinEdgeDensity = 0.1f;
+        pilivr::OverlayMaskBuilder builder(cfg);
+
+        constexpr int W = 160, H = 160;
+        std::vector<uint8_t> rgba(W * H * 4, 0);
+        for (int i = 0; i < W * H; ++i) rgba[i * 4 + 3] = 255;
+
+        const CaptionBox capBox{40, 120, 120, 144};
+        builder.update(rgba.data(), W, H, capBox, false, false);
+        const uint8_t* capMask = builder.maskPtrIfActive();
+        assert(capMask != nullptr);
+        assert(capMask[130 * W + 80] >= 128);
+        assert(capMask[60 * W + 80] < 128);
+        assert(pilivr::OverlayMaskBuilder::isMasked(capMask, 130 * W + 80));
+        assert(!pilivr::OverlayMaskBuilder::isMasked(capMask, 60 * W + 80));
+
+        for (int f = 0; f < 10; ++f) {
+            for (int y = 0; y < H; ++y) {
+                for (int x = 0; x < W; ++x) {
+                    uint8_t* p = &rgba[(y * W + x) * 4];
+                    const bool hudPixel = (x >= 8 && x < 24 && y >= 8 && y < 16) && ((x + y) % 2 == 0);
+                    if (hudPixel) {
+                        p[0] = p[1] = p[2] = 240;
+                    } else {
+                        const uint8_t v = static_cast<uint8_t>((x * 3 + y * 5 + f * 37) % 200);
+                        p[0] = p[1] = p[2] = v;
+                    }
+                }
+            }
+            builder.update(rgba.data(), W, H, CaptionBox{}, true, f == 0);
+        }
+        const uint8_t* hudMask = builder.maskPtrIfActive();
+        assert(hudMask != nullptr);
+        assert(hudMask[12 * W + 16] >= 128);
+        assert(hudMask[80 * W + 80] < 128);
+        const float frac = builder.maskedFraction();
+        assert(frac > 0.f && frac < 0.25f);
+
+        size_t excludedCount = 0, builderCount = 0;
+        for (size_t i = 0; i < size_t(W) * size_t(H); ++i) {
+            if (hudMask[i] >= 128) ++excludedCount;
+            if (pilivr::OverlayMaskBuilder::isMasked(hudMask, i)) ++builderCount;
+        }
+        assert(excludedCount == builderCount && excludedCount > 0);
+
+        builder.reset();
+        assert(builder.maskPtrIfActive() == nullptr);
+        std::cout << "PASS [10] uOverlayMask, contentPreset/hudMask JNI & exclusion wiring\n";
+    }
+
+    std::cout << "ALL 10 STAGE B COMMERCIAL-GRADE QUALITY & SYMMETRY TESTS PASSED\n";
     return 0;
 }

@@ -167,6 +167,22 @@ inline ActiveFrameRect detectActiveFrameRGBA(const uint8_t* rgba,int w,int h){
     return out;
 }
 
+enum class ContentPreset : int { Standard = 0, Anime = 1 };
+struct DisparityPreset {
+    float reliefGain = 0.22f;       // Local r=7 cliff-suppressed relief boost
+    float sCurveGain = 0.35f;       // Midground cubic S-curve separation
+    float chromaTrustScale = 1.0f;  // Color-edge snap trust in guidedRGB (softened for cel-shading)
+    float depthScale = 1.0f;        // Global depth contrast multiplier in [0.5..1.0]
+    static constexpr DisparityPreset standard() { return {0.22f, 0.35f, 1.0f, 1.0f}; }
+    static constexpr DisparityPreset anime()    { return {0.06f, 0.12f, 0.40f, 0.88f}; }
+    static constexpr DisparityPreset forContent(ContentPreset p) {
+        return p == ContentPreset::Anime ? anime() : standard();
+    }
+    static constexpr DisparityPreset fromInt(int v) {
+        return v == int(ContentPreset::Anime) ? anime() : standard();
+    }
+};
+
 // Work in normalized inverse depth. The two eyes share a single surface,
 // so their displacements remain equal and opposite at every output pixel.
 struct Disparity {
@@ -304,7 +320,7 @@ struct Disparity {
     //  1) Fast BT.709 Guided Filter (r=2) removes blockiness inside uniform regions.
     //  2) Full-RGB 5-tap joint-bilateral snap aligns isoluminant chroma boundaries
     //     (e.g., red foreground against green background of identical brightness).
-    void guidedRGB(const float* __restrict p,const unsigned char* __restrict rgba,std::vector<float>& out,int w,int h){
+    void guidedRGB(const float* __restrict p,const unsigned char* __restrict rgba,std::vector<float>& out,int w,int h,float chromaTrustScale=1.0f){
         if(!p||!rgba||w<=0||h<=0) return;
         const size_t n=size_t(w)*size_t(h);
         constexpr float eps=.0010f;
@@ -370,6 +386,7 @@ struct Disparity {
             dDbuf[last]=rgbDist2(last,yd+size_t(w-1));
         }
         constexpr float kInvEdge=1.f/0.12f;
+        const float trustScale=std::clamp(chromaTrustScale,0.f,1.f);
         for(int y=0;y<h;y++){
             const size_t row=size_t(y)*size_t(w);
             const size_t yu=size_t(std::max(0,y-1))*size_t(w);
@@ -380,7 +397,7 @@ struct Disparity {
                 const float dU=y>0?dDbuf[yu+size_t(x)]:0.f;
                 const float dD=dDbuf[i];
                 const float maxColorEdge=std::max(std::max(dL,dR),std::max(dU,dD));
-                const float trust=std::clamp((maxColorEdge-0.035f)*kInvEdge,0.f,1.f);
+                const float trust=std::clamp((maxColorEdge-0.035f)*kInvEdge,0.f,1.f)*trustScale;
                 const float g=gTmp[i];
                 vBuf[i]=g+trust*(p[i]-g);
             }
@@ -628,7 +645,7 @@ struct Disparity {
         const float widthScale=0.45f+0.55f*smoothGate(0.035f,0.16f,subjWidthFrac);
         return std::clamp(std::min(areaScale,widthScale),0.42f,1.0f);
     }
-    const float* prepare(const float* depth,int width,int height,float shift,float aspect=16.f/9,float space=1.f,const unsigned char* guide=nullptr){
+    const float* prepare(const float* depth,int width,int height,float shift,float aspect=16.f/9,float space=1.f,const unsigned char* guide=nullptr,DisparityPreset preset=DisparityPreset::standard()){
         if(!depth||width<=0||height<=0||!std::isfinite(shift)||shift<=0.f) return depth;
         if(!std::isfinite(aspect)||aspect<=0.f) aspect=float(width)/float(std::max(1,height));
         const size_t nPix=size_t(width)*size_t(height);
@@ -638,11 +655,11 @@ struct Disparity {
         despike3x3(depth,clean,width,height);
         const float* source=clean.data();
         if(guide){
-            guidedRGB(clean.data(),guide,refined,width,height);
+            guidedRGB(clean.data(),guide,refined,width,height,preset.chromaTrustScale);
             source=refined.data();
         }
 
-        // Cliff-suppressed local relief (r=7, 0.22): boosts small interior detail
+        // Cliff-suppressed local relief (r=7): boosts small interior detail
         // while suppressing relief at silhouette cliffs to avoid concave moats.
         gTmp.resize(nPix);
         boxMean(source,gTmp.data(),width,height,7);
@@ -653,11 +670,11 @@ struct Disparity {
             const float detail=v-m;
             const float tCliff=std::clamp((std::abs(detail)-0.035f)*(1.f/0.070f),0.f,1.f);
             const float cliffKeep=1.f-tCliff*tCliff*(3.f-2.f*tCliff);
-            float r=std::clamp(v+0.22f*detail*cliffKeep,0.f,1.f);
+            float r=std::clamp(v+preset.reliefGain*detail*cliffKeep,0.f,1.f);
             // Gentle midground S-curve (smooth cubic) widens front/back separation
             // without clipping near/far plateaus or exceeding safe Panum disparity.
             const float c=r-0.5f;
-            r=std::clamp(r+0.35f*c*(0.25f-c*c),0.f,1.f);
+            r=std::clamp(r+preset.sCurveGain*c*(0.25f-c*c),0.f,1.f);
             refined[i]=r;
         }
         source=refined.data();
@@ -675,13 +692,14 @@ struct Disparity {
         const float dy=std::min(kLipDy,kLipDyShift*shift)/(shift*height*aspect);
         const float halfLimit=std::min(.5f,.045f/std::max(shift,1.e-6f));
 
+        const float effFgScale=std::clamp(fgScale*preset.depthScale,0.35f,1.0f);
         remCopy.resize(nPix);
         for(int y=0;y<height;y++){
             const size_t row=size_t(y)*size_t(width);
             for(int x=0;x<width;x++){
                 const size_t i=row+size_t(x);
                 float d=remap(source[i],space);
-                if(d>0.5f) d=0.5f+(d-0.5f)*fgScale;
+                if(d>0.5f) d=0.5f+(d-0.5f)*effFgScale;
                 d=std::clamp(d,.5f-halfLimit,.5f+halfLimit);
                 upper[i]=surface[i]=remCopy[i]=d;
             }
@@ -720,7 +738,7 @@ struct Disparity {
         // two-sided narrow cliffs (non-skirt, RGB-confirmed when guide is available)
         // are lifted toward remCopy via LipUpper(P). Pointwise max of two (dx, dy)-
         // Lipschitz surfaces strictly preserves both slope bounds everywhere.
-        narrowProtectStage(remCopy.data(),surface.data(),width,height,dx,dy,guide,fgScale);
+        narrowProtectStage(remCopy.data(),surface.data(),width,height,dx,dy,guide,effFgScale);
         return surface.data();
     }
 
