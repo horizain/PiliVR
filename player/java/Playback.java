@@ -100,6 +100,7 @@ final class Playback {
                     " tracks="+(network.getAudio().isEmpty()?1:2));
             }
             app.movie(seq,aspect,true);
+            app.sourceSize(seq,width,height);
             app.stereoVideo(fullSbs);
             app.stereoMode(resolvedStereoMode());
             if(startAt>1000&&!isLive)film.addOption(":start-time="+(startAt/1000.0));
@@ -114,7 +115,9 @@ final class Playback {
             IVLCVout out=p.getVLCVout();
             out.setVideoSurface(surface,null);
             if(separate)out.setSubtitlesSurface(app.subtitleSurface,null);
-            out.setWindowSize(1920,1080);
+            int sw = clampSurfaceDim(width, 1920, 3840), sh = clampSurfaceDim(height, 1080, 2160);
+            app.updateSurfaceSize(sw, sh);
+            out.setWindowSize(sw, sh);
             out.attachViews((vout,w,h,vw,vh,sn,sd)->{
                 if(player!=p||seq!=stream)return;
                 size(vw>0?vw:w,vh>0?vh:h,sn,sd);
@@ -213,11 +216,16 @@ final class Playback {
         float nextAspect=fullSbs?layout.aspect*.5f:layout.aspect;
         if(width==layout.width && height==layout.height && Math.abs(aspect-nextAspect)<.001f)return;
         width=layout.width;height=layout.height;aspect=nextAspect;
+        int sw = clampSurfaceDim(width, 1920, 3840), sh = clampSurfaceDim(height, 1080, 2160);
+        app.updateSurfaceSize(sw, sh);
+        if(player!=null) player.getVLCVout().setWindowSize(sw, sh);
         app.stereoVideo(fullSbs);
         Log.i(MainActivity.TAG,"LAYOUT "+width+"x"+height+" aspect="+aspect);
         app.movie(stream,aspect,true);
+        app.sourceSize(stream, width, height);
         app.repaint();
     }
+    private static int clampSurfaceDim(int v, int fallback, int max){ return v>=64?Math.min(v,max):fallback; }
     private static boolean looksLikeFullSbs(String key,Tracks tracks){
         if(key!=null&&hasFullSbsToken(key.toLowerCase(java.util.Locale.ROOT)))return true;
         return tracks!=null&&looksLikeFullSbs(tracks.getWidth(),tracks.getHeight());

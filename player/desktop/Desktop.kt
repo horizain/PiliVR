@@ -47,6 +47,9 @@ open class DeskHost(api: Catalogue, val memory:Memory=Memory()): PortalHost {
             Action.LEVEL -> option=option.copy(level=value)
             Action.SPACE_DEPTH -> option=option.copy(spaceDepth=value)
             Action.INTERPOLATE -> option=option.copy(interpolate=!option.interpolate)
+            Action.CURVED_SCREEN -> option=option.copy(curvedScreen=value!=0)
+            Action.HEAD_PARALLAX -> option=option.copy(headParallax=value!=0)
+            Action.DECOUPLED_DEPTH -> option=option.copy(decoupledDepth=value!=0)
             Action.EDGE_MODE -> option=option.copy(edgeMode=EdgeMode.fromCode(value))
             Action.FADE_STRENGTH -> option=option.copy(fadeStrength=value/100f)
             Action.PLAYBACK_RATE -> option=option.copy(playbackRate=value/100f)
@@ -163,7 +166,8 @@ private class Preview:DeskHost(Bili()) {
             Action.STEREO_FORMAT,Action.AUDIO_OFFSET,Action.TOGGLE_DUAL,Action.TOGGLE_PLAYLIST,
             Action.TOGGLE_DOCK,Action.TOGGLE_SETTINGS,Action.RESCAN_FOLDERS,Action.REMOVE_FOLDER,
             Action.FOCUS_MODE,Action.PLAYBACK_RATE,Action.AUTO_NEXT,Action.DANMAKU_CONFIG,
-            Action.IPD_PRESET,Action.CONV_BIAS,Action.IPD_SYSTEM -> {}
+            Action.IPD_PRESET,Action.CONV_BIAS,Action.IPD_SYSTEM,
+            Action.CURVED_SCREEN,Action.HEAD_PARALLAX,Action.DECOUPLED_DEPTH -> {}
             else -> ui.hint("请在 PICO 上使用这项功能")
         }
     }

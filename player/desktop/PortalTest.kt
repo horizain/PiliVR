@@ -373,6 +373,27 @@ object PortalTest {
         check(u.drag(199, depthTrack.box.x, 1) && h.option.spaceDepth == 75)
         check(u.drag(199, depthTrack.box.x + depthTrack.box.w / 2, 1) && h.option.spaceDepth in 104..106)
         h.tap("interpolate"); check(h.action == Action.INTERPOLATE)
+        run {
+            check(!h.option.curvedScreen && h.option.headParallax && h.option.decoupledDepth)
+            for (key in listOf("curvedScreen", "headParallax", "decoupledDepth")) {
+                val t = u.targets.firstOrNull { it.key == key } ?: error("Missing $key on SETTINGS")
+                check(t.box.x >= 808 && t.box.r <= 1472) { "$key outside right settings cards: ${t.box}" }
+            }
+            h.tap("curvedScreen"); check(h.action == Action.CURVED_SCREEN && h.option.curvedScreen)
+            h.tap("curvedScreen"); check(h.action == Action.CURVED_SCREEN && !h.option.curvedScreen)
+            h.tap("headParallax"); check(h.action == Action.HEAD_PARALLAX && !h.option.headParallax)
+            h.tap("headParallax"); check(h.action == Action.HEAD_PARALLAX && h.option.headParallax)
+            h.tap("decoupledDepth"); check(h.action == Action.DECOUPLED_DEPTH && !h.option.decoupledDepth)
+            h.tap("decoupledDepth"); check(h.action == Action.DECOUPLED_DEPTH && h.option.decoupledDepth)
+            val all = u.targets
+            for ((i, a) in all.withIndex()) {
+                for (b in all.drop(i + 1)) {
+                    check(a.box.x >= b.box.r || b.box.x >= a.box.r || a.box.y >= b.box.b || b.box.y >= a.box.b) {
+                        "Overlapping SETTINGS targets: ${a.key} ${a.box} vs ${b.key} ${b.box}"
+                    }
+                }
+            }
+        }
         h.tap("edge:glass"); check(u.shelf.edgeMode == EdgeMode.GLASS && h.option.edgeMode == EdgeMode.GLASS)
         h.tap("edge:fade"); check(u.shelf.edgeMode == EdgeMode.FADE && h.option.edgeMode == EdgeMode.FADE)
         val fadeTrack = u.targets.first { it.key == "fadeStrength" }

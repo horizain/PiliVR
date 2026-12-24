@@ -54,9 +54,11 @@ public final class MainActivity extends Activity {
     private native boolean interpolationCapability();
     native void movie(int sequence,float aspect,boolean reset);
     native void trackRate(int sequence,float fps);
+    native void sourceSize(int sequence, int width, int height);
     native void stereoVideo(boolean enabled);
     native void stereoMode(int mode);
     private native void edgeStyle(int mode,float strength);
+    private native void immersiveConfig(boolean curvedScreen,boolean headParallax,boolean decoupledDepth);
     private native void theaterLayout(boolean dualPane,boolean playlistOpen,boolean settingsOpen,boolean dockOpen,boolean coverFit);
     private native void playlistPanel(Bitmap bitmap,int[] targets);
     private native void settingsPanel(Bitmap bitmap,int[] targets);
@@ -82,6 +84,7 @@ public final class MainActivity extends Activity {
     boolean booted,resumed,focused,ready,paused,menu,hidden,picking,ended,muted;
     boolean calibration,returnToList;
     boolean interpolationEnabled,interpolationAvailable;
+    boolean curvedScreen=false, headParallax=true, decoupledDepth=true;
     boolean quickSettings;
     int captionMode;
     int inspection=0,playFocus=0;
@@ -121,19 +124,10 @@ public final class MainActivity extends Activity {
         super.onCreate(state);
         frames.start();
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        android.view.Display screen=getWindowManager().getDefaultDisplay();
-        android.view.Display.Mode active=screen.getMode();
-        for(android.view.Display.Mode m:screen.getSupportedModes()){
-            if(m.getPhysicalWidth()!=active.getPhysicalWidth()||m.getPhysicalHeight()!=active.getPhysicalHeight()
-                    ||Math.abs(m.getRefreshRate()-90f)>.25f)continue;
-            WindowManager.LayoutParams params=getWindow().getAttributes();
-            params.preferredDisplayModeId=m.getModeId();
-            params.preferredRefreshRate=m.getRefreshRate();
-            getWindow().setAttributes(params);
-            Log.i(TAG,"RATE Android window="+m.getRefreshRate()+" active="+screen.getRefreshRate());
-            break;
-        }
         library=new Library(this);
+        curvedScreen=library.prefs.getBoolean("curvedScreen",false);
+        headParallax=library.prefs.getBoolean("headParallax",true);
+        decoupledDepth=library.prefs.getBoolean("decoupledDepth",true);
         browser=new AndroidPortal(this);
         danmakuOverlay=new DanmakuOverlay(()->video!=null?video.time():0L);
         danmakuOverlay.setConfig(browser.danmakuConfig());
@@ -172,10 +166,7 @@ public final class MainActivity extends Activity {
         SurfaceView view=new SurfaceView(this);
         view.getHolder().addCallback(new SurfaceHolder.Callback(){
             @Override public void surfaceCreated(SurfaceHolder h){
-                if(android.os.Build.VERSION.SDK_INT>=30){
-                    try{h.getSurface().setFrameRate(90f,Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);}
-                    catch(RuntimeException e){Log.w(TAG,"Window rate hint unavailable");}
-                }
+                // OpenXR XR_FB_display_refresh_rate owns the display cadence.
                 if(!booted&&!dead){
                     booted=true;
                     boot(getAssets(),getCacheDir().getPath(),display.eye,display.width,display.distance,
@@ -710,7 +701,17 @@ public final class MainActivity extends Activity {
         if(tenths==0||systemTenths==0)return 10000;
         return Math.max(8000,Math.min(12500,Math.round(tenths*10000f/systemTenths)));
     }
-    private void applyConfig(){config(mode,strength,baseline(virtualTenths),spaceDepth,convBiasSteps*6);}
+    private void applyConfig(){
+        config(mode,strength,baseline(virtualTenths),spaceDepth,convBiasSteps*6);
+        applyImmersiveConfig();
+    }
+    void applyImmersiveConfig(){ if(booted&&!dead) immersiveConfig(curvedScreen,headParallax,decoupledDepth); }
+    synchronized void updateSurfaceSize(int w,int h){
+        if(dead||texture==null)return;
+        int cw=Math.max(64,Math.min(3840,w));
+        int ch=Math.max(64,Math.min(2160,h));
+        try{ texture.setDefaultBufferSize(cw,ch); }catch(Exception ignored){}
+    }
     float comfortDisparityDeg(int virtTenths,int convSteps){
         float screenWidthM=display.width/10f,viewDistM=Math.max(0.5f,display.distance/10f);
         float[] ranges={0f,.020f,.030f,.040f};
@@ -1191,6 +1192,24 @@ public final class MainActivity extends Activity {
                 syncAudioSync();repaint();return;
             case PLAYBACK_RATE:
                 if(video!=null)video.setPlaybackRate(value/100f);
+                repaint();return;
+            case CURVED_SCREEN:
+                curvedScreen=value!=0;
+                library.prefs.edit().putBoolean("curvedScreen",curvedScreen).apply();
+                applyImmersiveConfig();
+                message(curvedScreen?"曲面巨幕":"平面银幕");
+                repaint();return;
+            case HEAD_PARALLAX:
+                headParallax=value!=0;
+                library.prefs.edit().putBoolean("headParallax",headParallax).apply();
+                applyImmersiveConfig();
+                message(headParallax?"空间微视差：开":"空间微视差：关");
+                repaint();return;
+            case DECOUPLED_DEPTH:
+                decoupledDepth=value!=0;
+                library.prefs.edit().putBoolean("decoupledDepth",decoupledDepth).apply();
+                applyImmersiveConfig();
+                message(decoupledDepth?"60fps 深度解耦：开":"60fps 深度解耦：关");
                 repaint();return;
             case AUTO_NEXT:
                 repaint();return;
