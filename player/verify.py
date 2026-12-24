@@ -54,8 +54,12 @@ def package(path=None):
         need(not any(s in dex for s in (b"testMuted",b"testWidth",b"testSlot",b"testPlan",b"testEye",b"testProof")),"test playback controls present")
         need(all(s in native for s in (b"xrRequestDisplayRefreshRateFB",b"xrGetDisplayRefreshRateFB",
              b"LAYERS count=",b"EYE-SET render=",b"latchToEndAvg=",b"MainActivity_screen")),"missing runtime controls")
-        need(all(s in dex for s in (b"screenWidth",b"screenDistance",b"preferredDisplayModeId",
-             b"preferredRefreshRate",b"onDisplay")),"missing display preferences")
+        need(all(s in dex for s in (b"screenWidth",b"screenDistance",b"onDisplay")),"missing display preferences")
+        # OpenXR owns the refresh rate in current builds. Older APKs used Android window hints.
+        xr_rate = (b"XR_FB_display_refresh_rate" in native and b"xrEnumerateDisplayRefreshRatesFB" in native
+                   and b"rateTenths" in dex)
+        window_rate = b"preferredDisplayModeId" in dex and b"preferredRefreshRate" in dex
+        need(xr_rate or (legacy and window_rate),"missing display refresh controls")
         need(b"pui.settings.action.IPD_SETTINGS" in dex and b"STATS stream=" in dex,"missing IPD or playback telemetry")
         need(all(s in dex for s in (b"AndroidPortal;",b"Portal;",b"Pages;",b"BiliHttp;",b"QRCodeWriter;",
              b"network-caching",b"/x/web-interface/popular",b"/x/player/wbi/playurl",
