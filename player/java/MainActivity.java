@@ -129,7 +129,7 @@ public final class MainActivity extends Activity {
         headParallax=library.prefs.getBoolean("headParallax",true);
         decoupledDepth=library.prefs.getBoolean("decoupledDepth",true);
         browser=new AndroidPortal(this);
-        danmakuOverlay=new DanmakuOverlay(()->video!=null?video.time():0L);
+        danmakuOverlay=new DanmakuOverlay(()->video!=null?video.time():0L, ()->{if(booted&&!dead)newDanmaku();});
         danmakuOverlay.setConfig(browser.danmakuConfig());
         display=new ScreenSettings(library.prefs.getInt("eye",2400),library.prefs.getInt("screenWidth",52),
             library.prefs.getInt("screenDistance",31));

@@ -28,6 +28,7 @@ public final class DanmakuOverlay {
     private static final long FRAME_MS = 33L;
 
     private final TimeSource timeSource;
+    private final Runnable onFramePosted;
     private final DanmakuEngine engine = new DanmakuEngine();
     private final HandlerThread thread;
     private final Handler handler;
@@ -61,7 +62,12 @@ public final class DanmakuOverlay {
     };
 
     public DanmakuOverlay(TimeSource timeSource) {
+        this(timeSource, null);
+    }
+
+    public DanmakuOverlay(TimeSource timeSource, Runnable onFramePosted) {
         this.timeSource = timeSource;
+        this.onFramePosted = onFramePosted;
         Typeface bold = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD);
         strokePaint.setTypeface(bold);
         strokePaint.setStyle(Paint.Style.STROKE);
@@ -350,7 +356,10 @@ public final class DanmakuOverlay {
                 }
             } finally {
                 if (c != null) {
-                    try { s.unlockCanvasAndPost(c); } catch (Exception ex) {
+                    try {
+                        s.unlockCanvasAndPost(c);
+                        if (onFramePosted != null) onFramePosted.run();
+                    } catch (Exception ex) {
                         if (!loggedDrawErr) {
                             loggedDrawErr = true;
                             Log.e(TAG, "unlockCanvasAndPost failed", ex);
