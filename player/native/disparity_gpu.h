@@ -399,7 +399,10 @@ void main(){
     float v=src[i];
     if(isnan(v)||isinf(v)) v=0.5;
     if(isnan(m)||isinf(m)) m=v;
-    float r=clamp(v+0.24*(v-m),0.0,1.0);
+    float detail=v-m;
+    float tCliff=clamp((abs(detail)-0.035)*(1.0/0.070),0.0,1.0);
+    float cliffKeep=1.0-tCliff*tCliff*(3.0-2.0*tCliff);
+    float r=clamp(v+0.22*detail*cliffKeep,0.0,1.0);
     float c=r-0.5;
     r=clamp(r+0.35*c*(0.25-c*c),0.0,1.0);
     float d=0.5+0.5*((r>0.0)?pow(r,1.30):0.0);
@@ -533,9 +536,10 @@ void main(){
 )glsl";
         pLipVImg=compileCompute(lipVStoreSrc,"lipVImg","#version 310 es\n#define STORE_IMG 1\n");
 
-        // Optical-flow depth propagation for decoupled cadence: warps prevDepth via
-        // QCOM flow with FB + photometric confidence, snaps to current RGB edges,
-        // and leaves temporal history untouched.
+        // Optical-flow depth propagation for decoupled cadence: soft multi-hypothesis
+        // reverse-flow warp with FB + photometric confidence and local background
+        // disocclusion recovery, snaps to current RGB edges, and leaves temporal
+        // history untouched.
         pDepthPropagate=compileCompute(R"glsl(#version 310 es
 layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
 layout(std430,binding=0) writeonly buffer OutUpper { float upperB[]; };
@@ -555,12 +559,34 @@ float rgbDist2(vec3 a, vec3 b){
     vec3 d=a-b;
     return dot(d,d);
 }
-float sampleMixed(vec2 pUv, vec2 sUv, float w){
-    float dw=textureLod(uPrevDepth,clamp(pUv,vec2(0.0),vec2(1.0)),0.0).r;
-    float ds=textureLod(uPrevDepth,clamp(sUv,vec2(0.0),vec2(1.0)),0.0).r;
-    if(isnan(dw)||isinf(dw)) dw=ds;
-    if(isnan(ds)||isinf(ds)) ds=0.5;
-    return mix(ds,dw,w);
+float samplePrevDepth(vec2 pUv){
+    float d=textureLod(uPrevDepth,clamp(pUv,vec2(0.0),vec2(1.0)),0.0).r;
+    if(isnan(d)||isinf(d)) d=0.5;
+    return d;
+}
+void accumCand(vec2 pUv,float w,inout float wSum,inout float dSum,inout vec2 uvSum){
+    if(!(w>0.0)) return;
+    float d=samplePrevDepth(pUv);
+    vec2 q=clamp(pUv,vec2(0.0),vec2(1.0));
+    wSum+=w;
+    dSum+=w*d;
+    uvSum+=w*q;
+}
+vec2 neighborFlowCand(vec2 fUv,vec2 uv,vec2 refSize,vec3 cCur,out vec2 pUvC){
+    vec2 r=textureLod(uRev,clamp(fUv,vec2(0.0),vec2(1.0)),0.0).rg;
+    bool rOk=!any(isnan(r))&&!any(isinf(r))&&dot(r,r)<=16384.0;
+    if(!rOk) r=vec2(0.0);
+    vec2 pUv=uv+r/refSize;
+    pUvC=clamp(pUv,vec2(0.0),vec2(1.0));
+    bool inB=all(greaterThanEqual(pUv,vec2(0.0)))&&all(lessThanEqual(pUv,vec2(1.0)));
+    vec2 f=textureLod(uFwd,pUvC,0.0).rg;
+    bool fOk=!any(isnan(f))&&!any(isinf(f))&&dot(f,f)<=16384.0;
+    float err=length(r+f);
+    float mag=length(r)+length(f);
+    float fb=(inB&&rOk&&fOk)?clamp(1.0-err/(2.5+0.08*mag),0.0,1.0):0.0;
+    float eSq=rgbDist2(cCur,textureLod(uPrevGuide,pUvC,0.0).rgb);
+    float w=(inB&&rOk)?fastExpNeg(eSq*140.0)*(0.20+0.80*fb):0.0;
+    return vec2(eSq,w);
 }
 void main(){
     int x=int(gl_GlobalInvocationID.x);
@@ -574,7 +600,8 @@ void main(){
     vec2 rev=textureLod(uRev,uv,0.0).rg;
     bool revOk=!any(isnan(rev))&&!any(isinf(rev))&&dot(rev,rev)<=16384.0;
     if(!revOk) rev=vec2(0.0);
-    vec2 refSize=max(vec2(textureSize(uRev,0))*8.0,vec2(1.0));
+    vec2 flowSize=vec2(textureSize(uRev,0));
+    vec2 refSize=max(flowSize*8.0,vec2(1.0));
     vec2 prevUv=uv+rev/refSize;
     bool inBounds=all(greaterThanEqual(prevUv,vec2(0.0)))&&all(lessThanEqual(prevUv,vec2(1.0)));
     vec2 prevUvC=clamp(prevUv,vec2(0.0),vec2(1.0));
@@ -589,21 +616,70 @@ void main(){
     vec3 cPrevW=textureLod(uPrevGuide,prevUvC,0.0).rgb;
     vec3 cPrev0=texelFetch(uPrevGuide,ivec2(x,y),0).rgb;
     float eW=length(cCur-cPrevW);
-    float e0=length(cCur-cPrev0);
-    float photoConf=clamp(1.0-eW/0.25,0.0,1.0);
-    if(eW>e0+0.08) photoConf*=0.25;
-    float warpW=fbConf*photoConf;
+    float eWSq=rgbDist2(cCur,cPrevW);
+    float e0Sq=rgbDist2(cCur,cPrev0);
+    float photoConf=clamp(1.0-eW/0.22,0.0,1.0);
+    float primaryTrust=fbConf*photoConf;
+    float dW=samplePrevDepth(prevUvC);
+    float d0=samplePrevDepth(uv);
 
-    float dBase=sampleMixed(prevUvC,uv,warpW);
+    float dRec=dW;
+    vec2 uvRec=prevUvC;
+    if(primaryTrust<0.85){
+        float wSum=0.0, dSum=0.0;
+        vec2 uvSum=vec2(0.0);
+        float minErrSq=e0Sq;
+        float w0=fastExpNeg(e0Sq*140.0)*0.45;
+        accumCand(uv,w0,wSum,dSum,uvSum);
+        if(inBounds&&revOk){
+            float wP=fastExpNeg(eWSq*140.0)*(0.35+0.65*fbConf);
+            accumCand(prevUvC,wP,wSum,dSum,uvSum);
+            minErrSq=min(minErrSq,eWSq);
+        }
+        vec2 invFlow=1.0/flowSize;
+        vec2 qUv; vec2 nw;
+        nw=neighborFlowCand(uv+vec2(invFlow.x,0.0),uv,refSize,cCur,qUv);
+        minErrSq=min(minErrSq,nw.x); accumCand(qUv,nw.y,wSum,dSum,uvSum);
+        nw=neighborFlowCand(uv-vec2(invFlow.x,0.0),uv,refSize,cCur,qUv);
+        minErrSq=min(minErrSq,nw.x); accumCand(qUv,nw.y,wSum,dSum,uvSum);
+        nw=neighborFlowCand(uv+vec2(0.0,invFlow.y),uv,refSize,cCur,qUv);
+        minErrSq=min(minErrSq,nw.x); accumCand(qUv,nw.y,wSum,dSum,uvSum);
+        nw=neighborFlowCand(uv-vec2(0.0,invFlow.y),uv,refSize,cCur,qUv);
+        minErrSq=min(minErrSq,nw.x); accumCand(qUv,nw.y,wSum,dSum,uvSum);
+
+        float disoccW=smoothstep(0.045,0.11,sqrt(minErrSq));
+        if(disoccW>0.01){
+            const ivec2 offs[6]=ivec2[6](ivec2(-5,0),ivec2(5,0),ivec2(-9,0),ivec2(9,0),ivec2(0,-4),ivec2(0,4));
+            for(int k=0;k<6;k++){
+                ivec2 qp=clamp(ivec2(x,y)+offs[k],ivec2(0),ivec2(uW-1,uH-1));
+                vec2 nUv=(vec2(qp)+0.5)/size;
+                vec3 cq=texelFetch(uPrevGuide,qp,0).rgb;
+                float eqSq=rgbDist2(cCur,cq);
+                float dq=samplePrevDepth(nUv);
+                float bgPref=clamp(1.0-(dq-d0)*1.8,0.35,1.25);
+                float wq=disoccW*fastExpNeg(eqSq*120.0)*bgPref*0.9;
+                wSum+=wq;
+                dSum+=wq*dq;
+                uvSum+=wq*nUv;
+            }
+        }
+        if(wSum>1e-5){
+            dRec=dSum/wSum;
+            uvRec=uvSum/wSum;
+        }
+    }
+
+    float dBase=mix(dRec,dW,primaryTrust);
+    vec2 sampleUv=mix(uvRec,prevUvC,primaryTrust);
     vec2 dxStep=vec2(1.0/size.x,0.0), dyStep=vec2(0.0,1.0/size.y);
-    float dL=sampleMixed(prevUv-dxStep,uv-dxStep,warpW);
-    float dR=sampleMixed(prevUv+dxStep,uv+dxStep,warpW);
-    float dU=sampleMixed(prevUv-dyStep,uv-dyStep,warpW);
-    float dD=sampleMixed(prevUv+dyStep,uv+dyStep,warpW);
-    float wL=fastExpNeg(rgbDist2(cCur,texelFetch(uCurGuide,ivec2(max(x-1,0),y),0).rgb)*28.0);
-    float wR=fastExpNeg(rgbDist2(cCur,texelFetch(uCurGuide,ivec2(min(uW-1,x+1),y),0).rgb)*28.0);
-    float wU=fastExpNeg(rgbDist2(cCur,texelFetch(uCurGuide,ivec2(x,max(y-1,0)),0).rgb)*28.0);
-    float wD=fastExpNeg(rgbDist2(cCur,texelFetch(uCurGuide,ivec2(x,min(uH-1,y+1)),0).rgb)*28.0);
+    float dL=samplePrevDepth(sampleUv-dxStep);
+    float dR=samplePrevDepth(sampleUv+dxStep);
+    float dU=samplePrevDepth(sampleUv-dyStep);
+    float dD=samplePrevDepth(sampleUv+dyStep);
+    float wL=fastExpNeg(rgbDist2(cCur,texelFetch(uCurGuide,ivec2(max(x-1,0),y),0).rgb)*28.0)*0.45;
+    float wR=fastExpNeg(rgbDist2(cCur,texelFetch(uCurGuide,ivec2(min(uW-1,x+1),y),0).rgb)*28.0)*0.45;
+    float wU=fastExpNeg(rgbDist2(cCur,texelFetch(uCurGuide,ivec2(x,max(y-1,0)),0).rgb)*28.0)*0.45;
+    float wD=fastExpNeg(rgbDist2(cCur,texelFetch(uCurGuide,ivec2(x,min(uH-1,y+1)),0).rgb)*28.0)*0.45;
     float dOut=(dBase+wL*dL+wR*dR+wU*dU+wD*dD)/(1.0+wL+wR+wU+wD);
     if(isnan(dOut)||isinf(dOut)) dOut=0.5;
     dOut=clamp(dOut,minD,maxD);
@@ -622,8 +698,8 @@ uniform sampler2D uGuide;
 uniform int uW,uH;
 uniform ivec4 uRadii;
 uniform int uHasGuide;
-shared float sRem[144];
-shared vec3 sRgb[144];
+shared float sRem[152];
+shared vec3 sRgb[152];
 float smoothGate(float e0,float e1,float x){
     float t=clamp((x-e0)/(e1-e0),0.0,1.0);
     return t*t*(3.0-2.0*t);
@@ -635,9 +711,10 @@ void main(){
     int baseX=int(gl_WorkGroupID.x)*64;
     int lx=int(gl_LocalInvocationID.x);
     int row=y*uW;
-    int tileN=64+2*rMax;
+    int pad=rMax+1;
+    int tileN=64+2*pad;
     for(int idx=lx;idx<tileN;idx+=64){
-        int gx=clamp(baseX+idx-rMax,0,uW-1);
+        int gx=clamp(baseX+idx-pad,0,uW-1);
         sRem[idx]=remB[row+gx];
         if(uHasGuide!=0) sRgb[idx]=texelFetch(uGuide,ivec2(gx,y),0).rgb;
     }
@@ -645,7 +722,7 @@ void main(){
     barrier();
     int x=baseX+lx;
     if(x>=uW) return;
-    int cx=lx+rMax;
+    int cx=lx+pad;
     int i=row+x;
     float d=sRem[cx];
     float minL=d, minR=d;
@@ -664,11 +741,11 @@ void main(){
             float sym=biDrop/max(max(dropL,dropR),1e-4);
             float w=smoothGate(0.055,0.13,biDrop)*smoothGate(0.40,0.80,sym);
             if(uHasGuide!=0){
-                vec3 dL=cCur-sRgb[posL];
-                vec3 dR=cCur-sRgb[posR];
-                float d2L=dot(dL,dL);
-                float d2R=dot(dR,dR);
-                w*=smoothGate(0.015,0.08,min(d2L,d2R));
+                vec3 bgL=0.25*sRgb[posL-1]+0.50*sRgb[posL]+0.25*sRgb[posL+1];
+                vec3 bgR=0.25*sRgb[posR-1]+0.50*sRgb[posR]+0.25*sRgb[posR+1];
+                vec3 dL=cCur-bgL;
+                vec3 dR=cCur-bgR;
+                w*=smoothGate(0.018,0.085,min(dot(dL,dL),dot(dR,dR)));
             }
             wAcc=max(wAcc,w);
         }
@@ -677,10 +754,10 @@ void main(){
     float dr=sRem[cx+1];
     float localSlope=max(abs(d-dl),abs(dr-d));
     float rampW=1.0-smoothGate(0.025,0.075,localSlope);
-    float skirtW=(d>=max(dl,dr)-0.03)?1.0:0.0;
+    float skirtW=smoothGate(-0.045,-0.008,d-max(dl,dr));
     float alpha=wAcc*rampW*skirtW;
     float sb=baseB[i];
-    protB[i]=sb+0.78*alpha*max(0.0,d-sb);
+    protB[i]=sb+0.68*alpha*max(0.0,d-sb);
 }
 )glsl","narrowProtect");
 
@@ -956,12 +1033,13 @@ void main(){
     float depthEdgeConf=edgeSmoothstep(uEdgeRel.y,uEdgeRel.y*2.8,edgeGrad);
     float colorEdgeConf=edgeSmoothstep(uEdgeRel.z,uEdgeRel.z*3.0,colorGrad);
     float deltaConf=edgeSmoothstep(uEdgeRel.w,uEdgeRel.w*3.5,absDelta);
-    float photoMove=edgeSmoothstep(uEdgePhoto.x*0.55,uEdgePhoto.x*1.80,photoDiff);
-    float edgePhoto=edgeSmoothstep(uEdgePhoto.x*0.45,uEdgePhoto.x*1.6,photoDiff);
+    float persistConf=edgeSmoothstep(0.16,0.50,persistMag);
+    float photoMove=edgeSmoothstep(uEdgePhoto.x*0.90,uEdgePhoto.x*2.20,photoDiff);
+    float edgePhoto=edgeSmoothstep(uEdgePhoto.x*0.80,uEdgePhoto.x*2.00,photoDiff);
     float moveEvidence=max(
         photoMove*deltaConf,
-        colorEdgeConf*edgePhoto*edgeSmoothstep(uEdgeRel.w*1.4,uEdgeRel.w*4.5,absDelta));
-    float edgeShiftMove=edgeSmoothstep(0.030,0.080,absDelta)*edgeSmoothstep(uEdgePhoto.x*0.30,uEdgePhoto.x*1.10,photoDiff);
+        colorEdgeConf*edgePhoto*edgeSmoothstep(uEdgeRel.w*1.5,uEdgeRel.w*4.2,absDelta));
+    float edgeShiftMove=edgeSmoothstep(0.028,0.075,absDelta)*persistConf*edgeSmoothstep(uEdgePhoto.x*0.55,uEdgePhoto.x*1.50,photoDiff);
     moveEvidence=max(moveEvidence,edgeShiftMove);
     float edgeRelease=clamp(depthEdgeConf*moveEvidence*uEdgeRel.x,0.0,1.0);
 

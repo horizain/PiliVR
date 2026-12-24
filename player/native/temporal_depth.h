@@ -80,8 +80,8 @@ struct TemporalDepthConfig {
     float staticMaxStep = 0.068f;
 
     // Motion-edge local pixel-history release on confirmed moving silhouettes.
-    float edgeReleaseMax = 0.95f;        // max blend toward dAligned on confirmed moving silhouette edges
-    float edgeReleaseDepthGrad = 0.015f; // depth-edge gradient start threshold (high = 0.090f)
+    float edgeReleaseMax = 0.85f;        // max blend toward dAligned on confirmed moving silhouette edges
+    float edgeReleaseDepthGrad = 0.026f; // depth-edge gradient start threshold (high = 0.090f)
     float edgeReleaseColorGrad = 0.020f; // RGB/luma edge gradient confirmation threshold
     float edgeReleaseMinDelta = 0.012f;  // minimum |dAligned - dPrev| to trigger release
 
@@ -842,14 +842,15 @@ private:
                 const float depthEdgeConf = smoothstep(cfg_.edgeReleaseDepthGrad, cfg_.edgeReleaseDepthGrad * 2.8f, edgeGrad);
                 const float colorEdgeConf = smoothstep(cfg_.edgeReleaseColorGrad, cfg_.edgeReleaseColorGrad * 3.0f, colorGrad);
                 const float deltaConf = smoothstep(cfg_.edgeReleaseMinDelta, cfg_.edgeReleaseMinDelta * 3.5f, absDelta);
-                const float photoMove = smoothstep(cfg_.lumaStaticTol * 0.55f, cfg_.lumaStaticTol * 1.80f, photoDiff);
-                const float edgePhoto = smoothstep(cfg_.lumaStaticTol * 0.45f, cfg_.lumaStaticTol * 1.6f, photoDiff);
-                const float edgeShiftMove = smoothstep(0.030f, 0.080f, absDelta) * smoothstep(
-                    cfg_.lumaStaticTol * 0.30f, cfg_.lumaStaticTol * 1.10f, photoDiff);
+                const float persistConf = smoothstep(0.16f, 0.50f, persistMag);
+                const float photoMove = smoothstep(cfg_.lumaStaticTol * 0.90f, cfg_.lumaStaticTol * 2.20f, photoDiff);
+                const float edgePhoto = smoothstep(cfg_.lumaStaticTol * 0.80f, cfg_.lumaStaticTol * 2.00f, photoDiff);
+                const float edgeShiftMove = smoothstep(0.028f, 0.075f, absDelta) * persistConf * smoothstep(
+                    cfg_.lumaStaticTol * 0.55f, cfg_.lumaStaticTol * 1.50f, photoDiff);
                 float moveEvidence = std::max(
                     photoMove * deltaConf,
                     colorEdgeConf * edgePhoto * smoothstep(
-                        cfg_.edgeReleaseMinDelta * 1.4f, cfg_.edgeReleaseMinDelta * 4.5f, absDelta));
+                        cfg_.edgeReleaseMinDelta * 1.5f, cfg_.edgeReleaseMinDelta * 4.2f, absDelta));
                 moveEvidence = std::max(moveEvidence, edgeShiftMove);
                 const float edgeRelease = std::clamp(depthEdgeConf * moveEvidence * cfg_.edgeReleaseMax, 0.f, 1.f);
 

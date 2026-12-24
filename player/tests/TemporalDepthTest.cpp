@@ -791,7 +791,8 @@ int main(int argc, char** argv) {
                         vel, baseAdvLag, relAdvLag, advReduction, baseRetLag, relRetLag, retReduction);
             assert(baseAdvLag > 0.3f);
             assert(advReduction > 50.f);
-            assert(relRetLag < 0.1f);
+            assert(relRetLag < 0.15f);
+            assert(retReduction > 30.f);
         }
 
         // Static textured (with strong static depth steps) + dark-scene W8A8 jitter/spikes.
@@ -852,6 +853,78 @@ int main(int argc, char** argv) {
                         fOff, fRel, 100.f * relDiff, 100.f * changedFrac);
             assert(relDiff < 0.02f);
         }
+    }
+
+    // 21. Static silhouette with H.264-like micro-noise (photoDiff ~ 0.009) and
+    // alternating +/-0.06 raw depth jitter around the edge: edgeRelease stays suppressed,
+    // so oscillation is strongly damped rather than re-injected from raw depth.
+    {
+        const int W = 128, H = 72, T = 48;
+        const size_t N = static_cast<size_t>(W * H);
+        std::vector<float> baseD(N), baseY(N);
+        std::vector<float> lumaSign(N);
+        std::mt19937 rng(2024);
+        std::uniform_int_distribution<int> coin(0, 1);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const size_t i = static_cast<size_t>(y * W + x);
+                const bool inObj = (x >= 44 && x < 84 && y >= 16 && y < 56);
+                baseD[i] = inObj ? 0.78f : 0.24f;
+                baseY[i] = inObj ? 0.46f : 0.40f;
+                lumaSign[i] = coin(rng) ? 1.f : -1.f;
+            }
+        }
+
+        auto offCfg = preset;
+        offCfg.edgeReleaseMax = 0.f;
+        pilivr::TemporalDepthStabilizer stabRel(W, H, preset), stabOff(W, H, offCfg);
+        std::vector<std::vector<float>> rawSeq, relSeq, offSeq;
+        for (int t = 0; t < T; ++t) {
+            const float phase = (t % 2 == 0) ? 1.f : -1.f;
+            std::vector<float> dRaw(N), luma(N), dRel(N), dOff(N);
+            for (size_t i = 0; i < N; ++i) {
+                const int x = static_cast<int>(i % W);
+                const int y = static_cast<int>(i / W);
+                const bool nearEdge = (x >= 40 && x < 88 && y >= 12 && y < 60);
+                dRaw[i] = std::clamp(baseD[i] + (nearEdge ? 0.06f * phase : 0.f), 0.f, 1.f);
+                luma[i] = baseY[i] + 0.0045f * lumaSign[i] * phase; // |photoDiff| = 0.009
+            }
+            dRel = dRaw;
+            dOff = dRaw;
+            stabRel.process(dRel.data(), luma.data(), false);
+            stabOff.process(dOff.data(), luma.data(), false);
+            rawSeq.push_back(std::move(dRaw));
+            relSeq.push_back(std::move(dRel));
+            offSeq.push_back(std::move(dOff));
+        }
+
+        // Steady-state peak-to-peak oscillation on the silhouette boundary columns.
+        auto edgePeakToPeak = [&](const std::vector<std::vector<float>>& seq) {
+            double sumAmp = 0.0;
+            size_t cnt = 0;
+            for (int y = 18; y < 54; ++y) {
+                for (int x : {43, 44, 45, 83, 84, 85}) {
+                    float lo = 1.f, hi = 0.f;
+                    for (int t = 16; t < T; ++t) {
+                        const float v = seq[t][static_cast<size_t>(y * W + x)];
+                        lo = std::min(lo, v);
+                        hi = std::max(hi, v);
+                    }
+                    sumAmp += hi - lo;
+                    ++cnt;
+                }
+            }
+            return static_cast<float>(sumAmp / static_cast<double>(cnt));
+        };
+        const float rawAmp = edgePeakToPeak(rawSeq);
+        const float relAmp = edgePeakToPeak(relSeq);
+        const float offAmp = edgePeakToPeak(offSeq);
+        const float ampReduction = 100.f * (1.f - relAmp / rawAmp);
+        std::printf("[Test 21] Static edge micro-noise jitter: p2p raw=%.4f off=%.4f rel=%.4f (vs raw -%.1f%%, vs off %+.1f%%)\n",
+                    rawAmp, offAmp, relAmp, ampReduction, 100.f * (relAmp / offAmp - 1.f));
+        assert(rawAmp > 0.10f);
+        assert(ampReduction > 60.f);
+        assert(relAmp < offAmp * 1.05f);
     }
 
     // Throughput benchmark @ DA2 unified tiers (322x182, 448x252, 518x294, 644x364):

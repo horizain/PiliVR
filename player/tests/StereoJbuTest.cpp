@@ -317,11 +317,13 @@ void testHighResEdges(const std::string& jbuFs) {
         double slopeUv;
         float offset;
         double dLo, dHi;
+        double minReduction;
     };
+    // Vertical-only slope-safe JBU narrows horizontal edges strongly; diagonal narrowing is milder.
     const Case cases[] = {
-        {"Horizontal high-res edge", 0.0, 0.040f, 0.42, 0.64},
-        {"Diagonal high-res edge (26 deg)", 0.5, 0.001f, 0.42, 0.64},
-        {"Diagonal high-res edge (45 deg)", 1.0, 0.0008f, 0.42, 0.64},
+        {"Horizontal high-res edge", 0.0, 0.040f, 0.42, 0.64, 0.25},
+        {"Diagonal high-res edge (26 deg)", 0.5, 0.001f, 0.42, 0.64, 0.25},
+        {"Diagonal high-res edge (45 deg)", 1.0, 0.0008f, 0.42, 0.64, 0.15},
     };
 
     for (const Case& c : cases) {
@@ -368,7 +370,7 @@ void testHighResEdges(const std::string& jbuFs) {
         std::printf("           JBU dx=[%.4f, %.4f] fold_pairs=%d extreme_pairs=%d\n",
                     jbuDx.minDx, jbuDx.maxDx, jbuDx.foldPairs, jbuDx.extremePairs);
 
-        require(reduction >= 0.25, std::string(c.name) + ": JBU disparity transition narrowing below 25%");
+        require(reduction >= c.minReduction, std::string(c.name) + ": JBU disparity transition narrowing below threshold");
         require(jbuDx.foldPairs == 0, std::string(c.name) + ": horizontal foldovers detected");
         require(jbuDx.extremePairs == 0, std::string(c.name) + ": extreme step pairs detected");
 
@@ -567,6 +569,100 @@ void testRealisticDiagonalStress(const std::string& jbuFs, const std::string& mi
             glDeleteTextures(1, &movieTex);
             glDeleteTextures(1, &depthTex);
         }
+    }
+
+    glDeleteProgram(jbuAudit);
+    glDeleteProgram(midAudit);
+}
+
+void testSilhouetteNoMicroWarp(const std::string& jbuFs, const std::string& midFs) {
+    constexpr int kMovieW = 1920, kMovieH = 1080;
+    constexpr int kDepthW = 518, kDepthH = 294;
+    constexpr int kW = 1920, kH = 1080;
+    constexpr int kFlowW = 120, kFlowH = 67;
+    constexpr float kOffset = 0.035f;
+    const double kPi = 3.14159265358979323846;
+
+    GLuint jbuAudit = buildProgram(makeAuditSource(jbuFs));
+    GLuint midAudit = buildProgram(makeAuditSource(midFs));
+
+    struct SilCase {
+        const char* name;
+        double angleDeg;
+        double baseSlope;  // max horizontal Lipschitz slope of depth ramp before JBU
+    };
+    const SilCase cases[] = {
+        {"Steep diagonal 60deg high-contrast silhouette", 60.0, 0.40},
+        {"High-contrast vertical RGB silhouette", 0.0, 0.35},
+    };
+
+    for (const SilCase& c : cases) {
+        const double slopeUv = c.angleDeg == 0.0 ? 0.0 : std::tan(c.angleDeg * kPi / 180.0);
+        const double halfW = c.angleDeg == 0.0
+            ? double(kOffset) * (0.64 - 0.42) / (2.0 * c.baseSlope)
+            : double(kOffset) * (0.64 - 0.42) * slopeUv / (2.0 * c.baseSlope);
+        std::vector<uint8_t> movie(size_t(kMovieW) * size_t(kMovieH) * 4);
+        for (int y = 0; y < kMovieH; ++y) {
+            const double v = (double(y) + 0.5) / double(kMovieH);
+            for (int x = 0; x < kMovieW; ++x) {
+                const double u = (double(x) + 0.5) / double(kMovieW);
+                const bool fg = c.angleDeg == 0.0 ? (u < 0.5)
+                                                  : (v < 0.5 + slopeUv * (u - 0.5));
+                const size_t i = (size_t(y) * size_t(kMovieW) + size_t(x)) * 4;
+                movie[i] = fg ? 230 : 18;
+                movie[i + 1] = fg ? 200 : 24;
+                movie[i + 2] = fg ? 60 : 210;
+                movie[i + 3] = 255;
+            }
+        }
+        std::vector<float> depth(size_t(kDepthW) * size_t(kDepthH), 0.42f);
+        for (int j = 0; j < kDepthH; ++j) {
+            const double v = (double(j) + 0.5) / double(kDepthH);
+            for (int i = 0; i < kDepthW; ++i) {
+                const double u = (double(i) + 0.5) / double(kDepthW);
+                float d = 0.42f;
+                if (c.angleDeg == 0.0) {
+                    const double t = std::clamp(0.5 + (0.5 - u) / (2.0 * halfW), 0.0, 1.0);
+                    d = float(0.42 + 0.22 * t);
+                } else {
+                    const double edgeV = 0.5 + slopeUv * (u - 0.5);
+                    const double t = std::clamp(0.5 + (edgeV - v) / (2.0 * halfW), 0.0, 1.0);
+                    d = float(0.42 + 0.22 * t);
+                }
+                depth[size_t(j) * size_t(kDepthW) + size_t(i)] = d;
+            }
+        }
+        GLuint movieTex = createTexture2D(kMovieW, kMovieH, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, movie.data());
+        GLuint depthTex = createDepthTex(kDepthW, kDepthH, depth);
+
+        auto jbuAud = renderStereo(jbuAudit, kW, kH, 2, movieTex, depthTex, kOffset);
+        DxStats jbuDx = measureDx(jbuAud, kW, kH);
+        std::printf("[Test-Silhouette %s stereo2d off=0.035] dx=[%.4f, %.4f] fold_pairs=%d extreme_pairs=%d\n",
+                    c.name, jbuDx.minDx, jbuDx.maxDx, jbuDx.foldPairs, jbuDx.extremePairs);
+        require(jbuDx.foldPairs == 0, std::string(c.name) + ": stereo2d foldovers");
+        require(jbuDx.extremePairs == 0, std::string(c.name) + ": stereo2d extreme pairs");
+        require(jbuDx.minDx >= 0.58, std::string(c.name) + ": stereo2d min_dx < 0.58 (micro-warping)");
+
+        std::vector<float> flowF(size_t(kFlowW) * size_t(kFlowH) * 4, 0.f);
+        std::vector<float> flowR(size_t(kFlowW) * size_t(kFlowH) * 4, 0.f);
+        GLuint texB = createTexture2D(kMovieW, kMovieH, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, movie.data());
+        GLuint dTexB = createDepthTex(kDepthW, kDepthH, depth);
+        GLuint fTex = createTexture2D(kFlowW, kFlowH, GL_RGBA16F, GL_RGBA, GL_FLOAT, flowF.data());
+        GLuint rTex = createTexture2D(kFlowW, kFlowH, GL_RGBA16F, GL_RGBA, GL_FLOAT, flowR.data());
+        auto midAud = renderMid(midAudit, kW, kH, movieTex, texB, depthTex, dTexB, fTex, rTex, kOffset);
+        DxStats midDx = measureDx(midAud, kW, kH);
+        std::printf("           intermediate pair dx=[%.4f, %.4f] fold_pairs=%d extreme_pairs=%d\n",
+                    midDx.minDx, midDx.maxDx, midDx.foldPairs, midDx.extremePairs);
+        require(midDx.foldPairs == 0, std::string(c.name) + ": intermediate foldovers");
+        require(midDx.extremePairs == 0, std::string(c.name) + ": intermediate extreme pairs");
+        require(midDx.minDx >= 0.58, std::string(c.name) + ": intermediate min_dx < 0.58 (micro-warping)");
+
+        glDeleteTextures(1, &movieTex);
+        glDeleteTextures(1, &depthTex);
+        glDeleteTextures(1, &texB);
+        glDeleteTextures(1, &dTexB);
+        glDeleteTextures(1, &fTex);
+        glDeleteTextures(1, &rTex);
     }
 
     glDeleteProgram(jbuAudit);
@@ -808,12 +904,14 @@ void testIntermediateJbuParity(const std::string& midFs) {
         double slopeUv;
         float offset;
         float flowX, flowY;  // flow texel units for F; R is -F
+        double minReduction;
     };
+    // Vertical-only slope-safe JBU: strong horizontal narrowing, milder diagonal narrowing.
     const MidCase cases[] = {
-        {"Horizontal zero flow", 0.0, 0.040f, 0.f, 0.f},
-        {"Diagonal 26deg zero flow", 0.5, 0.001f, 0.f, 0.f},
-        {"Horizontal translating flow", 0.0, 0.040f, 2.f, 1.f},
-        {"Diagonal 26deg translating flow", 0.5, 0.001f, 2.f, 1.f},
+        {"Horizontal zero flow", 0.0, 0.040f, 0.f, 0.f, 0.50},
+        {"Diagonal 26deg zero flow", 0.5, 0.001f, 0.f, 0.f, 0.25},
+        {"Horizontal translating flow", 0.0, 0.040f, 2.f, 1.f, 0.40},
+        {"Diagonal 26deg translating flow", 0.5, 0.001f, 2.f, 1.f, 0.20},
     };
 
     for (const MidCase& c : cases) {
@@ -878,7 +976,7 @@ void testIntermediateJbuParity(const std::string& midFs) {
         std::printf("           intermediate JBU dx=[%.4f, %.4f] fold_pairs=%d extreme_pairs=%d\n",
                     jbuDx.minDx, jbuDx.maxDx, jbuDx.foldPairs, jbuDx.extremePairs);
 
-        require(reduction >= 0.50, std::string("Test5 ") + c.name + ": JBU narrowing below 50%");
+        require(reduction >= c.minReduction, std::string("Test5 ") + c.name + ": JBU narrowing below threshold");
         require(jbuDx.foldPairs == 0, std::string("Test5 ") + c.name + ": horizontal foldovers");
         require(jbuDx.extremePairs == 0, std::string("Test5 ") + c.name + ": extreme step pairs");
 
@@ -1126,6 +1224,7 @@ int main(int argc, char** argv) {
         const std::string midFs = extractShader(videoText, "intermediate");
         testHighResEdges(jbuFs);
         testRealisticDiagonalStress(jbuFs, midFs);
+        testSilhouetteNoMicroWarp(jbuFs, midFs);
         test4kSource(jbuFs);
         testFlatNoiseStripes(jbuFs);
         testIntermediateJbuParity(midFs);

@@ -165,6 +165,7 @@ EGLDisplay gDisplay = EGL_NO_DISPLAY;
 EGLContext gContext = EGL_NO_CONTEXT;
 
 void setupEgl() {
+    if (gContext != EGL_NO_CONTEXT) return;
     gDisplay = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, nullptr);
     if (gDisplay == EGL_NO_DISPLAY) gDisplay = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     require(gDisplay != EGL_NO_DISPLAY, "eglGetPlatformDisplay failed");
@@ -380,7 +381,9 @@ void testGpuPropagation() {
                 "propagateDepth mutated temporal history SSBOs");
         std::printf("[PASS] temporal state & history zero-pollution check\n");
 
-        // Corrupt FB consistency (fwd does not cancel rev) -> falls back to static depth.
+        // Corrupt FB consistency (fbConf == 0): flow weights are rejected, and
+        // multi-hypothesis + local color-matched disocclusion recovery replaces
+        // the stale unwarped foreground on the vacated trailing strip.
         std::vector<float> badFwd(size_t(fw) * fh * 4, 0.f);
         for (int i = 0; i < fw * fh; ++i) {
             badFwd[size_t(i) * 4 + 0] = 55.0f;
@@ -396,24 +399,23 @@ void testGpuPropagation() {
         checkLipschitz(badSurf, w, h, dx, dy, "corrupt-flow propagated SSBO");
         const double staticBar = meanRect(badSurf, w, barPrevL + 2, barPrevL + 6, 40, h - 40);
         const double staticRight = meanRect(badSurf, w, barPrevR, barCurR - 3, 40, h - 40);
-        std::printf("[INFO] corrupt flow staticBar=%.4f staticRight=%.4f\n", staticBar, staticRight);
-        require(staticBar > 0.58 && staticRight < 0.45,
-                "FB mismatch must fall back to unshifted static depth");
+        std::printf("[INFO] corrupt flow vacatedBar=%.4f rightStrip=%.4f\n", staticBar, staticRight);
+        require(staticBar < 0.45,
+                "FB-rejected flow must not leave stale foreground depth on vacated background");
 
-        // With FB confidence == 0 everywhere, output must equal a zero-flow static reference.
-        std::vector<float> zeroFlow(size_t(fw) * fh * 4, 0.f);
-        for (int i = 0; i < fw * fh; ++i) zeroFlow[size_t(i) * 4 + 3] = 1.f;
-        GLuint zfTex = makeTex(fw, fh, GL_RGBA16F, GL_RGBA, GL_FLOAT, zeroFlow.data(), GL_NEAREST);
+        // Zero reverse flow with inconsistent forward flow (fbConf == 0 everywhere).
+        std::vector<float> zeroRevFlow(size_t(fw) * fh * 4, 0.f);
+        for (int i = 0; i < fw * fh; ++i) zeroRevFlow[size_t(i) * 4 + 3] = 1.f;
+        GLuint zfTex = makeTex(fw, fh, GL_RGBA16F, GL_RGBA, GL_FLOAT, zeroRevFlow.data(), GL_NEAREST);
         require(gpu.propagateDepth(prevDepthTex, outDepthTex, curGuideTex, prevGuideTex,
-                                   zfTex, zfTex, w, h, shift, aspect, true),
-                "zero-flow reference propagateDepth failed");
+                                   badFwdTex, zfTex, w, h, shift, aspect, true),
+                "broken-flow (rev=0, fbConf=0) propagateDepth failed");
         std::vector<float> zeroSurf;
-        require(gpu.readback(zeroSurf, w, h), "zero-flow reference readback failed");
-        float maxDiff = 0.f;
-        for (size_t i = 0; i < badSurf.size(); ++i)
-            maxDiff = std::max(maxDiff, std::fabs(badSurf[i] - zeroSurf[i]));
-        require(maxDiff < 1e-5f, "FB-rejected flow must match static-depth reference (maxDiff="
-                + std::to_string(maxDiff) + ")");
+        require(gpu.readback(zeroSurf, w, h), "broken-flow reference readback failed");
+        checkLipschitz(zeroSurf, w, h, dx, dy, "broken-flow propagated SSBO");
+        const double zeroVacated = meanRect(zeroSurf, w, barPrevL + 1, barPrevL + 7, 40, h - 40);
+        std::printf("[INFO] rev=0 fbConf=0 vacated=%.4f\n", zeroVacated);
+        require(zeroVacated < 0.45, "broken flow with zero rev must recover vacated background");
         glDeleteTextures(1, &zfTex);
         glDeleteTextures(1, &badFwdTex);
 
@@ -459,12 +461,132 @@ void testGpuPropagation() {
     std::printf("[PASS] GPU optical-flow depth propagation tests\n");
 }
 
+void testGpuTrailingDisocclusion() {
+    setupEgl();
+
+    const int w = 320, h = 176;
+    const float shift = 0.03f;
+    const float aspect = float(w) / float(h);
+    const float dx = std::min(Disparity::kLipDx, Disparity::kLipDxShift * shift) / (shift * w);
+    const float dy = std::min(Disparity::kLipDy, Disparity::kLipDyShift * shift) / (shift * h * aspect);
+    const int barPrevL = 80, barPrevR = 120;
+    const int barCurL = 96, barCurR = 136;
+    const int barTop = 16, barBot = h - 16;
+    const int revealL = barPrevL, revealR = 88;  // [80,88): every pixel has prevGuide bg at x-9.
+
+    std::vector<float> prevD(size_t(w) * h, 0.35f);
+    for (int y = barTop; y < barBot; ++y)
+        for (int x = barPrevL; x < barPrevR; ++x)
+            prevD[size_t(y) * w + x] = 0.72f;
+
+    const auto packRgba = [](float r, float g, float b) {
+        uint32_t u = 0;
+        const uint8_t c[4] = {uint8_t(r * 255.f + 0.5f), uint8_t(g * 255.f + 0.5f),
+                              uint8_t(b * 255.f + 0.5f), 255};
+        std::memcpy(&u, c, 4);
+        return u;
+    };
+    const uint32_t cBg = packRgba(0.20f, 0.30f, 0.50f);
+    const uint32_t cFg = packRgba(0.90f, 0.60f, 0.20f);
+    std::vector<uint32_t> prevGuide(size_t(w) * h, cBg), curGuide(size_t(w) * h, cBg);
+    for (int y = barTop; y < barBot; ++y) {
+        for (int x = barPrevL; x < barPrevR; ++x) prevGuide[size_t(y) * w + x] = cFg;
+        for (int x = barCurL; x < barCurR; ++x) curGuide[size_t(y) * w + x] = cFg;
+    }
+
+    // rev == 0 while fwd is large -> fbConf == 0, primaryTrust == 0 in the revealed strip,
+    // and prevGuide(uv) still shows stale foreground color there.
+    const int fw = w / 8, fh = h / 8;
+    std::vector<float> revFlow(size_t(fw) * fh * 4, 0.f), fwdFlow(size_t(fw) * fh * 4, 0.f);
+    for (int i = 0; i < fw * fh; ++i) {
+        fwdFlow[size_t(i) * 4 + 0] = 55.0f;
+        fwdFlow[size_t(i) * 4 + 1] = 40.0f;
+        revFlow[size_t(i) * 4 + 3] = 1.f;
+        fwdFlow[size_t(i) * 4 + 3] = 1.f;
+    }
+
+    std::vector<float> prevDepthRgba(size_t(w) * h * 4, 1.f);
+    for (size_t i = 0; i < prevD.size(); ++i) prevDepthRgba[i * 4] = prevD[i];
+    std::vector<float> zeros(size_t(w) * h * 4, 0.f);
+    GLuint prevDepthTex = makeTex(w, h, GL_RGBA16F, GL_RGBA, GL_FLOAT, prevDepthRgba.data(), GL_LINEAR);
+    GLuint outDepthTex = makeTex(w, h, GL_RGBA16F, GL_RGBA, GL_FLOAT, zeros.data(), GL_NEAREST);
+    GLuint outR16Tex = makeTex(w, h, GL_R16F, GL_RED, GL_FLOAT, prevD.data(), GL_NEAREST);
+    GLuint curGuideTex = makeTex(w, h, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, curGuide.data(), GL_NEAREST);
+    GLuint prevGuideTex = makeTex(w, h, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, prevGuide.data(), GL_LINEAR);
+    GLuint fwdTex = makeTex(fw, fh, GL_RGBA16F, GL_RGBA, GL_FLOAT, fwdFlow.data(), GL_NEAREST);
+    GLuint revTex = makeTex(fw, fh, GL_RGBA16F, GL_RGBA, GL_FLOAT, revFlow.data(), GL_NEAREST);
+
+    {
+        DisparityGpu gpu;
+        require(gpu.init(), "DisparityGpu init failed (disocclusion test)");
+
+        std::vector<float> raw(size_t(w) * h, 0.5f);
+        pilivr::TemporalFrameParams tp{};
+        tp.enabled = true;
+        tp.reset = true;
+        require(gpu.run(raw.data(), curGuideTex, outR16Tex, w, h, shift, aspect, &tp),
+                "temporal warmup run() failed");
+        tp.reset = false;
+        require(gpu.run(raw.data(), curGuideTex, outR16Tex, w, h, shift, aspect, &tp),
+                "temporal warmup run() #2 failed");
+        require(gpu.tempHasHistory, "temporal history expected before disocclusion propagation");
+
+        const int savedTempSlot = gpu.tempSlot;
+        const int savedRawSlot = gpu.rawSlot;
+        const float savedFgScale = gpu.fgScaleState;
+        const size_t stateBytes = size_t(w) * size_t(h) * 4 * sizeof(float);
+        const auto snapT0 = readSsbo(gpu.bTempState[0], stateBytes);
+        const auto snapT1 = readSsbo(gpu.bTempState[1], stateBytes);
+        const auto snapPersist = readSsbo(gpu.bTempPersist, size_t(w) * h * sizeof(float));
+
+        require(gpu.propagateDepth(prevDepthTex, outDepthTex, curGuideTex, prevGuideTex,
+                                   fwdTex, revTex, w, h, shift, aspect, true),
+                "trailing-disocclusion propagateDepth failed");
+        std::vector<float> surf;
+        require(gpu.readback(surf, w, h), "trailing-disocclusion readback failed");
+        checkLipschitz(surf, w, h, dx, dy, "disocclusion SSBO");
+
+        std::vector<float> texRgba = readTexRgba(outDepthTex, w, h);
+        std::vector<float> texDepth(size_t(w) * h);
+        for (size_t i = 0; i < texDepth.size(); ++i) texDepth[i] = texRgba[i * 4];
+        checkLipschitz(texDepth, w, h, dx, dy, "disocclusion RGBA16F texture", 0.0012f);
+
+        const double recMean = meanRect(surf, w, revealL, revealR, 40, h - 40);
+        float recMax = 0.f;
+        for (int y = 40; y < h - 40; ++y)
+            for (int x = revealL + 1; x < revealR - 1; ++x)
+                recMax = std::max(recMax, surf[size_t(y) * w + x]);
+        std::printf("[INFO] trailing disocclusion recovered mean=%.4f interiorMax=%.4f (stale fg=0.72, bg=0.35)\n",
+                    recMean, recMax);
+        require(recMean > 0.31 && recMean < 0.42, "revealed strip did not recover background depth ~0.35");
+        require(recMax < 0.50, "revealed strip still retains stale foreground depth peaks");
+
+        require(gpu.tempSlot == savedTempSlot && gpu.tempHasHistory
+                && gpu.rawSlot == savedRawSlot && gpu.fgScaleState == savedFgScale,
+                "disocclusion propagateDepth mutated temporal scalar state");
+        require(readSsbo(gpu.bTempState[0], stateBytes) == snapT0
+                && readSsbo(gpu.bTempState[1], stateBytes) == snapT1
+                && readSsbo(gpu.bTempPersist, size_t(w) * h * sizeof(float)) == snapPersist,
+                "disocclusion propagateDepth mutated temporal history SSBOs");
+    }
+
+    glDeleteTextures(1, &prevDepthTex);
+    glDeleteTextures(1, &outDepthTex);
+    glDeleteTextures(1, &outR16Tex);
+    glDeleteTextures(1, &curGuideTex);
+    glDeleteTextures(1, &prevGuideTex);
+    glDeleteTextures(1, &fwdTex);
+    glDeleteTextures(1, &revTex);
+    std::printf("[PASS] GPU trailing-edge disocclusion recovery test\n");
+}
+
 }  // namespace
 
 int main() {
     try {
         testCadence();
         testGpuPropagation();
+        testGpuTrailingDisocclusion();
         if (gContext != EGL_NO_CONTEXT) {
             eglMakeCurrent(gDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
             eglDestroyContext(gDisplay, gContext);

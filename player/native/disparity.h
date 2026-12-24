@@ -431,14 +431,13 @@ struct Disparity {
         return lower+(gap-t)+t*t*(0.5f/knee);
     }
     // Multi-scale bilateral window radii scaled to the 1-sided Lipschitz ramp width
-    // (0.25/dx). Mults {1.2, 1.6, 2.0, 2.4} keep full window <=49 texels at 518x294
-    // (down from 57), narrow enough to reject 120-texel torsos, while the largest
-    // radius reaches opposite background from a 20-texel limb's rim so the whole
-    // plateau rim is bilaterally confirmed without moat/horn artifacts.
-    static constexpr float kNarrowLiftGain = 0.78f;
+    // (0.25/dx). Tight mults {1.00, 1.32, 1.65, 1.98} keep windows narrow enough to
+    // reject wide torsos while confirming narrow limb plateaus without vertical
+    // shear or halo wobble.
+    static constexpr float kNarrowLiftGain = 0.68f;
     static void narrowProtectRadii(float dx,int w,int outR[4]){
         const float rLip=0.25f/std::max(dx,1.e-6f);
-        constexpr float kMults[4]={1.2f,1.6f,2.0f,2.4f};
+        constexpr float kMults[4]={1.00f,1.32f,1.65f,1.98f};
         const int maxR=std::min(40,std::max(2,(w-1)/4));
         for(int k=0;k<4;k++){
             outR[k]=std::clamp(int(std::lround(rLip*kMults[k])),2,maxR);
@@ -494,8 +493,9 @@ struct Disparity {
     // height biDrop=min(dropL,dropR) (smoothGate(0.40,0.80) on sym suppresses one-sided
     // cliffs and asymmetric overlaps). Scale weights combine by max (not mean) so the
     // limb rim keeps full weight. A non-skirt gate (1-smoothGate on local slope plus
-    // plateau check) rejects transition ramps, and optional RGB distance to both
-    // argmin anchors rejects color-ambiguous bumps. Final LipUpper horizontal +
+    // smooth skirt gate) rejects transition ramps, and optional RGB distance to
+    // 3-tap smoothed background anchors around posL/posR rejects color-ambiguous
+    // bumps. Final LipUpper horizontal +
     // vertical pass and pointwise max(surf, protBuf) + border cone clamp preserve
     // strict (dx, dy) Lipschitz bounds everywhere. Zero heap realloc after warmup.
     void narrowProtectStage(const float* remCopy,float* surf,int width,int height,float dx,float dy,
@@ -529,10 +529,22 @@ struct Disparity {
                     const float sym=biDrop/std::max(std::max(dropL,dropR),1.e-4f);
                     float w=smoothTopHat(biDrop)*smoothGate(0.40f,0.80f,sym);
                     if(guide){
-                        const int gi=int(row)+x;
-                        const float d2L=rgbDist2Norm(guide,gi,int(row)+posL[x]);
-                        const float d2R=rgbDist2Norm(guide,gi,int(row)+posR[x]);
-                        w*=smoothGate(0.015f,0.08f,std::min(d2L,d2R));
+                        const unsigned char* cur=guide+(row+size_t(x))*4u;
+                        auto anchorDist2=[&](int ax){
+                            const unsigned char* p0=guide+(row+size_t(std::clamp(ax-1,0,width-1)))*4u;
+                            const unsigned char* p1=guide+(row+size_t(std::clamp(ax,0,width-1)))*4u;
+                            const unsigned char* p2=guide+(row+size_t(std::clamp(ax+1,0,width-1)))*4u;
+                            float d2=0.f;
+                            for(int c=0;c<3;c++){
+                                const float a=(0.25f*p0[c]+0.50f*p1[c]+0.25f*p2[c])/255.f;
+                                const float diff=cur[c]/255.f-a;
+                                d2+=diff*diff;
+                            }
+                            return d2;
+                        };
+                        const float d2L=anchorDist2(posL[x]);
+                        const float d2R=anchorDist2(posR[x]);
+                        w*=smoothGate(0.018f,0.085f,std::min(d2L,d2R));
                     }
                     wAcc[x]=std::max(wAcc[x],w);
                 }
@@ -545,7 +557,7 @@ struct Disparity {
                 const float dr=srcRow[x<width-1?x+1:width-1];
                 const float localSlope=std::max(std::abs(d-dl),std::abs(dr-d));
                 const float rampW=1.f-smoothGate(0.025f,0.075f,localSlope);
-                const float skirtW=(d>=std::max(dl,dr)-0.03f)?1.f:0.f;
+                const float skirtW=smoothGate(-0.045f,-0.008f,d-std::max(dl,dr));
                 const float alpha=wAcc[x]*rampW*skirtW;
                 const float sb=baseRow[x];
                 dstRow[x]=sb+kNarrowLiftGain*alpha*std::max(0.f,d-sb);
@@ -601,15 +613,18 @@ struct Disparity {
             source=refined.data();
         }
 
-        // Local 3D relief boost (r=7, 0.18): enhances front/back layer separation
-        // while keeping foreground edges clean.
+        // Cliff-suppressed local relief (r=7, 0.22): boosts small interior detail
+        // while suppressing relief at silhouette cliffs to avoid concave moats.
         gTmp.resize(nPix);
         boxMean(source,gTmp.data(),width,height,7);
         refined.resize(nPix);
         for(size_t i=0;i<nPix;i++){
             const float v=std::isfinite(source[i])?source[i]:0.5f;
             const float m=std::isfinite(gTmp[i])?gTmp[i]:v;
-            float r=std::clamp(v+0.24f*(v-m),0.f,1.f);
+            const float detail=v-m;
+            const float tCliff=std::clamp((std::abs(detail)-0.035f)*(1.f/0.070f),0.f,1.f);
+            const float cliffKeep=1.f-tCliff*tCliff*(3.f-2.f*tCliff);
+            float r=std::clamp(v+0.22f*detail*cliffKeep,0.f,1.f);
             // Gentle midground S-curve (smooth cubic) widens front/back separation
             // without clipping near/far plateaus or exceeding safe Panum disparity.
             const float c=r-0.5f;
