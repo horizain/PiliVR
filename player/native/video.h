@@ -118,7 +118,7 @@ struct Zip {
     std::vector<uint8_t> rgba;
     std::vector<float> smooth,lastLuma,previousDepth,previousLuma,motFwdF,motRevF;
     bool history=false;
-    float loState=0.f,hiState=0.f,convState=0.080f,sceneScale=1.f;
+    float loState=0.f,hiState=0.f,convState=0.14f,sceneScale=1.f;
 
     Zip(AAssetManager* assets,int width,int height,void* cache=nullptr):w(width),h(height),n(w*h),
         rgba(n*4),smooth(n,.5f),lastLuma(n) {
@@ -383,7 +383,7 @@ struct Zip {
         };
         // Use stable p3..p97 on the active movie frame to avoid 1% outlier depth breathing
         // while keeping full front-to-back dynamic range.
-        const int bLo=pctBin(3),b10=pctBin(10),b25=pctBin(25),b45=pctBin(45),b75=pctBin(75),b90=pctBin(90),bHi=pctBin(97);
+        const int bLo=pctBin(3),b10=pctBin(10),b25=pctBin(25),b45=pctBin(45),b80=pctBin(80),b75=pctBin(75),b90=pctBin(90),bHi=pctBin(97);
         // Combined luminance + external motion scene-cut detection (catches dark/fast cuts).
         const bool lumCut=history && sampled>0 && (changed*10>sampled*3);
         const bool sceneCut=externalCut || lumCut;
@@ -405,7 +405,9 @@ struct Zip {
         // Anchor convergence plane around p45 midground with slew-rate limit & deadband
         // so vergence stays rock-steady on dark/static scenes while snapping on scene cuts.
         const float norm45=std::clamp(((lo+b45/scale)-start)*inv,0.f,1.f);
-        const float convTarget=std::clamp((Disparity::remap(norm45)-.5f)*.72f,0.080f,0.22f);
+        const float norm80=std::clamp(((lo+b80/scale)-start)*inv,0.f,1.f);
+        const float normAnchor=0.55f*norm45+0.45f*norm80;
+        const float convTarget=std::clamp((Disparity::remap(normAnchor)-.5f)*.92f,0.13f,0.25f);
         convState=stepConvergence(convState,convTarget,history,sceneCut);
         if(history && useMotionPrior && !sceneCut)retainMotionPrior();
         // The ordinary path only needs the sampled luma above. Seed the full
@@ -440,7 +442,7 @@ struct Zip {
         history=true;
         return finalCut;
     }
-    void flat(){std::fill(smooth.begin(),smooth.end(),.5f);history=false;loState=hiState=0.f;convState=0.080f;sceneScale=1.f;stabilizer.reset();lastTempParams=pilivr::TemporalFrameParams{};}
+    void flat(){std::fill(smooth.begin(),smooth.end(),.5f);history=false;loState=hiState=0.f;convState=0.14f;sceneScale=1.f;stabilizer.reset();lastTempParams=pilivr::TemporalFrameParams{};}
 };
 
 struct Movie {
@@ -950,7 +952,7 @@ void main(){
         if(edgeMode==1){float a=edgeFadeAlpha(uv);color=vec4(color.rgb*a,a);}
         return;
     }
-    float maxHpX = min(offset * 0.45, max(0.0, 0.044 - offset));
+    float maxHpX = min(offset * 0.32, max(0.0, 0.036 - offset));
     float hpX = clamp(headParallax.x, -maxHpX, maxHpX);
     float hpY = clamp(headParallax.y, -offset * 0.25, offset * 0.25);
     float s = (eye == 0 ? -offset : offset) + hpX;
@@ -962,7 +964,7 @@ void main(){
     float finalX = p.x, finalY = p.y, finalDisp = 0.0;
     for(int it=0;it<5;it++){
         float d=sampleDepthJbu(vec2(clamp(finalX, rect.x, rect.x + rect.z), clamp(finalY, rect.y, rect.y + rect.w)), absOff);
-        finalDisp=comfortableDisp(d-.5-convBase,absOff);
+        finalDisp=comfortableDisp(d-.5-convBase,offset);
         finalX = p.x + s * finalDisp * rect.z;
         finalY = p.y - hpY * finalDisp * rect.w;
     }
@@ -1159,7 +1161,7 @@ void main(){
         if(edgeMode==1){float a=edgeFadeAlpha(uv);color=vec4(color.rgb*a,a);}
         return;
     }
-    float maxHpX = min(offset * 0.45, max(0.0, 0.044 - offset));
+    float maxHpX = min(offset * 0.32, max(0.0, 0.036 - offset));
     float hpX = clamp(headParallax.x, -maxHpX, maxHpX);
     float hpY = clamp(headParallax.y, -offset * 0.25, offset * 0.25);
     float s = (eye == 0 ? -offset : offset) + hpX;
@@ -1172,7 +1174,7 @@ void main(){
         vec2 delta=mid==0?vec2(0.):midDelta(q);
         float wb=mid==0?0.0:flowBlendWeight(q,delta);
         float d=midDepth(q,delta,wb,absOff);
-        finalDisp=comfortableDisp(d-.5-convBase,absOff);
+        finalDisp=comfortableDisp(d-.5-convBase,offset);
         finalX = p.x + s * finalDisp * rect.z;
         finalY = p.y - hpY * finalDisp * rect.w;
     }
@@ -1538,6 +1540,17 @@ void main(){
         glUniform1i(lumaSrc,0);
         glViewport(0,0,960,536);glDrawArrays(GL_TRIANGLES,0,3);
     }
+    void readScreenMetrics(float& scrW, float& scrD) {
+        scrW = 5.2f; scrD = kDefaultViewDistM;
+        std::lock_guard lock(app.uiMutex);
+        if (app.screen.width > 0) scrW = app.screen.width * 0.1f;
+        if (app.screen.distance > 0) scrD = app.screen.distance * 0.1f;
+    }
+    float fovSafeShift(int strength, int baseline, float sceneScale, int spaceDepth) {
+        float scrW = 5.2f, scrD = kDefaultViewDistM;
+        readScreenMetrics(scrW, scrD);
+        return computeFovSafeShift(effectiveShift(strength, baseline, sceneScale, spaceDepth), scrW, scrD);
+    }
     static float effectiveShift(int strength,int baseline,float sceneScale,int spaceDepth){
         return eyeShift(strength,baseline)*sceneScale*float(std::clamp(spaceDepth,75,135))/100.f;
     }
@@ -1545,7 +1558,7 @@ void main(){
                 int baseline,int inspection,int spaceDepth=100,int sbs=0,float convBase=0.06f,float sceneScale=1.f,
                 const Zip* captured=nullptr,bool coverFit=false,int edgeMode=0,float fadeStrength=0.16f){
         ensureFrame(frame,W);const int H=videoHeight(W);
-        const float shift=effectiveShift(strength,baseline,sceneScale,spaceDepth);
+        const float shift=fovSafeShift(strength,baseline,sceneScale,spaceDepth);
         sbs=std::clamp(sbs,0,3);
         const int slot=(inspection==1&&!sbs)?W/2:W;
         const bool useCover=coverFit&&inspection!=1;
@@ -1565,12 +1578,8 @@ void main(){
         glUniform2f(stereo2dInvMovieSize,texW>0?1.f/float(texW):0.f,texH>0?1.f/float(texH):0.f);
         glUniform1i(stereo2dEdgeMode,edgeMode);
         glUniform1f(stereo2dFadeStrength,fadeStrength);
-        float scrW=5.2f, scrD=3.1f;
-        {
-            std::lock_guard lock(app.uiMutex);
-            if(app.screen.width>0) scrW=app.screen.width*0.1f;
-            if(app.screen.distance>0) scrD=app.screen.distance*0.1f;
-        }
+        float scrW=5.2f, scrD=kDefaultViewDistM;
+        readScreenMetrics(scrW,scrD);
         const float convAdj=std::clamp(app.convBias.load(),-30,30)*0.001f;
         const float safeConv=computeSafeConv(convBase+convAdj,shift,scrW,scrD);
         glUniform1f(stereo2dConv,safeConv);
@@ -1676,7 +1685,7 @@ void main(){
                  int W,float aspect,int strength,int baseline,int inspection,int spaceDepth=100,float convBase=0.06f,float sceneScale=1.f,
                  bool coverFit=false,int edgeMode=0,float fadeStrength=0.16f){
         ensureFrame(frame,W);const int H=videoHeight(W);
-        const float shift=effectiveShift(strength,baseline,sceneScale,spaceDepth);
+        const float shift=fovSafeShift(strength,baseline,sceneScale,spaceDepth);
         const int slot=inspection==1?W/2:W;
         const bool useCover=coverFit&&inspection!=1;
         const int effSlot=useCover?W:slot;
@@ -1706,12 +1715,8 @@ void main(){
         }else glUniform4f(intermediateRect,0.f,0.f,1.f,1.f);
         glUniform1i(intermediateMid,1);
         glUniform1f(intermediateOffset,shift);
-        float scrW=5.2f, scrD=3.1f;
-        {
-            std::lock_guard lock(app.uiMutex);
-            if(app.screen.width>0) scrW=app.screen.width*0.1f;
-            if(app.screen.distance>0) scrD=app.screen.distance*0.1f;
-        }
+        float scrW=5.2f, scrD=kDefaultViewDistM;
+        readScreenMetrics(scrW,scrD);
         const float convAdj=std::clamp(app.convBias.load(),-30,30)*0.001f;
         const float safeConv=computeSafeConv(convBase+convAdj,shift,scrW,scrD);
         glUniform1f(intermediateConv,safeConv);
@@ -1980,7 +1985,7 @@ void main(){
             if(pending.valid){
                 double aiMs=0,ncnnMs=0,motionMs=0,dispHostMs=0; bool cut=false;
                 const float aspect=app.aspect.load();
-                const float shift=effectiveShift(strength,baseline,1.f,spaceDepth);
+                const float shift=fovSafeShift(strength,baseline,1.f,spaceDepth);
                 if(!pollCapture(aspect,shift,interpolation,aiMs,ncnnMs,motionMs,dispHostMs,cut)){
                     if(pending.valid)++pboWaits;
                     else ++pboMiss;
@@ -2188,7 +2193,7 @@ void main(){
                         reduceSource(zip, rgb[cur]);
                         GLuint srcDepth = (consecutivePropagated == 0) ? zip.depth : zip.propDepth[propSlot ^ 1];
                         GLuint dstDepth = zip.propDepth[propSlot];
-                        const float effShift = effectiveShift(strength, baseline, zip.sceneScale, spaceDepth);
+                        const float effShift = fovSafeShift(strength, baseline, zip.sceneScale, spaceDepth);
                         if(disparityGpu.propagateDepth(srcDepth, dstDepth, zip.small, zip.prevSmall, motionMap[0], motionMap[1], zip.w, zip.h, effShift, app.aspect.load(), true)){
                             propSlot ^= 1;
                             int slot=reserveFrame(); if(slot<0)break;

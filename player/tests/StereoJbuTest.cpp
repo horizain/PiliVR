@@ -1099,8 +1099,8 @@ void testHeadParallax(const std::string& stereoFs) {
     require(std::abs(dxPlus + dxMinus) < 0.05, "Test6: horizontal parallax shift not symmetric");
     require(std::abs(dyPlus + dyMinus) < 0.05, "Test6: vertical parallax shift not symmetric");
 
-    // Extreme (+1, +1) must clamp to maxHpX = min(offset*0.45, 0.044-offset), maxHpY = offset*0.25.
-    const float maxHpX = std::min(kOffset * 0.45f, std::max(0.f, 0.044f - kOffset));
+    // Extreme (+1, +1) must clamp to maxHpX = min(offset*0.32, 0.036-offset), maxHpY = offset*0.25.
+    const float maxHpX = std::min(kOffset * 0.32f, std::max(0.f, 0.036f - kOffset));
     const float maxHpY = kOffset * 0.25f;
     const auto xyExtreme = renderStereo(xyAuditProg, kW, kH, 2, movieTex, depthTex, kOffset, 0.f, 1.f, 1.f);
     const auto xyClamped = renderStereo(xyAuditProg, kW, kH, 2, movieTex, depthTex, kOffset, 0.f, maxHpX, maxHpY);

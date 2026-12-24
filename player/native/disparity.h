@@ -8,13 +8,24 @@
 // Calibrated against Pico official spatial photos (p95 binocular disparity ~3.1-3.3%
 // of eye width) while keeping uncrossed background divergence below human IPD.
 inline float eyeShift(int strength,int baseline){
-    // Calibrated to Panum's fusion zone (~2.0-3.0% total disparity span) so
-    // both eyes fuse every object solidly while preserving cross-screen depth.
-    constexpr float ranges[]={0.f,.020f,.030f,.040f};
+    // 80-deg cinema screen Panum fusion calibration (~1.2 / 1.8 / 2.3 deg total span
+    // with balanced convergence) so both eyes fuse solidly without diplopia.
+    constexpr float ranges[]={0.f,.014f,.021f,.027f};
     return ranges[std::clamp(strength,0,3)]*(std::clamp(baseline,8000,12500)*.0001f);
 }
 
 inline constexpr float kDefaultViewDistM = 3.1f;
+
+inline float computeFovSafeShift(float shift,float screenWidthM=5.2f,float viewDistM=kDefaultViewDistM) {
+    if (!std::isfinite(shift) || shift <= 0.f) return 0.f;
+    if (!std::isfinite(screenWidthM) || !std::isfinite(viewDistM)) return shift;
+    const float w = std::max(screenWidthM, 0.5f);
+    const float d = std::max(viewDistM, 0.5f);
+    constexpr float kRefRatio = 5.2f / kDefaultViewDistM;
+    const float curRatio = w / d;
+    const float scale = (curRatio > kRefRatio) ? std::clamp(kRefRatio / curRatio, 0.55f, 1.0f) : 1.0f;
+    return shift * scale;
+}
 
 // Physical IPD-safe convergence cap.
 // Guarantees uncrossed far-background binocular disparity (2 * shift * convBase)
@@ -29,7 +40,7 @@ inline float computeSafeConv(float convBase,float shift,float screenWidthM=5.2f,
     // Angular cap: ~0.90 deg total divergence (tan(0.90 deg) = 0.01571) -> half per eye (SMPTE < 1.0 deg).
     const float angCap=(0.01571f*d*0.5f)/w;
     const float maxPerEyeShift=std::min(ipdCap,angCap);
-    return std::clamp(std::min(convBase,maxPerEyeShift/shift),0.f,0.22f);
+    return std::clamp(std::min(convBase,maxPerEyeShift/shift),0.f,0.26f);
 }
 
 // Comfortable nonlinear disparity offset compression (C1-continuous at both knees,
@@ -65,13 +76,13 @@ inline float floatingWindowExcess(float uvX,int eye,float absShift,float effDisp
 // on dark/static scenes while still snapping immediately on scene cuts.
 inline float stepConvergence(float current,float target,bool hasHistory,bool sceneCut,
                              float alpha=0.08f,float deadband=0.002f,float maxStep=0.0045f){
-    if(!std::isfinite(target)) return std::isfinite(current)?std::clamp(current,0.04f,0.22f):0.08f;
-    target=std::clamp(target,0.04f,0.22f);
+    if(!std::isfinite(target)) return std::isfinite(current)?std::clamp(current,0.04f,0.26f):0.08f;
+    target=std::clamp(target,0.04f,0.26f);
     if(!hasHistory||sceneCut||!std::isfinite(current)) return target;
     const float diff=target-current;
     if(std::abs(diff)<=deadband) return current;
     const float step=std::clamp(alpha*diff,-maxStep,maxStep);
-    return std::clamp(current+step,0.04f,0.22f);
+    return std::clamp(current+step,0.04f,0.26f);
 }
 
 // Active (non-letterbox / non-pillarbox) frame bounds in depth-map pixel coordinates.
@@ -435,6 +446,7 @@ struct Disparity {
     // reject wide torsos while confirming narrow limb plateaus without vertical
     // shear or halo wobble.
     static constexpr float kNarrowLiftGain = 0.68f;
+    static float narrowLiftGainForFg(float fgScale) { return kNarrowLiftGain * (0.45f + 0.55f * std::clamp(fgScale, 0.35f, 1.0f)); }
     static void narrowProtectRadii(float dx,int w,int outR[4]){
         const float rLip=0.25f/std::max(dx,1.e-6f);
         constexpr float kMults[4]={1.00f,1.32f,1.65f,1.98f};
@@ -499,7 +511,7 @@ struct Disparity {
     // vertical pass and pointwise max(surf, protBuf) + border cone clamp preserve
     // strict (dx, dy) Lipschitz bounds everywhere. Zero heap realloc after warmup.
     void narrowProtectStage(const float* remCopy,float* surf,int width,int height,float dx,float dy,
-                            const unsigned char* guide=nullptr){
+                            const unsigned char* guide=nullptr,float fgScale=1.f){
         if(!remCopy||!surf||width<=0||height<=0) return;
         const size_t nPix=size_t(width)*size_t(height);
         int rads[4];
@@ -513,6 +525,7 @@ struct Disparity {
         float* wAcc=minR+width;
         int* posL=narrowPos.data();
         int* posR=posL+width;
+        const float liftGain=narrowLiftGainForFg(fgScale);
         for(int y=0;y<height;y++){
             const size_t row=size_t(y)*size_t(width);
             const float* __restrict srcRow=remCopy+row;
@@ -560,7 +573,7 @@ struct Disparity {
                 const float skirtW=smoothGate(-0.045f,-0.008f,d-std::max(dl,dr));
                 const float alpha=wAcc[x]*rampW*skirtW;
                 const float sb=baseRow[x];
-                dstRow[x]=sb+kNarrowLiftGain*alpha*std::max(0.f,d-sb);
+                dstRow[x]=sb+liftGain*alpha*std::max(0.f,d-sb);
             }
             for(int x=1;x<width;x++) dstRow[x]=std::max(dstRow[x],dstRow[x-1]-dx);
             for(int x=width-2;x>=0;x--) dstRow[x]=std::max(dstRow[x],dstRow[x+1]-dx);
@@ -582,22 +595,38 @@ struct Disparity {
         }
     }
     static float computeFgScale(const float* source,int width,int height){
+        if (width <= 0 || height <= 0 || !source) return 1.f;
+        const int y0 = (height >= 16) ? (height * 8) / 100 : 0;
+        const int y1 = (height >= 16) ? std::max(y0 + 1, (height * 72) / 100) : height;
         int64_t nearCnt=0,sampleCnt=0;
-        const int stepY=std::max(1,height/64);
+        const int stepY=std::max(1,(y1-y0)/48);
         const int stepX=std::max(1,width/96);
-        for(int y=0;y<height;y+=stepY){
+        std::vector<float> rowRuns;
+        rowRuns.reserve(64);
+        for(int y=y0;y<y1;y+=stepY){
             const size_t row=size_t(y)*size_t(width);
+            int rowSamples=0,bestRun=0,curRun=0;
             for(int x=0;x<width;x+=stepX){
                 const float d=source[row+size_t(x)];
-                if(!std::isfinite(d)) continue;
+                if(!std::isfinite(d)){ curRun=0; continue; }
                 ++sampleCnt;
-                if(d>0.65f) ++nearCnt;
+                ++rowSamples;
+                if(d>0.60f){ ++nearCnt; ++curRun; bestRun=std::max(bestRun,curRun); }
+                else curRun=0;
             }
+            if(bestRun>0 && rowSamples>0) rowRuns.push_back(float(bestRun)/float(rowSamples));
         }
-        const float fgFrac=(sampleCnt>0)?float(nearCnt)/float(sampleCnt):1.f;
-        const float fgT=std::clamp((fgFrac-0.005f)/(0.065f-0.005f),0.f,1.f);
-        const float fgSmooth=fgT*fgT*(3.f-2.f*fgT);
-        return 0.35f+0.65f*fgSmooth;
+        const float fgMidFrac=(sampleCnt>0)?float(nearCnt)/float(sampleCnt):1.f;
+        float subjWidthFrac=0.f;
+        if(!rowRuns.empty()){
+            size_t idx=(rowRuns.size()*3)/4;
+            if(idx>=rowRuns.size()) idx=rowRuns.size()-1;
+            std::nth_element(rowRuns.begin(),rowRuns.begin()+idx,rowRuns.end());
+            subjWidthFrac=rowRuns[idx];
+        }
+        const float areaScale=0.48f+0.52f*smoothGate(0.015f,0.14f,fgMidFrac);
+        const float widthScale=0.45f+0.55f*smoothGate(0.035f,0.16f,subjWidthFrac);
+        return std::clamp(std::min(areaScale,widthScale),0.42f,1.0f);
     }
     const float* prepare(const float* depth,int width,int height,float shift,float aspect=16.f/9,float space=1.f,const unsigned char* guide=nullptr){
         if(!depth||width<=0||height<=0||!std::isfinite(shift)||shift<=0.f) return depth;
@@ -691,7 +720,7 @@ struct Disparity {
         // two-sided narrow cliffs (non-skirt, RGB-confirmed when guide is available)
         // are lifted toward remCopy via LipUpper(P). Pointwise max of two (dx, dy)-
         // Lipschitz surfaces strictly preserves both slope bounds everywhere.
-        narrowProtectStage(remCopy.data(),surface.data(),width,height,dx,dy,guide);
+        narrowProtectStage(remCopy.data(),surface.data(),width,height,dx,dy,guide,fgScale);
         return surface.data();
     }
 

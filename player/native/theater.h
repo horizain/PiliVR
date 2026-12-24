@@ -678,9 +678,11 @@ void main(){
         if(parallaxOn){
             const XrVector3f headPos=mul(add(views[0].pose.position,views[1].pose.position),0.5f);
             const XrVector3f rel=rotate(inverse(origin.orientation),add(headPos,mul(origin.position,-1)));
-            constexpr float kBaseShifts[]={0.f,.020f,.030f,.040f};
+            constexpr float kBaseShifts[]={0.f,.014f,.021f,.027f};
+            const float baseRatio=5.2f/3.1f,curRatio=pointing.film.width/pointing.film.distance;
+            const float fovScale=curRatio>baseRatio?std::clamp(baseRatio/curRatio,0.55f,1.0f):1.0f;
             const float baseOff=kBaseShifts[std::clamp(app.strength.load(),0,3)]*
-                (std::clamp(app.baseline.load(),8000,12500)*0.0001f)*(std::clamp(app.spaceDepth.load(),75,135)*0.01f);
+                (std::clamp(app.baseline.load(),8000,12500)*0.0001f)*(std::clamp(app.spaceDepth.load(),75,135)*0.01f)*fovScale;
             parallaxState=updateHeadParallax(rel.x,rel.y,pointing.film.distance,baseOff,dtSec,true,parallaxState);
         }else{
             parallaxState={0.f,0.f};

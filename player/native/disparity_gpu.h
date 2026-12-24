@@ -36,7 +36,7 @@ struct DisparityGpu {
     int allocW=0,allocH=0;
 
     struct ProgLoc {
-        GLint uW=-1, uH=-1, uGuide=-1, uExtra1=-1, uExtra2=-1;
+        GLint uW=-1, uH=-1, uGuide=-1, uExtra1=-1, uExtra2=-1, uExtra3=-1;
     };
     GLuint pTemporal=0;
     GLuint pDespike=0;
@@ -698,6 +698,7 @@ uniform sampler2D uGuide;
 uniform int uW,uH;
 uniform ivec4 uRadii;
 uniform int uHasGuide;
+uniform float uNarrowGain;
 shared float sRem[152];
 shared vec3 sRgb[152];
 float smoothGate(float e0,float e1,float x){
@@ -757,7 +758,7 @@ void main(){
     float skirtW=smoothGate(-0.045,-0.008,d-max(dl,dr));
     float alpha=wAcc*rampW*skirtW;
     float sb=baseB[i];
-    protB[i]=sb+0.68*alpha*max(0.0,d-sb);
+    protB[i]=sb+uNarrowGain*alpha*max(0.0,d-sb);
 }
 )glsl","narrowProtect");
 
@@ -1055,13 +1056,14 @@ void main(){
           && pLipH && pLipV && pNarrowProtect && pLipProtH && pLipProtV
           && pDepthPropagate;
         if(ok){
-            auto cacheLoc=[](GLuint p,const char* e1=nullptr,const char* e2=nullptr){
+            auto cacheLoc=[](GLuint p,const char* e1=nullptr,const char* e2=nullptr,const char* e3=nullptr){
                 ProgLoc l;
                 l.uW=glGetUniformLocation(p,"uW");
                 l.uH=glGetUniformLocation(p,"uH");
                 l.uGuide=glGetUniformLocation(p,"uGuide");
                 if(e1) l.uExtra1=glGetUniformLocation(p,e1);
                 if(e2) l.uExtra2=glGetUniformLocation(p,e2);
+                if(e3) l.uExtra3=glGetUniformLocation(p,e3);
                 return l;
             };
             lDespike=cacheLoc(pDespike);
@@ -1073,7 +1075,7 @@ void main(){
             lBox7Relief=cacheLoc(pBox7Relief,"uHalfLimit","uFgScale");
             lLipH=cacheLoc(pLipH,"uDx");
             lLipV=cacheLoc(pLipV,"uDx","uDy");
-            lNarrowProtect=cacheLoc(pNarrowProtect,"uRadii","uHasGuide");
+            lNarrowProtect=cacheLoc(pNarrowProtect,"uRadii","uHasGuide","uNarrowGain");
             lLipProtH=cacheLoc(pLipProtH,"uDx");
             lLipProtV=cacheLoc(pLipProtV,"uDx","uDy");
             if(pLipProtVImg) lLipProtVImg=cacheLoc(pLipProtVImg,"uDx","uDy");
@@ -1319,6 +1321,7 @@ void main(){
         bindProg(pNarrowProtect,lNarrowProtect);
         glUniform4i(lNarrowProtect.uExtra1,rads[0],rads[1],rads[2],rads[3]);
         glUniform1i(lNarrowProtect.uExtra2,1);
+        glUniform1f(lNarrowProtect.uExtra3,Disparity::narrowLiftGainForFg(fgScaleState));
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bBoxTmp);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bOut);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,2,bV);

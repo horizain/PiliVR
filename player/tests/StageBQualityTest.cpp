@@ -154,6 +154,15 @@ int main() {
         assert(std::abs(stepConvergence(0.080f, 0.165f, false, false) - 0.165f) < 1e-6f);
         static_assert(kDefaultViewDistM == 3.1f, "cinema default view distance must be 3.1m");
         assert(std::abs(computeSafeConv(0.10f, 0.03f) - computeSafeConv(0.10f, 0.03f, 5.2f, 3.1f)) < 1e-7f);
+        for (int lvl : {1, 2}) {
+            const float es = eyeShift(lvl, 10000);
+            const float sc = computeSafeConv(0.25f, es, 5.2f, 3.1f);
+            const float totalSepM = 2.f * sc * es * 5.2f;
+            const float halfAngDeg = std::atan((sc * es * 5.2f) / (0.5f * 3.1f)) * 180.f / 3.14159265358979323846f;
+            assert(totalSepM <= 0.052f + 1e-6f);
+            assert(halfAngDeg <= 0.90f + 1e-4f);
+            assert(sc > 0.20f);
+        }
         std::cout << "PASS [3] stepConvergence: deadband, slew-rate cap, scene-cut snap, default viewDist=3.1m\n";
     }
 
@@ -197,7 +206,7 @@ int main() {
                 if (y == H / 2) rgbRow[x] = c;
             }
         }
-        const float shift = eyeShift(2, 10000); // Medium = 0.030
+        const float shift = eyeShift(2, 10000); // Medium = 0.021
         const float conv = 0.08f;
         Disparity disp;
         const float* surf = disp.prepare(rawD.data(), W, H, shift, 16.f / 9.f, 1.f, rgba.data());
@@ -247,7 +256,7 @@ int main() {
         for (const char* token : {
                  "float comfortableDisp(float rawOffset,float absOff)",
                  "for(int it=0;it<5;it++)",
-                 "finalDisp=comfortableDisp(d-.5-convBase,absOff);",
+                 "finalDisp=comfortableDisp(d-.5-convBase,offset);",
                  "float lobe=max(min(hitMin,hitMax),0.0);",
                  "float ignDither(vec2 fragPos)",
                  "return clamp(sharp,0.0,1.0);",

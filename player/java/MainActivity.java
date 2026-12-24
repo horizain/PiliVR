@@ -714,9 +714,11 @@ public final class MainActivity extends Activity {
     }
     float comfortDisparityDeg(int virtTenths,int convSteps){
         float screenWidthM=display.width/10f,viewDistM=Math.max(0.5f,display.distance/10f);
-        float[] ranges={0f,.020f,.030f,.040f};
+        float[] ranges={0f,.014f,.021f,.027f};
         float shift=ranges[Math.max(0,Math.min(3,strength))]*(baseline(virtTenths)/10000f)*
             (Math.max(75,Math.min(135,spaceDepth))/100f);
+        float refRatio=5.2f/3.1f; float curRatio=screenWidthM/viewDistM;
+        if(curRatio>refRatio) shift*=Math.max(0.55f,refRatio/curRatio);
         float convFraction=Math.max(0.01f,0.10f+convSteps*0.006f);
         double separationM=2.0*shift*convFraction*screenWidthM;
         return (float)Math.toDegrees(2.0*Math.atan(separationM/(2.0*viewDistM)));

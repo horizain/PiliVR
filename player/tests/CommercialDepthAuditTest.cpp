@@ -695,6 +695,78 @@ int main(){
                  <<", Lipschitz (dx,dy) & cone OK\n";
     }
 
-    std::cout<<"ALL 12 COMMERCIAL AUDIT TESTS PASSED\n";
+    // 13. Binocular-fusion recalibration, FOV-safe shift, and floor-immune fgScale.
+    {
+        // (a) computeFovSafeShift identity at reference & smaller ratios, scales down on wider/zoomed screens.
+        for(int s=1;s<=3;s++){
+            const float sh=eyeShift(s,10000);
+            assert(std::abs(computeFovSafeShift(sh,5.2f,3.1f)-sh)<1e-7f);
+            assert(std::abs(computeFovSafeShift(sh,3.5f,3.1f)-sh)<1e-7f);
+            assert(std::abs(computeFovSafeShift(sh,5.2f,4.0f)-sh)<1e-7f);
+            const float zoomed=computeFovSafeShift(sh,7.0f,3.0f);
+            assert(zoomed<sh && zoomed>=0.55f*sh);
+            const float sw=7.0f, dist=3.0f, conv=0.20f;
+            const float angUnscaled=2.f*std::atan((2.f*sh*conv*0.5f*sw)/dist)*180.f/3.14159265f;
+            const float angScaled=2.f*std::atan((2.f*zoomed*conv*0.5f*sw)/dist)*180.f/3.14159265f;
+            assert(angScaled<angUnscaled);
+            assert(angScaled<=2.4f);
+        }
+        assert(computeFovSafeShift(0.f)==0.f && computeFovSafeShift(-0.02f)==0.f);
+        assert(computeFovSafeShift(std::numeric_limits<float>::quiet_NaN())==0.f);
+        std::cout<<"PASS [13a] computeFovSafeShift: identity at reference/smaller FOV, bounded on 7.0m/3.0m\n";
+
+        // (b) Floor-immune computeFgScale with bright bottom 28% stage floor.
+        {
+            constexpr int FW=384, FH=224;
+            auto makeScene=[&](std::initializer_list<int> centers,int dw,int dy0,int dy1){
+                std::vector<float> img(size_t(FW)*FH,0.20f);
+                for(int y=(FH*72)/100;y<FH;y++)
+                    for(int x=0;x<FW;x++)
+                        img[size_t(y)*FW+x]=0.80f+0.15f*float((x*7+y*3)%16)/15.f;
+                for(int cx:centers){
+                    for(int y=dy0;y<dy1;y++)
+                        for(int x=cx-dw/2;x<cx-dw/2+dw;x++)
+                            if(x>=0&&x<FW&&y>=0&&y<FH) img[size_t(y)*FW+x]=0.85f;
+                }
+                return img;
+            };
+            const int dancerH=(FH*55)/100, yTop=20, yBot=yTop+dancerH;
+            auto s1=makeScene({FW/2},int(FW*0.06f),yTop,yBot);
+            auto s3=makeScene({FW/4,FW/2,3*FW/4},int(FW*0.05f),yTop,yBot);
+            auto big=makeScene({FW/2},int(FW*0.55f),(FH-FH*80/100)/2,(FH-FH*80/100)/2+(FH*80)/100);
+            const float f1=Disparity::computeFgScale(s1.data(),FW,FH);
+            const float f3=Disparity::computeFgScale(s3.data(),FW,FH);
+            const float fBig=Disparity::computeFgScale(big.data(),FW,FH);
+            assert(f1<=0.55f);
+            assert(f3<=0.55f);
+            assert(fBig>=0.99f);
+            assert(Disparity::computeFgScale(nullptr,FW,FH)==1.f);
+            std::cout<<"PASS [13b] floor-immune computeFgScale: 1-dancer="<<f1
+                     <<" 3-dancer="<<f3<<" close-up="<<fBig<<"\n";
+        }
+
+        // (c) Near crossed & far divergence angles at 5.2m @ 3.1m with balanced convergence.
+        {
+            for(int s=1;s<=3;s++){
+                const float sh=eyeShift(s,10000);
+                const float c=computeSafeConv(0.20f,sh,5.2f,3.1f);
+                const float nearFrac=2.f*sh*comfortableDisparityOffset(1.f-0.5f-c,sh);
+                const float nearDeg=2.f*std::atan((nearFrac*5.2f*0.5f)/3.1f)*180.f/3.14159265f;
+                const float farFrac=2.f*sh*c;
+                const float farDeg=2.f*std::atan((farFrac*0.5f)/3.1f)*180.f/3.14159265f;
+                constexpr float kNearMax[4]={0.f,0.9f,1.35f,1.75f};
+                assert(nearDeg>0.f && nearDeg<=kNearMax[s]);
+                assert(farDeg<=0.90f);
+                std::cout<<"PASS [13c] S"<<s<<" near crossed="<<nearDeg<<" deg (limit "<<kNearMax[s]
+                         <<"), far divergence="<<farDeg<<" deg\n";
+            }
+            assert(std::abs(Disparity::narrowLiftGainForFg(1.f)-0.68f)<1e-6f);
+            assert(Disparity::narrowLiftGainForFg(0.42f)<Disparity::narrowLiftGainForFg(1.f));
+            assert(stepConvergence(0.20f,0.30f,false,false)>0.20f);
+            assert(stepConvergence(0.20f,0.30f,false,false)<=0.26f);
+        }
+    }
+
+    std::cout<<"ALL 13 COMMERCIAL AUDIT TESTS PASSED\n";
     return 0;
 }
