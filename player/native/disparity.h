@@ -164,7 +164,7 @@ struct Disparity {
     std::vector<float> gL,gMeanP,gCorrL,gCorrLP,gA,gBcoef,gMA,gMB,gTmp,gBoxTmp,gRowSum;
     std::vector<float> remCopy,protBuf;
     std::vector<float> narrowRowTmp;
-    std::vector<int> narrowDq;
+    std::vector<int> narrowDq,narrowPos;
 
     // Horizontal-memory-order separable box mean (cache-friendly, thread-safe).
     void boxMean(const float* in,float* out,int w,int h,int r){
@@ -430,20 +430,26 @@ struct Disparity {
         const float t=std::min(gap,knee);
         return lower+(gap-t)+t*t*(0.5f/knee);
     }
-    // Multi-scale horizontal flat-opening radii scaled to the 1-sided Lipschitz ramp
-    // width (0.25/dx). Detects narrow high-cliff foregrounds (e.g. raised limbs, feet,
-    // hands, poles) eroded from both sides while leaving wider objects bit-exact.
+    // Multi-scale bilateral window radii scaled to the 1-sided Lipschitz ramp width
+    // (0.25/dx). Mults {1.2, 1.6, 2.0, 2.4} keep full window <=49 texels at 518x294
+    // (down from 57), narrow enough to reject 120-texel torsos, while the largest
+    // radius reaches opposite background from a 20-texel limb's rim so the whole
+    // plateau rim is bilaterally confirmed without moat/horn artifacts.
+    static constexpr float kNarrowLiftGain = 0.78f;
     static void narrowProtectRadii(float dx,int w,int outR[4]){
         const float rLip=0.25f/std::max(dx,1.e-6f);
-        constexpr float kMults[4]={1.3f,1.8f,2.3f,2.8f};
+        constexpr float kMults[4]={1.2f,1.6f,2.0f,2.4f};
         const int maxR=std::min(40,std::max(2,(w-1)/4));
         for(int k=0;k<4;k++){
             outR[k]=std::clamp(int(std::lround(rLip*kMults[k])),2,maxR);
         }
     }
-    static float smoothTopHat(float th){
-        const float t=std::clamp((th-0.055f)*(1.f/0.075f),0.f,1.f);
+    static float smoothGate(float e0,float e1,float x){
+        const float t=std::clamp((x-e0)/(e1-e0),0.f,1.f);
         return t*t*(3.f-2.f*t);
+    }
+    static float smoothTopHat(float th){
+        return smoothGate(0.055f,0.13f,th);
     }
     static float smoothFgScale(float target,float prev,bool hasHistory,bool sceneCut,float alpha=0.10f){
         target=std::isfinite(target)?std::clamp(target,0.35f,1.0f):1.0f;
@@ -451,63 +457,98 @@ struct Disparity {
         alpha=std::isfinite(alpha)?std::clamp(alpha,0.f,1.f):0.10f;
         return std::clamp(prev+alpha*(target-prev),0.35f,1.0f);
     }
-    static void flatMinRow(const float* __restrict src,float* __restrict dst,int w,int r,std::vector<int>& dq){
-        int head=0,tail=0,next=0;
-        for(int x=0;x<w;x++){
-            const int hi=std::min(w-1,x+r);
-            while(next<=hi){
-                while(tail>head&&src[dq[tail-1]]>=src[next]) --tail;
-                dq[tail++]=next++;
+    // O(W) sliding-window minimum and argmin over [x-r, x] (reverse=false) or
+    // [x, x+r] (reverse=true) via one forward monotonic deque on the mapped index.
+    // Ties keep the largest virtual index j (closest window extremum), so on flat
+    // background argmin picks the innermost background pixel adjacent to foreground.
+    static void minWindowRow(const float* __restrict src,float* __restrict minOut,int* __restrict posOut,
+                             int w,int r,bool reverse,std::vector<int>& dq){
+        int head=0,tail=0;
+        for(int j=0;j<w;j++){
+            const int x=reverse?(w-1-j):j;
+            const float v=src[x];
+            while(tail>head){
+                const int back=reverse?(w-1-dq[tail-1]):dq[tail-1];
+                if(src[back]<v) break;
+                --tail;
             }
-            const int lo=x-r;
+            dq[tail++]=j;
+            const int lo=j-r;
             while(head<tail&&dq[head]<lo) ++head;
-            dst[x]=src[dq[head]];
+            const int best=reverse?(w-1-dq[head]):dq[head];
+            minOut[x]=src[best];
+            posOut[x]=best;
         }
     }
-    static void flatMaxRow(const float* __restrict src,float* __restrict dst,int w,int r,std::vector<int>& dq){
-        int head=0,tail=0,next=0;
-        for(int x=0;x<w;x++){
-            const int hi=std::min(w-1,x+r);
-            while(next<=hi){
-                while(tail>head&&src[dq[tail-1]]<=src[next]) --tail;
-                dq[tail++]=next++;
-            }
-            const int lo=x-r;
-            while(head<tail&&dq[head]<lo) ++head;
-            dst[x]=src[dq[head]];
-        }
+    static float rgbDist2Norm(const unsigned char* rgba,int a,int b){
+        constexpr float kInv255Sq=1.f/(255.f*255.f);
+        const unsigned char* qa=rgba+size_t(a)*4;
+        const unsigned char* qb=rgba+size_t(b)*4;
+        const int dr=int(qa[0])-int(qb[0]);
+        const int dg=int(qa[1])-int(qb[1]);
+        const int db=int(qa[2])-int(qb[2]);
+        return float(dr*dr+dg*dg+db*db)*kInv255Sq;
     }
-    // O(W*H) narrow-foreground plateau protection via per-radius monotonic deques.
-    // Replicated-border min/max equals the min/max over the clamped window range, so
-    // the result is bit-exact with the naive O(W*H*r) erosion + dilation loops.
-    void narrowProtectStage(const float* remCopy,float* surf,int width,int height,float dx,float dy){
+    // O(W*H) bilateral adaptive narrow-foreground protection. Per scale r, a pixel
+    // qualifies only when BOTH [x-r, x] and [x, x+r] drop below d by a symmetric cliff
+    // height biDrop=min(dropL,dropR) (smoothGate(0.40,0.80) on sym suppresses one-sided
+    // cliffs and asymmetric overlaps). Scale weights combine by max (not mean) so the
+    // limb rim keeps full weight. A non-skirt gate (1-smoothGate on local slope plus
+    // plateau check) rejects transition ramps, and optional RGB distance to both
+    // argmin anchors rejects color-ambiguous bumps. Final LipUpper horizontal +
+    // vertical pass and pointwise max(surf, protBuf) + border cone clamp preserve
+    // strict (dx, dy) Lipschitz bounds everywhere. Zero heap realloc after warmup.
+    void narrowProtectStage(const float* remCopy,float* surf,int width,int height,float dx,float dy,
+                            const unsigned char* guide=nullptr){
         if(!remCopy||!surf||width<=0||height<=0) return;
         const size_t nPix=size_t(width)*size_t(height);
         int rads[4];
         narrowProtectRadii(dx,width,rads);
         protBuf.resize(nPix);
-        narrowRowTmp.resize(size_t(width)*8u);
+        narrowRowTmp.resize(size_t(width)*3u);
+        narrowPos.resize(size_t(width)*2u);
         narrowDq.resize(size_t(width));
-        float* base=narrowRowTmp.data();
-        float* eRows[4]={base,base+width,base+2*width,base+3*width};
-        float* mRows[4]={base+4*width,base+5*width,base+6*width,base+7*width};
+        float* minL=narrowRowTmp.data();
+        float* minR=minL+width;
+        float* wAcc=minR+width;
+        int* posL=narrowPos.data();
+        int* posR=posL+width;
         for(int y=0;y<height;y++){
             const size_t row=size_t(y)*size_t(width);
             const float* __restrict srcRow=remCopy+row;
+            for(int x=0;x<width;x++) wAcc[x]=0.f;
             for(int m=0;m<4;m++){
-                flatMinRow(srcRow,eRows[m],width,rads[m],narrowDq);
-                flatMaxRow(eRows[m],mRows[m],width,rads[m],narrowDq);
+                const int r=rads[m];
+                minWindowRow(srcRow,minL,posL,width,r,false,narrowDq);
+                minWindowRow(srcRow,minR,posR,width,r,true,narrowDq);
+                for(int x=0;x<width;x++){
+                    const float d=srcRow[x];
+                    const float dropL=std::max(0.f,d-minL[x]);
+                    const float dropR=std::max(0.f,d-minR[x]);
+                    const float biDrop=std::min(dropL,dropR);
+                    const float sym=biDrop/std::max(std::max(dropL,dropR),1.e-4f);
+                    float w=smoothTopHat(biDrop)*smoothGate(0.40f,0.80f,sym);
+                    if(guide){
+                        const int gi=int(row)+x;
+                        const float d2L=rgbDist2Norm(guide,gi,int(row)+posL[x]);
+                        const float d2R=rgbDist2Norm(guide,gi,int(row)+posR[x]);
+                        w*=smoothGate(0.015f,0.08f,std::min(d2L,d2R));
+                    }
+                    wAcc[x]=std::max(wAcc[x],w);
+                }
             }
             float* __restrict dstRow=protBuf.data()+row;
             const float* __restrict baseRow=surf+row;
             for(int x=0;x<width;x++){
                 const float d=srcRow[x];
-                const float alpha=0.25f*(smoothTopHat(std::max(0.f,d-mRows[0][x]))
-                                        +smoothTopHat(std::max(0.f,d-mRows[1][x]))
-                                        +smoothTopHat(std::max(0.f,d-mRows[2][x]))
-                                        +smoothTopHat(std::max(0.f,d-mRows[3][x])));
+                const float dl=srcRow[x>0?x-1:0];
+                const float dr=srcRow[x<width-1?x+1:width-1];
+                const float localSlope=std::max(std::abs(d-dl),std::abs(dr-d));
+                const float rampW=1.f-smoothGate(0.025f,0.075f,localSlope);
+                const float skirtW=(d>=std::max(dl,dr)-0.03f)?1.f:0.f;
+                const float alpha=wAcc[x]*rampW*skirtW;
                 const float sb=baseRow[x];
-                dstRow[x]=sb+alpha*std::max(0.f,d-sb);
+                dstRow[x]=sb+kNarrowLiftGain*alpha*std::max(0.f,d-sb);
             }
             for(int x=1;x<width;x++) dstRow[x]=std::max(dstRow[x],dstRow[x-1]-dx);
             for(int x=width-2;x>=0;x--) dstRow[x]=std::max(dstRow[x],dstRow[x+1]-dx);
@@ -631,11 +672,11 @@ struct Disparity {
             }
         }
 
-        // Narrow-foreground plateau protection: flat 1D horizontal morphological opening
-        // preserves wide foregrounds and backgrounds identically (top-hat == 0), while
-        // lifting narrow high-cliff ridges via LipUpper(P). Pointwise max of two
-        // (dx, dy)-Lipschitz surfaces strictly preserves both slope bounds everywhere.
-        narrowProtectStage(remCopy.data(),surface.data(),width,height,dx,dy);
+        // Adaptive bilateral narrow-foreground plateau protection: only symmetric
+        // two-sided narrow cliffs (non-skirt, RGB-confirmed when guide is available)
+        // are lifted toward remCopy via LipUpper(P). Pointwise max of two (dx, dy)-
+        // Lipschitz surfaces strictly preserves both slope bounds everywhere.
+        narrowProtectStage(remCopy.data(),surface.data(),width,height,dx,dy,guide);
         return surface.data();
     }
 

@@ -421,6 +421,158 @@ void testHighResEdges(const std::string& jbuFs) {
     glDeleteProgram(bilinAudit);
 }
 
+std::vector<uint8_t> renderMid(GLuint prog, int eyeW, int eyeH, GLuint A, GLuint B,
+                               GLuint DA, GLuint DB, GLuint F, GLuint R, float offset);
+
+void testRealisticDiagonalStress(const std::string& jbuFs, const std::string& midFs) {
+    constexpr int kMovieW = 1920, kMovieH = 1080;
+    constexpr int kDepthW = 518, kDepthH = 294;
+    constexpr int kW = 1920, kH = 1080;
+    constexpr int kFlowW = 120, kFlowH = 67;
+    const double kPi = 3.14159265358979323846;
+
+    std::string midAuditFs = makeAuditSource(midFs);
+    GLuint jbuAudit = buildProgram(makeAuditSource(jbuFs));
+    GLuint midAudit = buildProgram(midAuditFs);
+
+    struct StressCase {
+        const char* name;
+        double angleDeg;
+        float offset;
+        double baseSlope;
+        bool noisyChecker;
+        bool testPair;
+    };
+    const StressCase cases[] = {
+        {"Diagonal 15deg off=0.035", 15.0, 0.035f, 0.35, false, false},
+        {"Diagonal 15deg off=0.040", 15.0, 0.040f, 0.35, false, false},
+        {"Diagonal 26deg off=0.035", 26.0, 0.035f, 0.35, false, true},
+        {"Diagonal 26deg off=0.040", 26.0, 0.040f, 0.35, false, true},
+        {"Diagonal 45deg off=0.035", 45.0, 0.035f, 0.35, false, false},
+        {"Diagonal 45deg off=0.040", 45.0, 0.040f, 0.35, false, true},
+        {"Steep noisy checker/diag 32deg off=0.040", 32.0, 0.040f, 0.42, true, true},
+        {"Steep noisy checker/diag 58deg off=0.035", 58.0, 0.035f, 0.42, true, false},
+    };
+
+    for (const StressCase& c : cases) {
+        const double slopeUv = std::tan(c.angleDeg * kPi / 180.0);
+        const double dLo = 0.42, dHi = 0.64;
+        const double halfW = double(c.offset) * (dHi - dLo) * slopeUv / (2.0 * c.baseSlope);
+
+        std::vector<uint8_t> movie(size_t(kMovieW) * size_t(kMovieH) * 4);
+        for (int y = 0; y < kMovieH; ++y) {
+            const double v = (double(y) + 0.5) / double(kMovieH);
+            for (int x = 0; x < kMovieW; ++x) {
+                const double u = (double(x) + 0.5) / double(kMovieW);
+                const double edgeV = 0.5 + slopeUv * (u - 0.5);
+                const bool fg = v < edgeV;
+                size_t idx = (size_t(y) * size_t(kMovieW) + size_t(x)) * 4;
+                if (c.noisyChecker) {
+                    const uint32_t h = uint32_t(x) * 1664525u + uint32_t(y) * 1013904223u;
+                    const int noise = int((h >> 24) & 63u) - 31;
+                    const int check = ((x / 3 + y / 5) % 2 == 0) ? 28 : -28;
+                    const int diag = (((x + 2 * y) / 7) % 2 == 0) ? 18 : -18;
+                    movie[idx] = uint8_t(std::clamp((fg ? 214 : 34) + check + noise, 0, 255));
+                    movie[idx + 1] = uint8_t(std::clamp((fg ? 58 : 148) + diag - noise / 2, 0, 255));
+                    movie[idx + 2] = uint8_t(std::clamp((fg ? 46 : 202) - check + diag, 0, 255));
+                } else {
+                    movie[idx] = fg ? 218 : 28;
+                    movie[idx + 1] = fg ? 62 : 142;
+                    movie[idx + 2] = fg ? 44 : 198;
+                }
+                movie[idx + 3] = 255;
+            }
+        }
+
+        std::vector<float> depth(size_t(kDepthW) * size_t(kDepthH), 0.5f);
+        for (int j = 0; j < kDepthH; ++j) {
+            const double v = (double(j) + 0.5) / double(kDepthH);
+            for (int i = 0; i < kDepthW; ++i) {
+                const double u = (double(i) + 0.5) / double(kDepthW);
+                const double edgeV = 0.5 + slopeUv * (u - 0.5);
+                const double t = std::clamp(0.5 + (edgeV - v) / (2.0 * halfW), 0.0, 1.0);
+                depth[size_t(j) * size_t(kDepthW) + size_t(i)] = float(dLo + (dHi - dLo) * t);
+            }
+        }
+        GLuint movieTex = createTexture2D(kMovieW, kMovieH, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, movie.data());
+        GLuint depthTex = createDepthTex(kDepthW, kDepthH, depth);
+        auto jbuAud = renderStereo(jbuAudit, kW, kH, 2, movieTex, depthTex, c.offset);
+        DxStats jbuDx = measureDx(jbuAud, kW, kH);
+        const double jbuW = meanTransitionWidth20to80(disparityField(jbuAud, kW, kH), kW, kH, 0.5, 0.08, kW / 8);
+        std::printf("[Stress %s] disp20-80=%.3fpx dx=[%.4f, %.4f] fold_pairs=%d extreme_pairs=%d\n",
+                    c.name, jbuW, jbuDx.minDx, jbuDx.maxDx, jbuDx.foldPairs, jbuDx.extremePairs);
+        require(jbuDx.foldPairs == 0, std::string("Stress ") + c.name + ": foldovers");
+        require(jbuDx.extremePairs == 0, std::string("Stress ") + c.name + ": extreme step pairs");
+        glDeleteTextures(1, &depthTex);
+
+        if (c.testPair) {
+            std::vector<float> flowF(size_t(kFlowW) * size_t(kFlowH) * 4, 0.f);
+            std::vector<float> flowR(size_t(kFlowW) * size_t(kFlowH) * 4, 0.f);
+            for (size_t i = 0; i < size_t(kFlowW) * size_t(kFlowH); ++i) {
+                flowF[i * 4] = 1.5f; flowF[i * 4 + 1] = -0.75f;
+                flowR[i * 4] = -1.5f; flowR[i * 4 + 1] = 0.75f;
+            }
+            std::vector<uint8_t> imgB(movie.begin(), movie.end());
+            GLuint texB = createTexture2D(kMovieW, kMovieH, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, imgB.data());
+            GLuint dTexB = createDepthTex(kDepthW, kDepthH, depth);
+            GLuint fTex = createTexture2D(kFlowW, kFlowH, GL_RGBA16F, GL_RGBA, GL_FLOAT, flowF.data());
+            GLuint rTex = createTexture2D(kFlowW, kFlowH, GL_RGBA16F, GL_RGBA, GL_FLOAT, flowR.data());
+            auto midAud = renderMid(midAudit, kW, kH, movieTex, texB, depthTex, dTexB, fTex, rTex, c.offset);
+            DxStats midDx = measureDx(midAud, kW, kH);
+            std::printf("           intermediate pair dx=[%.4f, %.4f] fold_pairs=%d extreme_pairs=%d\n",
+                        midDx.minDx, midDx.maxDx, midDx.foldPairs, midDx.extremePairs);
+            require(midDx.foldPairs == 0, std::string("Stress pair ") + c.name + ": foldovers");
+            require(midDx.extremePairs == 0, std::string("Stress pair ") + c.name + ": extreme step pairs");
+            glDeleteTextures(1, &texB);
+            glDeleteTextures(1, &dTexB);
+            glDeleteTextures(1, &fTex);
+            glDeleteTextures(1, &rTex);
+        }
+        glDeleteTextures(1, &movieTex);
+    }
+
+    // Steep Lipschitz horizontal-slope ramps (dy=0.40 and 0.44 before JBU) at real offsets.
+    for (float off : {0.035f, 0.040f}) {
+        for (double dy : {0.40, 0.44}) {
+            const double slopeUv = 0.5;
+            const double halfW = double(off) * 0.22 * slopeUv / (2.0 * dy);
+            std::vector<uint8_t> movie(size_t(kMovieW) * size_t(kMovieH) * 4);
+            for (int y = 0; y < kMovieH; ++y) {
+                const double v = (double(y) + 0.5) / double(kMovieH);
+                for (int x = 0; x < kMovieW; ++x) {
+                    const double u = (double(x) + 0.5) / double(kMovieW);
+                    const bool fg = v < 0.5 + slopeUv * (u - 0.5);
+                    size_t i = (size_t(y) * size_t(kMovieW) + size_t(x)) * 4;
+                    movie[i] = fg ? 218 : 28; movie[i + 1] = fg ? 62 : 142;
+                    movie[i + 2] = fg ? 44 : 198; movie[i + 3] = 255;
+                }
+            }
+            std::vector<float> depth(size_t(kDepthW) * size_t(kDepthH), 0.5f);
+            for (int j = 0; j < kDepthH; ++j) {
+                const double v = (double(j) + 0.5) / double(kDepthH);
+                for (int i = 0; i < kDepthW; ++i) {
+                    const double u = (double(i) + 0.5) / double(kDepthW);
+                    const double edgeV = 0.5 + slopeUv * (u - 0.5);
+                    const double t = std::clamp(0.5 + (edgeV - v) / (2.0 * halfW), 0.0, 1.0);
+                    depth[size_t(j) * size_t(kDepthW) + size_t(i)] = float(0.42 + 0.22 * t);
+                }
+            }
+            GLuint movieTex = createTexture2D(kMovieW, kMovieH, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, movie.data());
+            GLuint depthTex = createDepthTex(kDepthW, kDepthH, depth);
+            auto aud = renderStereo(jbuAudit, kW, kH, 2, movieTex, depthTex, off);
+            DxStats dx = measureDx(aud, kW, kH);
+            std::printf("[Stress Lipschitz dy=%.2f off=%.3f] dx=[%.4f, %.4f] fold_pairs=%d extreme_pairs=%d\n",
+                        dy, double(off), dx.minDx, dx.maxDx, dx.foldPairs, dx.extremePairs);
+            require(dx.foldPairs == 0 && dx.extremePairs == 0, "Worst-case Lipschitz ramp produced fold/extreme pairs");
+            glDeleteTextures(1, &movieTex);
+            glDeleteTextures(1, &depthTex);
+        }
+    }
+
+    glDeleteProgram(jbuAudit);
+    glDeleteProgram(midAudit);
+}
+
 void test4kSource(const std::string& jbuFs) {
     GLint maxTex = 0;
     glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTex);
@@ -973,6 +1125,7 @@ int main(int argc, char** argv) {
         const std::string jbuFs = extractShader(videoText, "stereo2d");
         const std::string midFs = extractShader(videoText, "intermediate");
         testHighResEdges(jbuFs);
+        testRealisticDiagonalStress(jbuFs, midFs);
         test4kSource(jbuFs);
         testFlatNoiseStripes(jbuFs);
         testIntermediateJbuParity(midFs);

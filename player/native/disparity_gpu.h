@@ -46,13 +46,13 @@ struct DisparityGpu {
     GLuint pChromaDistBlend=0,pChromaBilat=0;
     GLuint pBox7Relief=0;
     GLuint pLipH=0,pLipV=0;
-    GLuint pNarrowErode=0,pNarrowProtect=0,pLipProtH=0,pLipProtV=0,pLipProtVImg=0;
+    GLuint pNarrowProtect=0,pLipProtH=0,pLipProtV=0,pLipProtVImg=0;
     GLuint pDepthPropagate=0,pLipVImg=0;
     bool hasImgStore=false;
 
     ProgLoc lDespike, lGuidedInitH4, lGuidedV4AB, lBoxR2AB;
     ProgLoc lChromaDistBlend, lChromaBilat, lBox7Relief, lLipH, lLipV;
-    ProgLoc lNarrowErode, lNarrowProtect, lLipProtH, lLipProtV, lLipProtVImg, lLipVImg;
+    ProgLoc lNarrowProtect, lLipProtH, lLipProtV, lLipProtVImg, lLipVImg;
     struct PropLoc {
         GLint uW=-1,uH=-1,uHalfLimit=-1;
         GLint uPrevDepth=-1,uCurGuide=-1,uPrevGuide=-1,uFwd=-1,uRev=-1;
@@ -61,6 +61,7 @@ struct DisparityGpu {
         GLint uW=-1, uH=-1, uGuide=-1, uReset=-1;
         GLint uFlow=-1, uFwd=-1, uRev=-1;
         GLint uAffine=-1, uPhoto=-1, uStiff=-1, uDisocc=-1, uPersist=-1, uPersistMinMag=-1;
+        GLint uEdgeRel=-1, uEdgePhoto=-1;
     } lTemp;
 
     // Ping-pong temporal state SSBOs (vec4: prevDepth, prevY, prevCb, prevCr)
@@ -364,6 +365,7 @@ layout(local_size_x=32,local_size_y=8,local_size_z=1) in;
 layout(std430,binding=0) readonly buffer InS { float src[]; };
 layout(std430,binding=1) writeonly buffer OutU { float upperB[]; };
 layout(std430,binding=2) writeonly buffer OutD { float surfB[]; };
+layout(std430,binding=3) writeonly buffer OutRem { float remB[]; };
 uniform int uW,uH;
 uniform float uHalfLimit, uFgScale;
 shared float sSrc[1012];
@@ -405,6 +407,7 @@ void main(){
     d=clamp(d,0.5-uHalfLimit,0.5+uHalfLimit);
     upperB[i]=d;
     surfB[i]=d;
+    remB[i]=d;
 }
 )glsl","box7Relief");
 
@@ -609,59 +612,20 @@ void main(){
 }
 )glsl","depthPropagate");
 
-        // 9c. Multi-scale 1D horizontal flat erosion (shared-memory tiled; also preserves remapped d_rem copy)
-        pNarrowErode=compileCompute(R"glsl(#version 310 es
-layout(local_size_x=64,local_size_y=1,local_size_z=1) in;
-layout(std430,binding=0) readonly buffer InRem { float inRem[]; };
-layout(std430,binding=1) writeonly buffer ErodeB { vec4 erode4[]; };
-layout(std430,binding=2) writeonly buffer CopyRem { float remB[]; };
-uniform int uW,uH;
-uniform ivec4 uRadii;
-shared float sRem[144];
-void main(){
-    int y=int(gl_GlobalInvocationID.y);
-    if(y>=uH) return;
-    int rMax=uRadii.w;
-    int baseX=int(gl_WorkGroupID.x)*64;
-    int lx=int(gl_LocalInvocationID.x);
-    int row=y*uW;
-    int tileN=64+2*rMax;
-    for(int idx=lx;idx<tileN;idx+=64){
-        int gx=clamp(baseX+idx-rMax,0,uW-1);
-        sRem[idx]=inRem[row+gx];
-    }
-    memoryBarrierShared();
-    barrier();
-    int x=baseX+lx;
-    if(x>=uW) return;
-    int cx=lx+rMax;
-    float mn=sRem[cx];
-    int i=row+x;
-    remB[i]=mn;
-    vec4 res=vec4(mn);
-    for(int k=1;k<=rMax;k++){
-        mn=min(mn,min(sRem[cx-k],sRem[cx+k]));
-        if(k==uRadii.x) res.x=mn;
-        if(k==uRadii.y) res.y=mn;
-        if(k==uRadii.z) res.z=mn;
-        if(k==uRadii.w) res.w=mn;
-    }
-    erode4[i]=res;
-}
-)glsl","narrowErode");
-
-        // 9d. Multi-scale 1D flat dilation + top-hat narrow-foreground lift target (shared-memory tiled)
+        // 9c. Adaptive bilateral narrow-foreground protection (single-pass shared-tile 1D)
         pNarrowProtect=compileCompute(R"glsl(#version 310 es
 layout(local_size_x=64,local_size_y=1,local_size_z=1) in;
 layout(std430,binding=0) readonly buffer RemB { float remB[]; };
 layout(std430,binding=1) readonly buffer BaseB { float baseB[]; };
-layout(std430,binding=2) readonly buffer ErodeB { vec4 erode4[]; };
-layout(std430,binding=3) writeonly buffer ProtB { float protB[]; };
+layout(std430,binding=2) writeonly buffer ProtB { float protB[]; };
+uniform sampler2D uGuide;
 uniform int uW,uH;
 uniform ivec4 uRadii;
-shared vec4 sErode[144];
-float smoothTopHat(float th){
-    float t=clamp((th-0.055)*(1.0/0.075),0.0,1.0);
+uniform int uHasGuide;
+shared float sRem[144];
+shared vec3 sRgb[144];
+float smoothGate(float e0,float e1,float x){
+    float t=clamp((x-e0)/(e1-e0),0.0,1.0);
     return t*t*(3.0-2.0*t);
 }
 void main(){
@@ -674,29 +638,49 @@ void main(){
     int tileN=64+2*rMax;
     for(int idx=lx;idx<tileN;idx+=64){
         int gx=clamp(baseX+idx-rMax,0,uW-1);
-        sErode[idx]=erode4[row+gx];
+        sRem[idx]=remB[row+gx];
+        if(uHasGuide!=0) sRgb[idx]=texelFetch(uGuide,ivec2(gx,y),0).rgb;
     }
     memoryBarrierShared();
     barrier();
     int x=baseX+lx;
     if(x>=uW) return;
     int cx=lx+rMax;
-    vec4 mx=sErode[cx];
-    for(int k=1;k<=rMax;k++){
-        vec4 eM=max(sErode[cx-k],sErode[cx+k]);
-        if(k<=uRadii.x) mx.x=max(mx.x,eM.x);
-        if(k<=uRadii.y) mx.y=max(mx.y,eM.y);
-        if(k<=uRadii.z) mx.z=max(mx.z,eM.z);
-        mx.w=max(mx.w,eM.w);
-    }
     int i=row+x;
-    float d=remB[i];
-    float alpha=0.25*(smoothTopHat(max(0.0,d-mx.x))
-                     +smoothTopHat(max(0.0,d-mx.y))
-                     +smoothTopHat(max(0.0,d-mx.z))
-                     +smoothTopHat(max(0.0,d-mx.w)));
+    float d=sRem[cx];
+    float minL=d, minR=d;
+    int posL=cx, posR=cx;
+    float wAcc=0.0;
+    vec3 cCur=(uHasGuide!=0)?sRgb[cx]:vec3(0.0);
+    for(int k=1;k<=rMax;k++){
+        float vL=sRem[cx-k];
+        if(vL<minL){ minL=vL; posL=cx-k; }
+        float vR=sRem[cx+k];
+        if(vR<minR){ minR=vR; posR=cx+k; }
+        if(k==uRadii.x||k==uRadii.y||k==uRadii.z||k==uRadii.w){
+            float dropL=max(0.0,d-minL);
+            float dropR=max(0.0,d-minR);
+            float biDrop=min(dropL,dropR);
+            float sym=biDrop/max(max(dropL,dropR),1e-4);
+            float w=smoothGate(0.055,0.13,biDrop)*smoothGate(0.40,0.80,sym);
+            if(uHasGuide!=0){
+                vec3 dL=cCur-sRgb[posL];
+                vec3 dR=cCur-sRgb[posR];
+                float d2L=dot(dL,dL);
+                float d2R=dot(dR,dR);
+                w*=smoothGate(0.015,0.08,min(d2L,d2R));
+            }
+            wAcc=max(wAcc,w);
+        }
+    }
+    float dl=sRem[cx-1];
+    float dr=sRem[cx+1];
+    float localSlope=max(abs(d-dl),abs(dr-d));
+    float rampW=1.0-smoothGate(0.025,0.075,localSlope);
+    float skirtW=(d>=max(dl,dr)-0.03)?1.0:0.0;
+    float alpha=wAcc*rampW*skirtW;
     float sb=baseB[i];
-    protB[i]=sb+alpha*max(0.0,d-sb);
+    protB[i]=sb+0.78*alpha*max(0.0,d-sb);
 }
 )glsl","narrowProtect");
 
@@ -818,6 +802,14 @@ bool reproject(ivec2 xy, vec3 guide, float aligned, float exposure, float chroma
 // uPersist: (persistGain, persistDecay, persistRelease, staticMaxStep)
 uniform vec4 uAffine, uPhoto, uStiff, uDisocc, uPersist;
 uniform float uPersistMinMag;
+// uEdgeRel: (edgeReleaseMax, edgeReleaseDepthGrad, edgeReleaseColorGrad, edgeReleaseMinDelta)
+// uEdgePhoto: (lumaStaticTol, lumaMotionTol)
+uniform vec4 uEdgeRel;
+uniform vec2 uEdgePhoto;
+float edgeSmoothstep(float e0,float e1,float x){
+    float t=clamp((x-e0)/max(1e-6,e1-e0),0.0,1.0);
+    return t*t*(3.0-2.0*t);
+}
 
 void main(){
     int x=int(gl_GlobalInvocationID.x);
@@ -905,7 +897,6 @@ void main(){
     }else{
         pState*=(1.0-uPersist.y*0.5);
     }
-    persistBuf[i]=pState;
     float persistMag=abs(pState);
 
     float panScale=uAffine.w;
@@ -927,6 +918,55 @@ void main(){
     if(isDisocc) keep*=uDisocc.z;
 
     float outD=clamp(dPrev+(1.0-keep)*effDelta,0.0,1.0);
+
+    int xL=max(x-1,0), xR=min(x+1,uW-1);
+    int yUp=max(y-1,0), yDn=min(y+1,uH-1);
+    int nbL=y*uW+xL, nbR=y*uW+xR, nbU=yUp*uW+x, nbD=yDn*uW+x;
+    float rL=rawD[nbL], rR=rawD[nbR], rU=rawD[nbU], rD=rawD[nbD];
+    rL=(isnan(rL)||isinf(rL))?0.5:clamp(rL,0.0,1.0);
+    rR=(isnan(rR)||isinf(rR))?0.5:clamp(rR,0.0,1.0);
+    rU=(isnan(rU)||isinf(rU))?0.5:clamp(rU,0.0,1.0);
+    rD=(isnan(rD)||isinf(rD))?0.5:clamp(rD,0.0,1.0);
+    float curDepthGrad=uAffine.x*max(max(abs(dRaw-rL),abs(dRaw-rR)),max(abs(dRaw-rU),abs(dRaw-rD)));
+    float prevDepthGrad=max(
+        max(abs(dPrevUnwarped-prevState[nbL].x),abs(dPrevUnwarped-prevState[nbR].x)),
+        max(abs(dPrevUnwarped-prevState[nbU].x),abs(dPrevUnwarped-prevState[nbD].x)));
+    int xL2=max(x-2,0), xR2=min(x+2,uW-1);
+    float rL2=rawD[y*uW+xL2]; rL2=(isnan(rL2)||isinf(rL2))?0.5:clamp(rL2,0.0,1.0);
+    float rR2=rawD[y*uW+xR2]; rR2=(isnan(rR2)||isinf(rR2))?0.5:clamp(rR2,0.0,1.0);
+    float curDepthGrad2=uAffine.x*max(abs(dRaw-rL2),abs(dRaw-rR2));
+    float prevDepthGrad2=max(abs(dPrevUnwarped-prevState[y*uW+xL2].x),abs(dPrevUnwarped-prevState[y*uW+xR2].x));
+    float edgeGrad=max(max(curDepthGrad,prevDepthGrad),max(curDepthGrad2,prevDepthGrad2));
+
+    vec3 rgbL2=texelFetch(uGuide,ivec2(xL,y),0).rgb;
+    vec3 rgbR2=texelFetch(uGuide,ivec2(xR,y),0).rgb;
+    vec3 rgbU2=texelFetch(uGuide,ivec2(x,yUp),0).rgb;
+    vec3 rgbD2=texelFetch(uGuide,ivec2(x,yDn),0).rgb;
+    float yL2=dot(rgbL2,vec3(0.2126,0.7152,0.0722));
+    float yR2=dot(rgbR2,vec3(0.2126,0.7152,0.0722));
+    float yU2=dot(rgbU2,vec3(0.2126,0.7152,0.0722));
+    float yD2=dot(rgbD2,vec3(0.2126,0.7152,0.0722));
+    float cbL=rgbL2.b-yL2, cbR=rgbR2.b-yR2, cbU=rgbU2.b-yU2, cbD=rgbD2.b-yD2;
+    float crL=rgbL2.r-yL2, crR=rgbR2.r-yR2, crU=rgbU2.r-yU2, crD=rgbD2.r-yD2;
+    float lumaGrad=max(max(abs(cy-yL2),abs(cy-yR2)),max(abs(cy-yU2),abs(cy-yD2)));
+    float cbGrad=max(max(abs(cb-cbL),abs(cb-cbR)),max(abs(cb-cbU),abs(cb-cbD)));
+    float crGrad=max(max(abs(cr-crL),abs(cr-crR)),max(abs(cr-crU),abs(cr-crD)));
+    float colorGrad=lumaGrad+uPhoto.z*max(cbGrad,crGrad);
+
+    float depthEdgeConf=edgeSmoothstep(uEdgeRel.y,uEdgeRel.y*2.8,edgeGrad);
+    float colorEdgeConf=edgeSmoothstep(uEdgeRel.z,uEdgeRel.z*3.0,colorGrad);
+    float deltaConf=edgeSmoothstep(uEdgeRel.w,uEdgeRel.w*3.5,absDelta);
+    float photoMove=edgeSmoothstep(uEdgePhoto.x*0.55,uEdgePhoto.x*1.80,photoDiff);
+    float edgePhoto=edgeSmoothstep(uEdgePhoto.x*0.45,uEdgePhoto.x*1.6,photoDiff);
+    float moveEvidence=max(
+        photoMove*deltaConf,
+        colorEdgeConf*edgePhoto*edgeSmoothstep(uEdgeRel.w*1.4,uEdgeRel.w*4.5,absDelta));
+    float edgeShiftMove=edgeSmoothstep(0.030,0.080,absDelta)*edgeSmoothstep(uEdgePhoto.x*0.30,uEdgePhoto.x*1.10,photoDiff);
+    moveEvidence=max(moveEvidence,edgeShiftMove);
+    float edgeRelease=clamp(depthEdgeConf*moveEvidence*uEdgeRel.x,0.0,1.0);
+
+    outD=clamp(outD+edgeRelease*(dAligned-outD),0.0,1.0);
+    persistBuf[i]=pState*(1.0-edgeRelease);
     curState[i]=vec4(outD,cy,cb,cr);
     stabD[i]=outD;
 }
@@ -934,7 +974,7 @@ void main(){
 
         ok = pTemporal && pDespike && pGuidedInitH4 && pGuidedV4AB && pBoxR2AB
           && pChromaDistBlend && pChromaBilat && pBox7Relief
-          && pLipH && pLipV && pNarrowErode && pNarrowProtect && pLipProtH && pLipProtV
+          && pLipH && pLipV && pNarrowProtect && pLipProtH && pLipProtV
           && pDepthPropagate;
         if(ok){
             auto cacheLoc=[](GLuint p,const char* e1=nullptr,const char* e2=nullptr){
@@ -955,8 +995,7 @@ void main(){
             lBox7Relief=cacheLoc(pBox7Relief,"uHalfLimit","uFgScale");
             lLipH=cacheLoc(pLipH,"uDx");
             lLipV=cacheLoc(pLipV,"uDx","uDy");
-            lNarrowErode=cacheLoc(pNarrowErode,"uRadii");
-            lNarrowProtect=cacheLoc(pNarrowProtect,"uRadii");
+            lNarrowProtect=cacheLoc(pNarrowProtect,"uRadii","uHasGuide");
             lLipProtH=cacheLoc(pLipProtH,"uDx");
             lLipProtV=cacheLoc(pLipProtV,"uDx","uDy");
             if(pLipProtVImg) lLipProtVImg=cacheLoc(pLipProtVImg,"uDx","uDy");
@@ -987,6 +1026,8 @@ void main(){
             lTemp.uDisocc=glGetUniformLocation(pTemporal,"uDisocc");
             lTemp.uPersist=glGetUniformLocation(pTemporal,"uPersist");
             lTemp.uPersistMinMag=glGetUniformLocation(pTemporal,"uPersistMinMag");
+            lTemp.uEdgeRel=glGetUniformLocation(pTemporal,"uEdgeRel");
+            lTemp.uEdgePhoto=glGetUniformLocation(pTemporal,"uEdgePhoto");
         }
         LOGI("DisparityGpu init %s (GLES %d.%d, GPU temporal=ON, imgStore=%s)",ok?"OK":"FAILED",maj,min,hasImgStore?"ON":"OFF");
         return ok;
@@ -1094,6 +1135,8 @@ void main(){
             glUniform4f(lTemp.uDisocc, c.disoccDepthDrop, c.disoccEdgeGrad, c.disoccKeepScale, invFlatRef);
             glUniform4f(lTemp.uPersist, c.persistGain, c.persistDecay, c.persistRelease, c.staticMaxStep);
             glUniform1f(lTemp.uPersistMinMag, c.persistMinMag);
+            glUniform4f(lTemp.uEdgeRel, c.edgeReleaseMax, c.edgeReleaseDepthGrad, c.edgeReleaseColorGrad, c.edgeReleaseMinDelta);
+            glUniform2f(lTemp.uEdgePhoto, c.lumaStaticTol, c.lumaMotionTol);
 
             glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bRaw);
             glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bTempState[prevIdx]);
@@ -1163,26 +1206,19 @@ void main(){
         fgScaleState=Disparity::smoothFgScale(targetFg,fgScaleState,fgScaleHasHistory,fgCut);
         fgScaleHasHistory=true;
 
-        // 7. Shared-tile 15x15 box mean + relief + S-curve + remap -> bV (upper), bOut (surf)
+        // 7. Shared-tile 15x15 box mean + relief + S-curve + remap -> bV (upper), bOut (surf), bBoxTmp (remCopy)
         bindProg(pBox7Relief,lBox7Relief);
         glUniform1f(lBox7Relief.uExtra1,halfLimit);
         glUniform1f(lBox7Relief.uExtra2,fgScaleState);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bClean);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bV);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,2,bOut);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,3,bBoxTmp);
         glDispatchCompute((GLuint(w)+31u)/32u,gy,1);
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
-        // 8. Multi-scale 1D flat erosion + copy remapped depth into bBoxTmp
         int rads[4];
         Disparity::narrowProtectRadii(dx,w,rads);
-        bindProg(pNarrowErode,lNarrowErode);
-        glUniform4i(lNarrowErode.uExtra1,rads[0],rads[1],rads[2],rads[3]);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bV);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bVec4);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,2,bBoxTmp);
-        glDispatchCompute(gw,GLuint(h),1);
-        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
         // 9a. Lipschitz Horizontal (1 thread per row)
         bindProg(pLipH,lLipH);
@@ -1201,13 +1237,13 @@ void main(){
         glDispatchCompute(gw,1,1);
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
-        // 9c. Multi-scale 1D flat dilation + top-hat narrow-foreground lift target -> bV
+        // 9c. Adaptive bilateral narrow-foreground lift target -> bV (bBoxTmp stays untouched)
         bindProg(pNarrowProtect,lNarrowProtect);
         glUniform4i(lNarrowProtect.uExtra1,rads[0],rads[1],rads[2],rads[3]);
+        glUniform1i(lNarrowProtect.uExtra2,1);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bBoxTmp);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bOut);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,2,bVec4);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,3,bV);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,2,bV);
         glDispatchCompute(gw,GLuint(h),1);
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
@@ -1353,7 +1389,7 @@ void main(){
     ~DisparityGpu(){
         GLuint progs[]={pTemporal,pDespike,pGuidedInitH4,pGuidedV4AB,pBoxR2AB,
                         pChromaDistBlend,pChromaBilat,pBox7Relief,pLipH,pLipV,
-                        pNarrowErode,pNarrowProtect,pLipProtH,pLipProtV,pLipProtVImg,
+                        pNarrowProtect,pLipProtH,pLipProtV,pLipProtVImg,
                         pDepthPropagate,pLipVImg};
         for(GLuint p:progs) if(p) glDeleteProgram(p);
         for(GLuint b:bRawRing) if(b) glDeleteBuffers(1,&b);

@@ -714,6 +714,146 @@ int main(int argc, char** argv) {
                     st.disoccCount, H);
     }
 
+    // 20. P0-3 motion-edge local pixel-history release: moving silhouette midpoint lag
+    // drops sharply on both advancing and retreating edges, while static regions are untouched.
+    {
+        const int W = 192, H = 64, T = 20;
+        const size_t N = static_cast<size_t>(W * H);
+        const int objW = 40, objH = 30, yTop = 17;
+        const float dBg = 0.22f, dFg = 0.78f;
+
+        // Midpoint of the edge transition profile via the first moment of its signed gradient.
+        // Boundary positions (x + 0.5) are symmetric about (edgeX - 0.5).
+        auto edgeMidpointX = [&](const std::vector<float>& out, int edgeX, bool rising) {
+            double sumG = 0.0, sumXG = 0.0;
+            const float sgn = rising ? 1.f : -1.f;
+            const int K = 10;
+            for (int y = 20; y <= 44; ++y) {
+                for (int x = edgeX - K - 1; x <= edgeX + K - 1; ++x) {
+                    const float g = sgn * (out[static_cast<size_t>(y * W + x + 1)] -
+                                           out[static_cast<size_t>(y * W + x)]);
+                    sumG += g;
+                    sumXG += (static_cast<double>(x) + 0.5) * g;
+                }
+            }
+            return static_cast<float>(sumXG / sumG);
+        };
+
+        auto runMotion = [&](int vel, float releaseMax, float& advLag, float& retLag) {
+            auto cfg = preset;
+            cfg.edgeReleaseMax = releaseMax;
+            pilivr::TemporalDepthStabilizer stab(W, H, cfg);
+            double advSum = 0.0, retSum = 0.0;
+            int lagCount = 0;
+            for (int t = 0; t < T; ++t) {
+                const int shift = vel * t;
+                const int lx = (vel > 0 ? 30 : 122) + shift;
+                const int rx = lx + objW;
+                std::vector<float> d(N, dBg);
+                std::vector<uint8_t> rgba(N * 4, 255);
+                for (int y = 0; y < H; ++y) {
+                    for (int x = 0; x < W; ++x) {
+                        const size_t i = static_cast<size_t>(y * W + x);
+                        const bool inObj = (x >= lx && x < rx && y >= yTop && y < yTop + objH);
+                        // Medium-contrast foreground on 0.40 background (luma step ~0.07).
+                        const uint8_t v = static_cast<uint8_t>((inObj ? 0.47f : 0.40f) * 255.f);
+                        rgba[i * 4 + 0] = v;
+                        rgba[i * 4 + 1] = v;
+                        rgba[i * 4 + 2] = v;
+                        d[i] = inObj ? dFg : dBg;
+                    }
+                }
+                stab.processRGBA(d.data(), rgba.data(), false);
+                if (t >= T - 8) {
+                    const float dir = vel > 0 ? 1.f : -1.f;
+                    // For vel=+3: advancing (delta>0) pixels sit just inside rightX (falling profile),
+                    // retreating pixels at leftX (rising). Signs reverse for vel=-3.
+                    const int advX = vel > 0 ? rx : lx;
+                    const bool advRising = vel < 0;
+                    const int retX = vel > 0 ? lx : rx;
+                    const bool retRising = vel > 0;
+                    advSum += dir * ((advX - 0.5f) - edgeMidpointX(d, advX, advRising));
+                    retSum += dir * ((retX - 0.5f) - edgeMidpointX(d, retX, retRising));
+                    ++lagCount;
+                }
+            }
+            advLag = static_cast<float>(advSum / lagCount);
+            retLag = static_cast<float>(retSum / lagCount);
+        };
+
+        for (int vel : {3, -3}) {
+            float baseAdvLag = 0.f, baseRetLag = 0.f, relAdvLag = 0.f, relRetLag = 0.f;
+            runMotion(vel, 0.f, baseAdvLag, baseRetLag);
+            runMotion(vel, preset.edgeReleaseMax, relAdvLag, relRetLag);
+            const float advReduction = 100.f * (1.f - relAdvLag / baseAdvLag);
+            const float retReduction = 100.f * (1.f - relRetLag / baseRetLag);
+            std::printf("[Test 20a] Motion-edge midpoint lag (%+d px/f): advancing=%.3f->%.3f px (-%.1f%%) retreating=%.3f->%.3f px (-%.1f%%)\n",
+                        vel, baseAdvLag, relAdvLag, advReduction, baseRetLag, relRetLag, retReduction);
+            assert(baseAdvLag > 0.3f);
+            assert(advReduction > 50.f);
+            assert(relRetLag < 0.1f);
+        }
+
+        // Static textured (with strong static depth steps) + dark-scene W8A8 jitter/spikes.
+        {
+            const int SW = 128, SH = 72, ST = 40;
+            const size_t SN = static_cast<size_t>(SW * SH);
+            auto baseCfg = preset;
+            auto offCfg = preset;
+            offCfg.edgeReleaseMax = 0.f;
+            pilivr::TemporalDepthStabilizer stabRel(SW, SH, baseCfg), stabOff(SW, SH, offCfg);
+            std::mt19937 rng(777);
+            std::normal_distribution<float> jitter(0.f, 0.032f);
+            std::normal_distribution<float> lumaNoise(0.f, 0.0025f);
+            std::uniform_real_distribution<float> prob(0.f, 1.f);
+            std::uniform_real_distribution<float> spike(-0.18f, 0.18f);
+
+            std::vector<std::vector<float>> seqRel, seqOff;
+            for (int t = 0; t < ST; ++t) {
+                std::vector<float> d0(SN), d1(SN);
+                std::vector<uint8_t> rgba(SN * 4, 255);
+                for (int y = 0; y < SH; ++y) {
+                    for (int x = 0; x < SW; ++x) {
+                        const size_t i = static_cast<size_t>(y * SW + x);
+                        const bool darkHalf = (x < SW / 2);
+                        float baseD, baseY;
+                        if (darkHalf) {
+                            baseD = 0.22f + 0.45f * (static_cast<float>(x) / SW);
+                            baseY = 0.13f;
+                        } else {
+                            const bool block = ((x / 9 + y / 9) % 2) == 0;
+                            baseD = block ? 0.72f : 0.28f;
+                            baseY = (0.42f + 0.05f * std::sin(x * 0.3f)) + (block ? 0.03f : -0.03f);
+                        }
+                        float noise = jitter(rng);
+                        if (prob(rng) < 0.04f) noise += spike(rng);
+                        d0[i] = std::clamp(baseD + noise, 0.f, 1.f);
+                        const uint8_t v = static_cast<uint8_t>(std::clamp((baseY + lumaNoise(rng)) * 255.f, 0.f, 255.f));
+                        rgba[i * 4 + 0] = rgba[i * 4 + 1] = rgba[i * 4 + 2] = v;
+                    }
+                }
+                d1 = d0;
+                stabRel.processRGBA(d0.data(), rgba.data(), false);
+                stabOff.processRGBA(d1.data(), rgba.data(), false);
+                seqRel.push_back(std::move(d0));
+                seqOff.push_back(std::move(d1));
+            }
+            const float fRel = computeFlicker(seqRel), fOff = computeFlicker(seqOff);
+            const float relDiff = std::abs(fRel - fOff) / fOff;
+            size_t changedPixels = 0, totalPixels = 0;
+            for (size_t t = 1; t < seqRel.size(); ++t) {
+                for (size_t i = 0; i < SN; ++i) {
+                    if (std::abs(seqRel[t][i] - seqOff[t][i]) > 1e-4f) ++changedPixels;
+                    ++totalPixels;
+                }
+            }
+            const float changedFrac = static_cast<float>(changedPixels) / static_cast<float>(totalPixels);
+            std::printf("[Test 20b] Static release invariance: flicker off=%.5f rel=%.5f (diff=%.3f%%, changedFrac=%.4f%%)\n",
+                        fOff, fRel, 100.f * relDiff, 100.f * changedFrac);
+            assert(relDiff < 0.02f);
+        }
+    }
+
     // Throughput benchmark @ DA2 unified tiers (322x182, 448x252, 518x294, 644x364):
     //     full CPU processRGBA vs GPU-offloaded estimateParamsRGBA (< 0.10 ms CPU).
     for (auto res : {std::pair<int, int>{322, 182}, std::pair<int, int>{448, 252}, std::pair<int, int>{518, 294}, std::pair<int, int>{644, 364}}) {

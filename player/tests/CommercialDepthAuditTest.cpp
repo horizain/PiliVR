@@ -7,52 +7,70 @@
 #include <thread>
 #include <vector>
 
-// Original O(W*H*rMax) reference implementation of narrow-foreground protection.
+// Naive O(W*H*r) reference of bilateral adaptive narrow-foreground protection.
 static void referenceNarrowProtect(const std::vector<float>& remCopy,std::vector<float>& surface,
-                                   int width,int height,float dx,float dy){
+                                   int width,int height,float dx,float dy,
+                                   const unsigned char* guide=nullptr){
     const size_t nPix=size_t(width)*size_t(height);
-    std::vector<float> protBuf(nPix),eBuf[4];
-    for(int m=0;m<4;m++) eBuf[m].resize(nPix);
+    std::vector<float> protBuf(nPix),minL(width),minR(width);
+    std::vector<int> posL(width),posR(width);
     int rads[4];
     Disparity::narrowProtectRadii(dx,width,rads);
-    const int rMax=rads[3];
-    auto smoothTopHat=[](float th){
-        const float t=std::clamp((th-0.055f)*(1.f/0.075f),0.f,1.f);
+    auto smoothGate=[](float e0,float e1,float x){
+        const float t=std::clamp((x-e0)/(e1-e0),0.f,1.f);
         return t*t*(3.f-2.f*t);
+    };
+    auto smoothTopHat=[&](float th){ return smoothGate(0.055f,0.13f,th); };
+    auto rgbDist2=[&](int a,int b){
+        constexpr float kInv255Sq=1.f/(255.f*255.f);
+        const int dr=int(guide[size_t(a)*4])-int(guide[size_t(b)*4]);
+        const int dg=int(guide[size_t(a)*4+1])-int(guide[size_t(b)*4+1]);
+        const int db=int(guide[size_t(a)*4+2])-int(guide[size_t(b)*4+2]);
+        return float(dr*dr+dg*dg+db*db)*kInv255Sq;
     };
     for(int y=0;y<height;y++){
         const size_t row=size_t(y)*size_t(width);
-        for(int x=0;x<width;x++){
-            float mn=remCopy[row+x];
-            float r0=mn,r1=mn,r2=mn,r3=mn;
-            for(int k=1;k<=rMax;k++){
-                const float vL=remCopy[row+size_t(x-k<0?0:x-k)];
-                const float vR=remCopy[row+size_t(x+k>=width?width-1:x+k)];
-                mn=std::min(mn,std::min(vL,vR));
-                if(k==rads[0]) r0=mn;
-                if(k==rads[1]) r1=mn;
-                if(k==rads[2]) r2=mn;
-                if(k==rads[3]) r3=mn;
+        std::vector<float> wAcc(width,0.f);
+        for(int m=0;m<4;m++){
+            const int r=rads[m];
+            for(int x=0;x<width;x++){
+                float vL=remCopy[row+x],vR=remCopy[row+x];
+                int aL=x,aR=x;
+                for(int k=std::max(0,x-r);k<=x;k++){
+                    const float v=remCopy[row+k];
+                    if(v<=vL){ vL=v; aL=k; }
+                }
+                for(int k=x;k<=std::min(width-1,x+r);k++){
+                    const float v=remCopy[row+k];
+                    if(k==x||v<vR){ vR=v; aR=k; }
+                }
+                minL[x]=vL;posL[x]=aL;minR[x]=vR;posR[x]=aR;
             }
-            eBuf[0][row+x]=r0;eBuf[1][row+x]=r1;eBuf[2][row+x]=r2;eBuf[3][row+x]=r3;
+            for(int x=0;x<width;x++){
+                const float d=remCopy[row+x];
+                const float dropL=std::max(0.f,d-minL[x]);
+                const float dropR=std::max(0.f,d-minR[x]);
+                const float biDrop=std::min(dropL,dropR);
+                const float sym=biDrop/std::max(std::max(dropL,dropR),1.e-4f);
+                float w=smoothTopHat(biDrop)*smoothGate(0.40f,0.80f,sym);
+                if(guide){
+                    const float d2L=rgbDist2(int(row)+x,int(row)+posL[x]);
+                    const float d2R=rgbDist2(int(row)+x,int(row)+posR[x]);
+                    w*=smoothGate(0.015f,0.08f,std::min(d2L,d2R));
+                }
+                wAcc[x]=std::max(wAcc[x],w);
+            }
         }
-    }
-    for(int y=0;y<height;y++){
-        const size_t row=size_t(y)*size_t(width);
         for(int x=0;x<width;x++){
-            float m[4];
-            for(int mIdx=0;mIdx<4;mIdx++) m[mIdx]=eBuf[mIdx][row+x];
-            for(int k=1;k<=rMax;k++){
-                const size_t xl=row+size_t(x-k<0?0:x-k);
-                const size_t xr=row+size_t(x+k>=width?width-1:x+k);
-                for(int mIdx=0;mIdx<4;mIdx++) if(k<=rads[mIdx]) m[mIdx]=std::max(m[mIdx],std::max(eBuf[mIdx][xl],eBuf[mIdx][xr]));
-            }
-            const size_t i=row+size_t(x);
-            const float d=remCopy[i];
-            const float alpha=0.25f*(smoothTopHat(std::max(0.f,d-m[0]))+smoothTopHat(std::max(0.f,d-m[1]))
-                                    +smoothTopHat(std::max(0.f,d-m[2]))+smoothTopHat(std::max(0.f,d-m[3])));
-            const float sb=surface[i];
-            protBuf[i]=sb+alpha*std::max(0.f,d-sb);
+            const float d=remCopy[row+x];
+            const float dl=remCopy[row+(x>0?x-1:0)];
+            const float dr=remCopy[row+(x<width-1?x+1:width-1)];
+            const float localSlope=std::max(std::abs(d-dl),std::abs(dr-d));
+            const float rampW=1.f-smoothGate(0.025f,0.075f,localSlope);
+            const float skirtW=(d>=std::max(dl,dr)-0.03f)?1.f:0.f;
+            const float alpha=wAcc[x]*rampW*skirtW;
+            const float sb=surface[row+x];
+            protBuf[row+x]=sb+Disparity::kNarrowLiftGain*alpha*std::max(0.f,d-sb);
         }
         for(int x=1;x<width;x++) protBuf[row+x]=std::max(protBuf[row+x],protBuf[row+x-1]-dx);
         for(int x=width-2;x>=0;x--) protBuf[row+x]=std::max(protBuf[row+x],protBuf[row+x+1]-dx);
@@ -273,6 +291,7 @@ int main(){
         for(const auto& c : std::vector<Case>{{518,294,0.032f},{448,252,0.024f},{12,40,0.05f},{3,3,0.01f}}){
             const size_t n=size_t(c.w)*size_t(c.h);
             std::vector<float> rem(n),base(n),optSurf,refSurf;
+            std::vector<unsigned char> rgba(n*4,0);
             for(int y=0;y<c.h;y++)for(int x=0;x<c.w;x++){
                 const size_t i=size_t(y)*size_t(c.w)+size_t(x);
                 float v=0.48f+0.05f*std::sin(float(x)*0.31f+y*0.17f);
@@ -280,16 +299,23 @@ int main(){
                 if(c.w<=20 && (x%3)==1) v=0.92f;
                 rem[i]=v;
                 base[i]=0.5f+0.1f*std::cos(float(x)*0.05f+y*0.07f);
+                rgba[i*4+0]=static_cast<unsigned char>((x*37+y*11)%256);
+                rgba[i*4+1]=static_cast<unsigned char>((x*13+y*53)%256);
+                rgba[i*4+2]=static_cast<unsigned char>((x*7+y*29)%256);
+                rgba[i*4+3]=255;
             }
             const float dx=std::min(Disparity::kLipDx,Disparity::kLipDxShift*c.shift)/(c.shift*c.w);
             const float dy=std::min(Disparity::kLipDy,Disparity::kLipDyShift*c.shift)/(c.shift*c.h*(16.f/9.f));
-            optSurf=base; refSurf=base;
-            Disparity d;
-            d.narrowProtectStage(rem.data(),optSurf.data(),c.w,c.h,dx,dy);
-            referenceNarrowProtect(rem,refSurf,c.w,c.h,dx,dy);
-            float maxErr=0.f;
-            for(size_t i=0;i<n;i++) maxErr=std::max(maxErr,std::abs(optSurf[i]-refSurf[i]));
-            assert(maxErr<1e-6f);
+            for(int mode=0;mode<2;mode++){
+                const unsigned char* g=(mode==0)?nullptr:rgba.data();
+                optSurf=base; refSurf=base;
+                Disparity d;
+                d.narrowProtectStage(rem.data(),optSurf.data(),c.w,c.h,dx,dy,g);
+                referenceNarrowProtect(rem,refSurf,c.w,c.h,dx,dy,g);
+                float maxErr=0.f;
+                for(size_t i=0;i<n;i++) maxErr=std::max(maxErr,std::abs(optSurf[i]-refSurf[i]));
+                assert(maxErr<1e-6f);
+            }
         }
 
         constexpr int BW=518,BH=294;
@@ -297,30 +323,189 @@ int main(){
         const float bDx=std::min(Disparity::kLipDx,Disparity::kLipDxShift*bShift)/(bShift*BW);
         const float bDy=std::min(Disparity::kLipDy,Disparity::kLipDyShift*bShift)/(bShift*BH*(16.f/9.f));
         std::vector<float> rem(size_t(BW)*BH,0.5f),surf0(size_t(BW)*BH,0.5f),sOpt,sRef;
-        for(int y=20;y<BH-20;y++)for(int x=0;x<BW;x++)
-            if((x>90&&x<104)||(x>240&&x<262)||(x>400&&x<418)) rem[size_t(y)*BW+x]=0.92f;
-        for(int i=0;i<BW*BH;i++) surf0[i]=0.5f+0.05f*std::sin(float(i% BW)*0.1f);
+        std::vector<unsigned char> bRgba(size_t(BW)*BH*4);
+        for(int y=0;y<BH;y++)for(int x=0;x<BW;x++){
+            const size_t i=size_t(y)*BW+x;
+            if(y>=20 && y<BH-20 && ((x>90&&x<104)||(x>240&&x<262)||(x>400&&x<418))) rem[i]=0.92f;
+            surf0[i]=0.5f+0.05f*std::sin(float(x)*0.1f);
+            bRgba[i*4+0]=static_cast<unsigned char>((x*3)%200+30);
+            bRgba[i*4+1]=static_cast<unsigned char>((x*5+y)%200+30);
+            bRgba[i*4+2]=static_cast<unsigned char>((x*7)%200+30);
+            bRgba[i*4+3]=255;
+        }
         Disparity bench;
-        sOpt=surf0;
-        bench.narrowProtectStage(rem.data(),sOpt.data(),BW,BH,bDx,bDy); // warmup
-        const size_t capRow=bench.narrowRowTmp.capacity(), capDq=bench.narrowDq.capacity();
-        const int iters=12;
-        const auto t0=std::chrono::steady_clock::now();
-        for(int k=0;k<iters;k++){ sOpt=surf0; bench.narrowProtectStage(rem.data(),sOpt.data(),BW,BH,bDx,bDy); }
-        const auto t1=std::chrono::steady_clock::now();
-        for(int k=0;k<iters;k++){ sRef=surf0; referenceNarrowProtect(rem,sRef,BW,BH,bDx,bDy); }
-        const auto t2=std::chrono::steady_clock::now();
-        const double optMs=std::chrono::duration<double,std::milli>(t1-t0).count()/iters;
-        const double refMs=std::chrono::duration<double,std::milli>(t2-t1).count()/iters;
-        float maxErr=0.f;
-        for(size_t i=0;i<sOpt.size();i++) maxErr=std::max(maxErr,std::abs(sOpt[i]-sRef[i]));
-        assert(maxErr<1e-6f);
-        assert(bench.narrowRowTmp.capacity()==capRow && bench.narrowDq.capacity()==capDq);
-        assert(optMs<refMs);
-        std::cout<<"PASS [9] smoothFgScale & monotonic-deque narrowProtect: bit-exact (err="<<maxErr
-                 <<"), deque="<<optMs<<" ms vs naive="<<refMs<<" ms ("<<refMs/optMs<<"x speedup), zero realloc\n";
+        for(int mode=0;mode<2;mode++){
+            const unsigned char* g=(mode==0)?nullptr:bRgba.data();
+            sOpt=surf0;
+            bench.narrowProtectStage(rem.data(),sOpt.data(),BW,BH,bDx,bDy,g); // warmup
+            const size_t capRow=bench.narrowRowTmp.capacity(), capDq=bench.narrowDq.capacity(), capPos=bench.narrowPos.capacity();
+            const size_t capProt=bench.protBuf.capacity();
+            const int iters=12;
+            const auto t0=std::chrono::steady_clock::now();
+            for(int k=0;k<iters;k++){ sOpt=surf0; bench.narrowProtectStage(rem.data(),sOpt.data(),BW,BH,bDx,bDy,g); }
+            const auto t1=std::chrono::steady_clock::now();
+            for(int k=0;k<iters;k++){ sRef=surf0; referenceNarrowProtect(rem,sRef,BW,BH,bDx,bDy,g); }
+            const auto t2=std::chrono::steady_clock::now();
+            const double optMs=std::chrono::duration<double,std::milli>(t1-t0).count()/iters;
+            const double refMs=std::chrono::duration<double,std::milli>(t2-t1).count()/iters;
+            float maxErr=0.f;
+            for(size_t i=0;i<sOpt.size();i++) maxErr=std::max(maxErr,std::abs(sOpt[i]-sRef[i]));
+            assert(maxErr<1e-6f);
+            assert(bench.narrowRowTmp.capacity()==capRow && bench.narrowDq.capacity()==capDq
+                   && bench.narrowPos.capacity()==capPos && bench.protBuf.capacity()==capProt);
+            assert(optMs<refMs);
+            std::cout<<"PASS [9] smoothFgScale & monotonic-deque narrowProtect (guide="<<(g?"rgba":"null")
+                     <<"): bit-exact (err="<<maxErr<<"), deque="<<optMs<<" ms vs naive="<<refMs
+                     <<" ms ("<<refMs/optMs<<"x speedup), zero realloc\n";
+        }
     }
 
-    std::cout<<"ALL 9 COMMERCIAL AUDIT TESTS PASSED\n";
+    // 10. P0-2 adaptive narrow-foreground side-effect guards.
+    {
+        constexpr int W=518, H=294;
+        const float shift=0.032f, asp=16.f/9.f;
+        const float dx=std::min(Disparity::kLipDx,Disparity::kLipDxShift*shift)/(shift*W);
+        const float dy=std::min(Disparity::kLipDy,Disparity::kLipDyShift*shift)/(shift*H*asp);
+        // Same base Lipschitz surface as prepare() before narrowProtectStage.
+        auto lipLower=[&](const std::vector<float>& src){
+            std::vector<float> up=src,s=src;
+            const size_t nPix=size_t(W)*H;
+            for(int y=0;y<H;y++){
+                const size_t row=size_t(y)*W;
+                for(int x=1;x<W;x++){
+                    up[row+x]=std::max(up[row+x],up[row+x-1]-dx);
+                    s[row+x]=std::min(s[row+x],s[row+x-1]+dx);
+                }
+                for(int x=W-2;x>=0;x--){
+                    up[row+x]=std::max(up[row+x],up[row+x+1]-dx);
+                    s[row+x]=std::min(s[row+x],s[row+x+1]+dx);
+                }
+            }
+            for(size_t i=W;i<nPix;i++){
+                up[i]=std::max(up[i],up[i-W]-dy);
+                s[i]=std::min(s[i],s[i-W]+dy);
+            }
+            for(int y=H-2;y>=0;y--) for(int x=0;x<W;x++){
+                const size_t i=size_t(y)*W+x;
+                up[i]=std::max(up[i],up[i+W]-dy);
+                s[i]=std::min(s[i],s[i+W]+dy);
+            }
+            for(int y=0;y<H;y++) for(int x=0;x<W;x++){
+                const size_t i=size_t(y)*W+x;
+                const float room=dx*std::min(x,W-1-x);
+                s[i]=std::clamp(Disparity::combineEnvelopes(up[i],s[i]),.5f-room,.5f+room);
+            }
+            return s;
+        };
+        auto maxGainIn=[&](const std::vector<float>& out,const std::vector<float>& base,int x0,int x1,int y0,int y1){
+            float m=0.f;
+            for(int y=y0;y<y1;y++)for(int x=x0;x<x1;x++){
+                const size_t i=size_t(y)*W+x;
+                m=std::max(m,out[i]-base[i]);
+            }
+            return m;
+        };
+        auto meanGainIn=[&](const std::vector<float>& out,const std::vector<float>& base,int x0,int x1,int y0,int y1){
+            double s=0; int n=0;
+            for(int y=y0;y<y1;y++)for(int x=x0;x<x1;x++){
+                const size_t i=size_t(y)*W+x;
+                s+=out[i]-base[i]; ++n;
+            }
+            return n?float(s/n):0.f;
+        };
+        auto checkLip=[&](const std::vector<float>& s){
+            for(int y=0;y<H;y++)for(int x=0;x+1<W;x++)
+                assert(std::abs(s[y*W+x+1]-s[y*W+x])*shift*W<=0.4201f);
+            for(int y=0;y+1<H;y++)for(int x=0;x<W;x++)
+                assert(std::abs(s[(y+1)*W+x]-s[y*W+x])*shift*H*asp<=0.5201f);
+        };
+
+        // (a) Wide 120-texel torso and single-sided cliff: zero lift vs base Lipschitz surface.
+        {
+            std::vector<float> rem(size_t(W)*H,0.10f);
+            for(int y=30;y<H-30;y++) for(int x=200;x<320;x++) rem[size_t(y)*W+x]=0.90f;
+            std::vector<float> base=lipLower(rem),out=base;
+            Disparity d;
+            d.narrowProtectStage(rem.data(),out.data(),W,H,dx,dy);
+            const float gain=maxGainIn(out,base,0,W,0,H);
+            const float torsoGain=maxGainIn(out,base,200,320,30,H-30);
+            assert(gain<1e-6f && torsoGain<1e-6f);
+            checkLip(out);
+
+            std::vector<float> cliff(size_t(W)*H,0.10f);
+            for(int y=0;y<H;y++) for(int x=W/2;x<W;x++) cliff[size_t(y)*W+x]=0.90f;
+            base=lipLower(cliff); out=base;
+            d.narrowProtectStage(cliff.data(),out.data(),W,H,dx,dy);
+            const float cgain=maxGainIn(out,base,0,W,0,H);
+            assert(cgain<1e-6f);
+            checkLip(out);
+            std::cout<<"PASS [10a] wide 120px torso & single-sided cliff zero lift: maxGain="
+                     <<gain<<" cliffMaxGain="<<cgain<<"\n";
+        }
+
+        // (b) Asymmetric overlap: A=0.85 adjacent to B=0.65 on left, bg=0.10 on right.
+        {
+            std::vector<float> remOv(size_t(W)*H,0.10f),remIso(size_t(W)*H,0.10f);
+            for(int y=40;y<H-40;y++){
+                for(int x=120;x<200;x++) remOv[size_t(y)*W+x]=0.65f;
+                for(int x=200;x<224;x++){ remOv[size_t(y)*W+x]=0.85f; remIso[size_t(y)*W+x]=0.85f; }
+            }
+            const auto baseOv=lipLower(remOv),baseIso=lipLower(remIso);
+            auto outOv=baseOv,outIso=baseIso;
+            Disparity d;
+            d.narrowProtectStage(remOv.data(),outOv.data(),W,H,dx,dy);
+            d.narrowProtectStage(remIso.data(),outIso.data(),W,H,dx,dy);
+            checkLip(outOv);
+            const float ovMean=meanGainIn(outOv,baseOv,200,224,60,H-60);
+            const float isoMean=meanGainIn(outIso,baseIso,200,224,60,H-60);
+            const float ovBLeft=maxGainIn(outOv,baseOv,200,208,60,H-60);
+            const float isoLeft=maxGainIn(outIso,baseIso,200,208,60,H-60);
+            assert(isoMean>0.1f);
+            assert(ovMean<0.15f*isoMean && ovBLeft<0.01f);
+            std::cout<<"PASS [10b] asymmetric overlap suppression: A meanGain="<<ovMean
+                     <<" (iso="<<isoMean<<"), B-side maxGain="<<ovBLeft<<" (iso="<<isoLeft<<")\n";
+        }
+
+        // (c) Ramp-skirt blurred bump and low-contrast RGB-ambiguous bump vs crisp high-contrast limb.
+        {
+            std::vector<float> remCrisp(size_t(W)*H,0.10f),remRamp(size_t(W)*H,0.10f);
+            std::vector<unsigned char> rgbaCrisp(size_t(W)*H*4),rgbaAmbig(size_t(W)*H*4);
+            for(int y=0;y<H;y++)for(int x=0;x<W;x++){
+                const size_t i=size_t(y)*W+x;
+                const bool inLimb=(x>=249&&x<269);
+                remCrisp[i]=inLimb?0.90f:0.10f;
+                // Smooth trapezoid ramp over 10 texels per side (0.08 depth/texel slope).
+                float r=0.f;
+                if(x>=249&&x<269) r=0.90f;
+                else if(x>=239&&x<249) r=0.10f+0.80f*float(x-239+1)/11.f;
+                else if(x>=269&&x<279) r=0.10f+0.80f*float(279-x)/11.f;
+                remRamp[i]=r;
+                const unsigned char limbR=210,limbG=60,limbB=40, bgR=30,bgG=120,bgB=200;
+                rgbaCrisp[i*4+0]=inLimb?limbR:bgR; rgbaCrisp[i*4+1]=inLimb?limbG:bgG; rgbaCrisp[i*4+2]=inLimb?limbB:bgB; rgbaCrisp[i*4+3]=255;
+                // Ambiguous bump: nearly identical color to background (tiny d2 ~ 0.0003).
+                rgbaAmbig[i*4+0]=inLimb?(bgR+3):bgR; rgbaAmbig[i*4+1]=inLimb?(bgG+2):bgG; rgbaAmbig[i*4+2]=inLimb?bgB:bgB; rgbaAmbig[i*4+3]=255;
+            }
+            const auto baseC=lipLower(remCrisp),baseR=lipLower(remRamp);
+            auto outCrisp=baseC,outAmbig=baseC,outRamp=baseR;
+            Disparity d;
+            d.narrowProtectStage(remCrisp.data(),outCrisp.data(),W,H,dx,dy,rgbaCrisp.data());
+            d.narrowProtectStage(remCrisp.data(),outAmbig.data(),W,H,dx,dy,rgbaAmbig.data());
+            d.narrowProtectStage(remRamp.data(),outRamp.data(),W,H,dx,dy);
+            checkLip(outCrisp); checkLip(outAmbig); checkLip(outRamp);
+            const float crispGain=meanGainIn(outCrisp,baseC,251,267,60,H-60);
+            const float ambigGain=meanGainIn(outAmbig,baseC,251,267,60,H-60);
+            // Ramp skirt band [239,247) + [270,278): lift on skirts vs crisp rim lift.
+            const float rampSkirtGain=0.5f*(meanGainIn(outRamp,baseR,239,248,60,H-60)+meanGainIn(outRamp,baseR,270,279,60,H-60));
+            const float crispRimGain=0.5f*(meanGainIn(outCrisp,baseC,249,253,60,H-60)+meanGainIn(outCrisp,baseC,265,269,60,H-60));
+            assert(crispGain>0.1f);
+            assert(ambigGain<0.05f*crispGain);
+            assert(rampSkirtGain<0.6f*crispRimGain);
+            std::cout<<"PASS [10c] skirt & RGB-ambiguous suppression: crispGain="<<crispGain
+                     <<" ambigGain="<<ambigGain<<" rampSkirtGain="<<rampSkirtGain
+                     <<" vs crispRimGain="<<crispRimGain<<"\n";
+        }
+    }
+
+    std::cout<<"ALL 10 COMMERCIAL AUDIT TESTS PASSED\n";
     return 0;
 }

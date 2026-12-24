@@ -79,6 +79,12 @@ struct TemporalDepthConfig {
     // Emergency clamp on single-frame static jump (only when photoConf > 0.85 and not disoccluded).
     float staticMaxStep = 0.068f;
 
+    // Motion-edge local pixel-history release on confirmed moving silhouettes.
+    float edgeReleaseMax = 0.95f;        // max blend toward dAligned on confirmed moving silhouette edges
+    float edgeReleaseDepthGrad = 0.015f; // depth-edge gradient start threshold (high = 0.090f)
+    float edgeReleaseColorGrad = 0.020f; // RGB/luma edge gradient confirmation threshold
+    float edgeReleaseMinDelta = 0.012f;  // minimum |dAligned - dPrev| to trigger release
+
     static TemporalDepthConfig forZipW8A16() {
         TemporalDepthConfig c;
         c.baseKeep = 0.74f;
@@ -89,6 +95,7 @@ struct TemporalDepthConfig {
         c.lumaMotionTol = 0.095f;
         c.staticMaxStep = 0.085f;
         c.persistRelease = 0.82f;
+        c.edgeReleaseDepthGrad = 0.090f;
         return c;
     }
 
@@ -188,6 +195,7 @@ public:
             curLumaScratch_.clear();
             curCbScratch_.clear();
             curCrScratch_.clear();
+            curDepthScratch_.clear();
             persistSign_.clear();
             subPrevDepth_.clear();
             subPrevY_.clear();
@@ -210,6 +218,7 @@ public:
         curLumaScratch_.assign(n, 0.f);
         curCbScratch_.assign(n, 0.f);
         curCrScratch_.assign(n, 0.f);
+        curDepthScratch_.assign(n, 0.f);
         persistSign_.assign(n, 0.f);
 
         subStep_ = std::max(1, static_cast<int>(std::sqrt(static_cast<double>(n) / std::max(256, cfg_.alignMaxSamples))));
@@ -485,6 +494,11 @@ public:
     }
 
 private:
+    static float smoothstep(float edge0, float edge1, float x) {
+        const float t = std::clamp((x - edge0) / std::max(1e-6f, edge1 - edge0), 0.f, 1.f);
+        return t * t * (3.f - 2.f * t);
+    }
+
     float computePanScale(float globalMot) const {
         const float t = std::clamp(
             (globalMot - cfg_.panMotionStart) / std::max(1e-4f, cfg_.panMotionFull - cfg_.panMotionStart),
@@ -698,6 +712,10 @@ private:
         const float invDarkRef = 1.f / std::max(1e-4f, cfg_.darkLumaRef);
         const float invFlatRef = 1.f / std::max(1e-4f, cfg_.flatGradRef);
 
+        for (size_t i = 0; i < n; ++i) {
+            curDepthScratch_[i] = std::isfinite(depth[i]) ? std::clamp(depth[i], 0.f, 1.f) : 0.5f;
+        }
+
         for (int y = 0; y < h_; ++y) {
             const size_t row = static_cast<size_t>(y) * static_cast<size_t>(w_);
             const int yPrev = (y > 0) ? (y - 1) : 0;
@@ -728,7 +746,7 @@ private:
                 const float flatWeight = std::clamp(1.f - grad * invFlatRef, 0.f, 1.f);
                 const float fragile = std::max(flatWeight, darkWeight * 0.85f);
 
-                const float dRaw = std::isfinite(depth[i]) ? std::clamp(depth[i], 0.f, 1.f) : 0.5f;
+                const float dRaw = curDepthScratch_[i];
                 const float dAligned = std::clamp(a * dRaw + b, 0.f, 1.f);
                 const float dPrev = prevDepth_[i];
                 const float delta = dAligned - dPrev;
@@ -781,7 +799,62 @@ private:
                 float keep = std::clamp(targetKeep * photoConf * releaseFactor * panScale, 0.f, 0.97f);
                 if (isDisocc) keep *= cfg_.disoccKeepScale;
 
-                const float out = std::clamp(dPrev + (1.f - keep) * effDelta, 0.f, 1.f);
+                float out = std::clamp(dPrev + (1.f - keep) * effDelta, 0.f, 1.f);
+
+                const size_t nbL = row + static_cast<size_t>(x > 0 ? x - 1 : 0);
+                const size_t nbR = row + static_cast<size_t>(x + 1 < w_ ? x + 1 : w_ - 1);
+                const size_t nbU = rowPrev + static_cast<size_t>(x);
+                const size_t nbD = rowNext + static_cast<size_t>(x);
+
+                const float curDepthGrad = a * std::max(
+                    std::max(std::abs(dRaw - curDepthScratch_[nbL]), std::abs(dRaw - curDepthScratch_[nbR])),
+                    std::max(std::abs(dRaw - curDepthScratch_[nbU]), std::abs(dRaw - curDepthScratch_[nbD])));
+                const float prevDepthGrad = std::max(
+                    std::max(std::abs(dPrev - prevDepth_[nbL]), std::abs(dPrev - prevDepth_[nbR])),
+                    std::max(std::abs(dPrev - prevDepth_[nbU]), std::abs(dPrev - prevDepth_[nbD])));
+                const size_t nbL2 = row + static_cast<size_t>(x > 1 ? x - 2 : 0);
+                const size_t nbR2 = row + static_cast<size_t>(x + 2 < w_ ? x + 2 : w_ - 1);
+                const float curDepthGrad2 = a * std::max(std::abs(dRaw - curDepthScratch_[nbL2]),
+                                                         std::abs(dRaw - curDepthScratch_[nbR2]));
+                const float prevDepthGrad2 = std::max(std::abs(dPrev - prevDepth_[nbL2]),
+                                                      std::abs(dPrev - prevDepth_[nbR2]));
+                const float edgeGrad = std::max(std::max(curDepthGrad, prevDepthGrad),
+                                                std::max(curDepthGrad2, prevDepthGrad2));
+
+                const float lL = (x > 0 && std::isfinite(luma[nbL])) ? luma[nbL] : cy;
+                const float lR = (x + 1 < w_ && std::isfinite(luma[nbR])) ? luma[nbR] : cy;
+                const float lU = std::isfinite(luma[nbU]) ? luma[nbU] : cy;
+                const float lD = std::isfinite(luma[nbD]) ? luma[nbD] : cy;
+                const float lumaGrad = std::max(
+                    std::max(std::abs(cy - lL), std::abs(cy - lR)),
+                    std::max(std::abs(cy - lU), std::abs(cy - lD)));
+                float colorGrad = lumaGrad;
+                if (chromaReady) {
+                    const float cbGrad = std::max(
+                        std::max(std::abs(cb[i] - cb[nbL]), std::abs(cb[i] - cb[nbR])),
+                        std::max(std::abs(cb[i] - cb[nbU]), std::abs(cb[i] - cb[nbD])));
+                    const float crGrad = std::max(
+                        std::max(std::abs(cr[i] - cr[nbL]), std::abs(cr[i] - cr[nbR])),
+                        std::max(std::abs(cr[i] - cr[nbU]), std::abs(cr[i] - cr[nbD])));
+                    colorGrad = lumaGrad + cfg_.chromaWeight * std::max(cbGrad, crGrad);
+                }
+
+                const float depthEdgeConf = smoothstep(cfg_.edgeReleaseDepthGrad, cfg_.edgeReleaseDepthGrad * 2.8f, edgeGrad);
+                const float colorEdgeConf = smoothstep(cfg_.edgeReleaseColorGrad, cfg_.edgeReleaseColorGrad * 3.0f, colorGrad);
+                const float deltaConf = smoothstep(cfg_.edgeReleaseMinDelta, cfg_.edgeReleaseMinDelta * 3.5f, absDelta);
+                const float photoMove = smoothstep(cfg_.lumaStaticTol * 0.55f, cfg_.lumaStaticTol * 1.80f, photoDiff);
+                const float edgePhoto = smoothstep(cfg_.lumaStaticTol * 0.45f, cfg_.lumaStaticTol * 1.6f, photoDiff);
+                const float edgeShiftMove = smoothstep(0.030f, 0.080f, absDelta) * smoothstep(
+                    cfg_.lumaStaticTol * 0.30f, cfg_.lumaStaticTol * 1.10f, photoDiff);
+                float moveEvidence = std::max(
+                    photoMove * deltaConf,
+                    colorEdgeConf * edgePhoto * smoothstep(
+                        cfg_.edgeReleaseMinDelta * 1.4f, cfg_.edgeReleaseMinDelta * 4.5f, absDelta));
+                moveEvidence = std::max(moveEvidence, edgeShiftMove);
+                const float edgeRelease = std::clamp(depthEdgeConf * moveEvidence * cfg_.edgeReleaseMax, 0.f, 1.f);
+
+                out = std::clamp(out + edgeRelease * (dAligned - out), 0.f, 1.f);
+                persistSign_[i] *= (1.f - edgeRelease);
                 depth[i] = out;
                 prevLuma_[i] = cy;
                 if (useChroma) {
@@ -816,6 +889,7 @@ private:
     std::vector<float> curLumaScratch_;
     std::vector<float> curCbScratch_;
     std::vector<float> curCrScratch_;
+    std::vector<float> curDepthScratch_;
     std::vector<float> persistSign_;
     // Subsampled L1-cache history for GPU hybrid mode
     std::vector<float> subPrevDepth_;

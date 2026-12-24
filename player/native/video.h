@@ -843,6 +843,35 @@ float jbuColorWeight(vec3 a, vec3 b){
     float adj = max(e2 - 0.0030, 0.0);
     return exp(-adj * 42.0);
 }
+float jbuColumnVert(sampler2D dTex, sampler2D rgbTex, int ix, int iy0, int iy1, float fy, float qy, vec2 invD, float fSizeX, float absOff){
+    ivec2 dSize = textureSize(dTex, 0);
+    int ixL = max(ix - 1, 0);
+    int ixR = min(ix + 1, dSize.x - 1);
+    float dC0 = texelFetch(dTex, ivec2(ix, iy0), 0).r;
+    float dC1 = texelFetch(dTex, ivec2(ix, iy1), 0).r;
+    float dBCol = mix(dC0, dC1, fy);
+    float dLT = texelFetch(dTex, ivec2(ixL, iy0), 0).r;
+    float dLB = texelFetch(dTex, ivec2(ixL, iy1), 0).r;
+    float dRT = texelFetch(dTex, ivec2(ixR, iy0), 0).r;
+    float dRB = texelFetch(dTex, ivec2(ixR, iy1), 0).r;
+    float dBL = mix(dLT, dLB, fy);
+    float dBR = mix(dRT, dRB, fy);
+    float hSlope = absOff * max(abs(dBCol - dBL), abs(dBR - dBCol)) * fSizeX;
+    float uCol = (float(ix) + 0.5) * invD.x;
+    float yRef = clamp(qy, 0.0, 1.0);
+    vec3 cRefS = 0.25 * texture(rgbTex, vec2(max(uCol - invD.x, 0.0), yRef)).rgb
+               + 0.50 * texture(rgbTex, vec2(uCol, yRef)).rgb
+               + 0.25 * texture(rgbTex, vec2(min(uCol + invD.x, 1.0), yRef)).rgb;
+    vec3 cTop = texture(rgbTex, vec2(uCol, (float(iy0) + 0.5) * invD.y)).rgb;
+    vec3 cBot = texture(rgbTex, vec2(uCol, (float(iy1) + 0.5) * invD.y)).rgb;
+    float wt = (1.0 - fy) * jbuColorWeight(cRefS, cTop);
+    float wb = fy * jbuColorWeight(cRefS, cBot);
+    float wSum = wt + wb;
+    float dJbu = (wSum > 1e-5) ? (wt * dC0 + wb * dC1) / wSum : dBCol;
+    float atten = 0.62 * (1.0 - smoothstep(0.04, 0.16, hSlope));
+    return dBCol + atten * (dJbu - dBCol);
+}
+
 float sampleDepthJbu(vec2 q, float absOff){
     ivec2 dSize = textureSize(depthMap, 0);
     vec2 fSize = vec2(max(dSize, ivec2(1)));
@@ -869,12 +898,10 @@ float sampleDepthJbu(vec2 q, float absOff){
     vec3 c10 = texture(movie, vec2(u1.x, u0.y)).rgb;
     vec3 c01 = texture(movie, vec2(u0.x, u1.y)).rgb;
     vec3 c11 = texture(movie, u1).rgb;
-    // [1] Full-strength vertical JBU (horizontal/diagonal boundaries cannot fold X).
-    vec3 cTop = mix(c00, c10, f.x);
-    vec3 cBot = mix(c01, c11, f.x);
-    float wt = (1.0 - f.y) * jbuColorWeight(cRef, cTop);
-    float wb = f.y * jbuColorWeight(cRef, cBot);
-    float dVert = (wt + wb > 1e-5) ? (wt * dTop + wb * dBot) / (wt + wb) : dBilin;
+    // [1] Column-aligned vertical JBU: C0-continuous across cells, slope-attenuated.
+    float dV0 = jbuColumnVert(depthMap, movie, i0.x, i0.y, i1.y, f.y, q.y, invD, fSize.x, absOff);
+    float dV1 = jbuColumnVert(depthMap, movie, i1.x, i0.y, i1.y, f.y, q.y, invD, fSize.x, absOff);
+    float dVert = mix(dV0, dV1, f.x);
     // [2] Full 2D JBU candidate.
     float w00 = (1.0 - f.x) * (1.0 - f.y) * jbuColorWeight(cRef, c00);
     float w10 = f.x * (1.0 - f.y) * jbuColorWeight(cRef, c10);
@@ -882,14 +909,14 @@ float sampleDepthJbu(vec2 q, float absOff){
     float w11 = f.x * f.y * jbuColorWeight(cRef, c11);
     float wSum = w00 + w10 + w01 + w11;
     float dFull = (wSum > 1e-5) ? (w00 * d00 + w10 * d10 + w01 * d01 + w11 * d11) / wSum : dVert;
-    // [3] Slope-safe horizontal cap: preserves strict monotonicity (fold_pairs==0, extreme_pairs==0)
-    // on max-cliff Lipschitz ramps while sharpening moderate/fine horizontal edges.
+    // [3] Slope-safe horizontal cap: preserves strict monotonicity (fold_pairs==0, extreme_pairs==0).
     float hJump = max(abs(d10 - d00), abs(d11 - d01));
     float curSlope = absOff * hJump * fSize.x;
+    float vertHSlope = absOff * abs(dV1 - dV0) * fSize.x;
     float movieW = max(float(textureSize(movie, 0).x), 1.0);
-    float maxHCorr = max(0.0, (0.45 - curSlope) / max(absOff * movieW, 1e-4));
+    float maxHCorr = max(0.0, (0.38 - max(curSlope, vertHSlope)) / max(2.0 * absOff * movieW, 1e-4));
     float hDelta = clamp(dFull - dVert, -maxHCorr, maxHCorr);
-    return clamp(dVert + hDelta, dMin, dMax);
+    return dVert + hDelta;
 }
 
 void main(){
@@ -1017,6 +1044,35 @@ float jbuColorWeight(vec3 a, vec3 b){
     float adj = max(e2 - 0.0030, 0.0);
     return exp(-adj * 42.0);
 }
+float jbuColumnVert(sampler2D dTex, sampler2D rgbTex, int ix, int iy0, int iy1, float fy, float qy, vec2 invD, float fSizeX, float absOff){
+    ivec2 dSize = textureSize(dTex, 0);
+    int ixL = max(ix - 1, 0);
+    int ixR = min(ix + 1, dSize.x - 1);
+    float dC0 = texelFetch(dTex, ivec2(ix, iy0), 0).r;
+    float dC1 = texelFetch(dTex, ivec2(ix, iy1), 0).r;
+    float dBCol = mix(dC0, dC1, fy);
+    float dLT = texelFetch(dTex, ivec2(ixL, iy0), 0).r;
+    float dLB = texelFetch(dTex, ivec2(ixL, iy1), 0).r;
+    float dRT = texelFetch(dTex, ivec2(ixR, iy0), 0).r;
+    float dRB = texelFetch(dTex, ivec2(ixR, iy1), 0).r;
+    float dBL = mix(dLT, dLB, fy);
+    float dBR = mix(dRT, dRB, fy);
+    float hSlope = absOff * max(abs(dBCol - dBL), abs(dBR - dBCol)) * fSizeX;
+    float uCol = (float(ix) + 0.5) * invD.x;
+    float yRef = clamp(qy, 0.0, 1.0);
+    vec3 cRefS = 0.25 * texture(rgbTex, vec2(max(uCol - invD.x, 0.0), yRef)).rgb
+               + 0.50 * texture(rgbTex, vec2(uCol, yRef)).rgb
+               + 0.25 * texture(rgbTex, vec2(min(uCol + invD.x, 1.0), yRef)).rgb;
+    vec3 cTop = texture(rgbTex, vec2(uCol, (float(iy0) + 0.5) * invD.y)).rgb;
+    vec3 cBot = texture(rgbTex, vec2(uCol, (float(iy1) + 0.5) * invD.y)).rgb;
+    float wt = (1.0 - fy) * jbuColorWeight(cRefS, cTop);
+    float wb = fy * jbuColorWeight(cRefS, cBot);
+    float wSum = wt + wb;
+    float dJbu = (wSum > 1e-5) ? (wt * dC0 + wb * dC1) / wSum : dBCol;
+    float atten = 0.62 * (1.0 - smoothstep(0.04, 0.16, hSlope));
+    return dBCol + atten * (dJbu - dBCol);
+}
+
 float sampleDepthJbuPair(sampler2D dTex, sampler2D rgbTex, vec2 q, float absOff){
     ivec2 dSize = textureSize(dTex, 0);
     vec2 fSize = vec2(max(dSize, ivec2(1)));
@@ -1043,12 +1099,10 @@ float sampleDepthJbuPair(sampler2D dTex, sampler2D rgbTex, vec2 q, float absOff)
     vec3 c10 = texture(rgbTex, vec2(u1.x, u0.y)).rgb;
     vec3 c01 = texture(rgbTex, vec2(u0.x, u1.y)).rgb;
     vec3 c11 = texture(rgbTex, u1).rgb;
-    // [1] Full-strength vertical JBU for horizontal and diagonal boundaries.
-    vec3 cTop = mix(c00, c10, f.x);
-    vec3 cBot = mix(c01, c11, f.x);
-    float wt = (1.0 - f.y) * jbuColorWeight(cRef, cTop);
-    float wb = f.y * jbuColorWeight(cRef, cBot);
-    float dVert = (wt + wb > 1e-5) ? (wt * dTop + wb * dBot) / (wt + wb) : dBilin;
+    // [1] Column-aligned vertical JBU: C0-continuous across cells, slope-attenuated.
+    float dV0 = jbuColumnVert(dTex, rgbTex, i0.x, i0.y, i1.y, f.y, q.y, invD, fSize.x, absOff);
+    float dV1 = jbuColumnVert(dTex, rgbTex, i1.x, i0.y, i1.y, f.y, q.y, invD, fSize.x, absOff);
+    float dVert = mix(dV0, dV1, f.x);
     // [2] Full 2D JBU candidate.
     float w00 = (1.0 - f.x) * (1.0 - f.y) * jbuColorWeight(cRef, c00);
     float w10 = f.x * (1.0 - f.y) * jbuColorWeight(cRef, c10);
@@ -1059,10 +1113,11 @@ float sampleDepthJbuPair(sampler2D dTex, sampler2D rgbTex, vec2 q, float absOff)
     // [3] Slope-safe horizontal cap preserves strict monotonicity on max-cliff Lipschitz ramps.
     float hJump = max(abs(d10 - d00), abs(d11 - d01));
     float curSlope = absOff * hJump * fSize.x;
+    float vertHSlope = absOff * abs(dV1 - dV0) * fSize.x;
     float movieW = max(float(textureSize(rgbTex, 0).x), 1.0);
-    float maxHCorr = max(0.0, (0.45 - curSlope) / max(absOff * movieW, 1e-4));
+    float maxHCorr = max(0.0, (0.38 - max(curSlope, vertHSlope)) / max(2.0 * absOff * movieW, 1e-4));
     float hDelta = clamp(dFull - dVert, -maxHCorr, maxHCorr);
-    return clamp(dVert + hDelta, dMin, dMax);
+    return dVert + hDelta;
 }
 
 float midDepth(vec2 q,vec2 delta,float wb,float absOff){
