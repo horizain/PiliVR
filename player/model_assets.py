@@ -1,4 +1,4 @@
-"""Pinned DA2 E4 V69 contexts and legacy ncnn bundles."""
+"""Pinned DA2 E4 (448) and R1 Local (518) V69 contexts and legacy ncnn bundles."""
 import hashlib
 from pathlib import Path
 
@@ -6,7 +6,7 @@ BENCH=Path(__file__).resolve().parent.parent/"bench"
 E4_DIR=Path(__file__).resolve().parent/"assets"/"qnn"/"e4"
 E4_HASHES={
     448:"b59f8c128a546f12ad5e969ed8207997bd7d53e83a3d2493a3b3a276dae9d0f0",
-    518:"9e0c009c079aa5d45037379afbc2f857b7f7cd7795ca90226d56e5692c998670",
+    518:"7de793692efa902384b4b27f2fb79cd7407efc0ca90b95e18847b6a9b127b17d",
 }
 # Experimental 518 graphs retain the original graph name. Never substitute
 # them via e4_context() or relax validation of the default APK.
@@ -25,18 +25,18 @@ def e4_trial_context(plan):
 def e4_context(width):
     path=E4_DIR/f"da2_{width}_a16_htp_v69.bin"
     if hashlib.sha256(path.read_bytes()).hexdigest()!=E4_HASHES[width]:
-        raise ValueError(f"Unexpected E4 context for {width}: {path}")
+        raise ValueError(f"Unexpected DA2 context for {width}: {path}")
     return path
 
 
 def validate_e4(z):
     expected={f"assets/qnn/da2_{w}_a16_htp_v69.bin":sha for w,sha in E4_HASHES.items()}
     if sorted(n for n in z.namelist() if n.startswith("assets/qnn/"))!=sorted(expected):
-        raise ValueError("Expected only the 448 and 518 E4 contexts")
+        raise ValueError("Expected only the 448 E4 and 518 R1 contexts")
     for name,sha in expected.items():
         if z.getinfo(name).compress_type!=0 or hashlib.sha256(z.read(name)).hexdigest()!=sha:
             raise ValueError(f"Compressed or incorrect context: {name}")
-    return "da2-a16"
+    return "da2-r1-local-1215-518+e4-448"
 
 SIZES={320:192,384:224,512:288}
 ROOTS={"edge01":BENCH/"experiments/edge01/assets","stock":BENCH/".cache",

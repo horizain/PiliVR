@@ -41,7 +41,10 @@ static size_t pixels;
 static std::vector<uint8_t> rgb, rgba;
 static std::vector<float> depth;
 static int live, registrations, executions, samples, profiles;
-static bool registered;
+static bool registered, r1, invalidState, failStateAlloc;
+static uint32_t stateShape[]={1,21,37,16};
+static float expectedState;
+static constexpr int stateSize=pilivr_r1::State::elements;
 enum Mode { Enabled, Missing, AllocError, FdError, RegisterError, ExecuteError,
             NoProfile, ProfileError, ProfileRejected, NoEvents, Fatal };
 static Mode mode;
@@ -56,12 +59,12 @@ static uint32_t overrideNumGraphs = 1;
 static bool overrideBinaryInfo;
 
 static void* allocate(int heap,uint32_t flags,int size){
-    assert(heap==25 && flags==1 && size==int(pixels*(live?4:3)));
-    if(mode==AllocError && live)return nullptr;
+    assert(heap==25 && flags==1 && size==(live>=2 ? stateSize*4 : int(pixels*(live?4:3))));
+    if((mode==AllocError && live) || (failStateAlloc && live==3))return nullptr;
     ++live;
     return std::malloc(size);
 }
-static void* pointers[2];
+static void* pointers[4];
 static int descriptor(void* p){
     pointers[live-1]=p;
     return mode==FdError ? -1 : live-1; // fd zero is valid
@@ -147,23 +150,42 @@ static void init(uint32_t w,uint32_t h,bool v2){
     api.graphRetrieve=[](auto,auto,auto* p)->Error{*p=&assets;return 0;};
     api.contextFree=[](auto,auto)->Error{assert(!registered && !live && !profiles);return 0;};
     api.memRegister=[](auto,auto* d,auto n,auto* handles)->Error{
-        assert(n==2 && !registered);
-        for(int i=0;i<2;++i){
+        assert(n==(r1?4u:2u) && !registered);
+        for(int i=0;i<int(n);++i){
             assert(d[i].memType==QNN_MEM_TYPE_ION && d[i].ionInfo.fd==i);
             assert(d[i].memShape.numDim==4);
-            assert(!std::memcmp(d[i].memShape.dimSize,i?mapShape:rgbShape,16));
+            assert(!std::memcmp(d[i].memShape.dimSize,i>=2?stateShape:(i?mapShape:rgbShape),16));
             assert(d[i].dataType==(i?QNN_DATATYPE_FLOAT_32:QNN_DATATYPE_UFIXED_POINT_8));
         }
         if(mode==RegisterError)return 1;
-        handles[0]=pointers[0];handles[1]=pointers[1];registered=true;++registrations;
+        std::copy_n(pointers,n,handles);
+        registered=true;++registrations;
         return 0;
     };
     api.memDeRegister=[](auto* handles,auto n)->Error{
-        assert(registered && n==2 && handles[0]==pointers[0] && handles[1]==pointers[1]);
+        assert(registered && n==(r1?4u:2u) && std::equal(handles,handles+n,pointers));
         registered=false;return 0;
     };
-    api.graphExecute=[](auto,auto* x,auto,auto* y,auto,auto prof,auto)->Error{
+    api.graphExecute=[](auto,auto* x,auto nx,auto* y,auto ny,auto prof,auto)->Error{
         ++executions;
+        assert(nx==ny && nx==(r1?2u:1u));
+        if(r1){
+            const auto& si=x[1].v2;
+            const auto& so=y[0].v2;
+            assert(!std::strcmp(si.name,"state_in") && !std::strcmp(so.name,"state_out"));
+            assert(!std::strcmp(x[0].v2.name,"image_rgb_u8") && !std::strcmp(y[1].v2.name,"depth_map"));
+            const auto type=registered?QNN_TENSORMEMTYPE_MEMHANDLE:QNN_TENSORMEMTYPE_RAW;
+            assert(si.memType==type && so.memType==type);
+            if(!registered)assert(si.clientBuf.dataSize==stateSize*4 && so.clientBuf.dataSize==stateSize*4);
+            auto* src=static_cast<const float*>(registered?si.memHandle:si.clientBuf.data);
+            auto* dst=static_cast<float*>(registered?so.memHandle:so.clientBuf.data);
+            assert(src!=dst);
+            for(int i=0;i<stateSize;++i)assert(std::abs(src[i]-expectedState)<1e-6f);
+            std::fill_n(dst,stateSize,.5f);
+            if(invalidState)dst[stateSize-1]=NAN;
+            if(mode==ExecuteError && registered)expectedState=0.f; // RAW retry is cold
+            ++y;
+        }
         if(prof){++samples;if(mode==ProfileRejected)return 1;}
         if(mode==Fatal || (mode==ExecuteError && registered))return 1;
         auto execute=[](const auto& a,const auto& b){
@@ -204,7 +226,108 @@ static void replay(QnnDepth& q,bool inspect){
     if(q.sharedIo())assert(result==pointers[1]);
 }
 
+static void testR1(){
+    // Propagated frames must neither overwrite the state nor advance its PTS.
+    pilivr_r1::State state;
+    std::vector<float> buffer(stateSize,.5f);
+    DepthCadenceInput f;
+    f.ptsNs=100000000;
+    assert(state.begin(DepthAction::InferFull,f,buffer.data()));
+    std::fill(buffer.begin(),buffer.end(),.5f);
+    assert(state.finish(true,buffer.data()));
+    f.ptsNs+=16666667;
+    assert(!state.begin(DepthAction::PropagateFlow,f,buffer.data()));
+    assert(state.pts()==100000000 && buffer.front()==.5f);
+    f.ptsNs=150000000;
+    assert(state.begin(DepthAction::InferFull,f,buffer.data()));
+    assert(std::abs(buffer.front()-.5f*std::exp(-50.f/180.f))<1e-6f);
+    assert(!state.finish(false,buffer.data()) && state.pts()==0);
+
+    init(518,294,true);
+    r1=overrideBinaryInfo=true;
+    Qnn_Tensor_t inputs[]={in,in},outputs[]={out,out};
+    inputs[0].v2.type=inputs[1].v2.type=QNN_TENSOR_TYPE_APP_WRITE;
+    outputs[0].v2.type=outputs[1].v2.type=QNN_TENSOR_TYPE_APP_READ;
+    inputs[1].v2.name="state_in";
+    inputs[1].v2.dataType=QNN_DATATYPE_FLOAT_32;
+    outputs[0].v2.name="state_out";
+    inputs[1].v2.dimensions=outputs[0].v2.dimensions=stateShape;
+    QnnSystemContext_GraphInfo_t g{};
+    g.version=QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_3;
+    g.graphInfoV3.graphName=pilivr_r1::graphName;
+    g.graphInfoV3.numGraphInputs=g.graphInfoV3.numGraphOutputs=2;
+    g.graphInfoV3.graphInputs=inputs;
+    g.graphInfoV3.graphOutputs=outputs;
+    overrideGraphs=&g;
+    for(size_t i=0;i<pixels;++i)std::memcpy(&rgba[4*i],&rgb[3*i],3);
+    auto create=[](){return QnnDepth(&assets,518,294,"r1",pilivr_r1::graphName,false,true);};
+    stateShape[3]=8;
+    assert(!create().ok());
+    stateShape[3]=16;
+    outputs[0].v2.name="depth_map";
+    assert(!create().ok());
+    outputs[0].v2.name="state_out";
+    g.graphInfoV3.numGraphInputs=1;
+    assert(!create().ok());
+    g.graphInfoV3.numGraphInputs=2;
+    for(int fallback=0;fallback<3;++fallback){
+        mode=fallback==2?RegisterError:Enabled;
+        failStateAlloc=fallback==1;
+        auto q=create();
+        assert(q.ok() && q.recurrent() && q.sharedIo()==(fallback==0));
+        assert(live==(fallback?0:4));
+        DepthCadenceInput frame;
+        auto run=[&](int ms,int carryMs,bool inspect=false){
+            frame.ptsNs=int64_t(ms)*1000000;
+            expectedState=carryMs?.5f*std::exp(-carryMs/180.f):0.f;
+            auto* d=q.infer(rgba.data(),inspect,frame);
+            if(invalidState || mode==Fatal){assert(!d);return;}
+            assert(d && !std::memcmp(d,depth.data(),pixels*4));
+        };
+        run(100,0);
+        mode=ProfileRejected;
+        run(133,33,true);
+        mode=Enabled;
+        run(213,80);
+        run(294,0);
+        run(294,0);
+        run(285,0);
+        frame.sceneCut=true;
+        run(300,0);
+        frame.sceneCut=false;
+        run(350,50);
+        frame.pausedOrPreview=true;
+        run(380,0);
+        frame.pausedOrPreview=false;
+        run(400,0);
+        frame.settingsChanged=true;
+        run(433,0);
+        frame.settingsChanged=false;
+        invalidState=true;
+        run(450,17);
+        invalidState=false;
+        run(466,0);
+        if(q.sharedIo()){
+            mode=ExecuteError;
+            run(500,34);
+            assert(!q.sharedIo() && !live);
+            mode=Enabled;
+            run(533,33);
+        }
+        mode=Fatal;
+        run(550,fallback?0:17);
+        mode=Enabled;
+        run(570,0);
+        q.resetState();
+        run(600,0);
+    }
+    r1=overrideBinaryInfo=failStateAlloc=false;
+    overrideGraphs=nullptr;
+    assert(!registered && !live && !profiles);
+}
+
 int main(){
+    testR1();
     for(bool v2:{false,true}){
         init(17,7,v2);
         for(Mode m:{Enabled,Missing,AllocError,FdError,RegisterError,ExecuteError,
@@ -337,7 +460,7 @@ int main(){
     mockPerfInfra=false;
     assert(!registered && !live && !profiles);
 
-    std::cout<<"23 mock driver cases passed\n";
+    std::cout<<"QNN single-frame and R1 mock driver cases passed\n";
     std::string a,b;
     int count=0;
     mode=Enabled;

@@ -70,6 +70,9 @@ def package(path=None):
             b"PILI_TEST=fictional",b"example.invalid/test-main")),"desktop fixtures present in APK")
         need("assets/notices/Apache-2.0.txt" in z.namelist(),"missing dependency notices")
         model=validate_zip(z) if legacy else validate_e4(z)
+        if not legacy:
+            need(all(s in native for s in (b"da2_r1_518",b"state_in",b"state_out",
+                 b"image_rgb_u8",b"depth_map")),"missing R1 graph or tensor names")
         need(b"/input/aim/pose" in native and b"/input/squeeze/click" in native,"missing pointing controls")
         need(all(s in native for s in (b"MainActivity_inspectDepth", b"DEPTH rendered=",b"LAKE format=",
             b"lensAt", b"lightPoint", b"SOURCES confirm=",b"/input/thumbstick/click",b"left/input/menu/click",

@@ -9,6 +9,7 @@
 #include <cstdarg>
 #include <cstdlib>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <cstring>
 #include <string>
@@ -27,6 +28,7 @@
 #include "qnn_io_pack.h"
 #include "qnn_shared_io.h"
 #include "qnn_profile.h"
+#include "r1_state.h"
 
 namespace pilivr_qnn {
 
@@ -106,7 +108,7 @@ public:
         }
         AAsset_close(asset);
 
-        if (!extractBinaryMeta(binBuf.data(), binBuf.size(), graphName)) {
+        if (!extractBinaryMeta(binBuf.data(), binBuf.size(), graphName) || (recurrent_ && !fusedRgb)) {
             PILIVR_QNN_LOGE("QNN extractBinaryMeta failed for %s", assetPath.c_str());
             return;
         }
@@ -238,7 +240,14 @@ public:
             Qnn_Tensor_t input = QNN_TENSOR_INIT, output = QNN_TENSOR_INIT;
             fillTensorDesc(input, inMeta_);
             fillTensorDesc(output, outMeta_);
-            if (!shared_.open(*api_, context_, input, output, outElems))
+            Qnn_Tensor_t stateIn = QNN_TENSOR_INIT, stateOut = QNN_TENSOR_INIT;
+            if (recurrent_) {
+                fillTensorDesc(stateIn, recurrent_->input);
+                fillTensorDesc(stateOut, recurrent_->output);
+            }
+            if (!shared_.open(*api_, context_, input, output, outElems,
+                              recurrent_ ? &stateIn : nullptr, recurrent_ ? &stateOut : nullptr,
+                              recurrent_ ? pilivr_r1::State::elements : 0))
                 PILIVR_QNN_LOGI("QNN rpcmem unavailable, using RAW");
         }
 #endif
@@ -328,10 +337,13 @@ public:
     const HtpSample& htpSample() const { return profile_.latest; }
     bool sharedIo() const { return shared_.active(); }
 
+    bool recurrent() const { return bool(recurrent_); }
+    void resetState() { if (recurrent_) recurrent_->state.reset(); }
+
     // Borrowed until the next call. Zip normalizes synchronously on this thread.
-    const float* infer(const uint8_t* rgba, bool inspect) {
+    const float* infer(const uint8_t* rgba, bool inspect, const DepthCadenceInput& frame = {}) {
         executeMs_=callMs_=-1.;
-        if (!ok_ || !rgba) return nullptr;
+        if (!ok_ || !rgba) { resetState(); return nullptr; }
         const size_t n = size_t(w_) * h_;
 
         using Timer = std::chrono::steady_clock;
@@ -340,26 +352,48 @@ public:
 #endif
         auto sample = profile_.begin(*api_, backend_, inspect);
         const auto start = Timer::now();
-        Qnn_Tensor_t inT = QNN_TENSOR_INIT;
-        fillTensorDesc(inT, inMeta_);
-        Qnn_Tensor_t outT = QNN_TENSOR_INIT;
-        fillTensorDesc(outT, outMeta_);
-        if (shared_.active()) {
-            packRgb(rgba, shared_.input(), n, layout_);
-            shared_.bind(inT, outT);
-        } else {
-            packRaw(rgba, n, inT, outT);
-        }
+        Qnn_Tensor_t inputs[2] = {QNN_TENSOR_INIT, QNN_TENSOR_INIT};
+        Qnn_Tensor_t outputs[2] = {QNN_TENSOR_INIT, QNN_TENSOR_INIT};
+        const uint32_t count = recurrent_ ? 2 : 1;
+        const unsigned x = recurrent_ ? recurrent_->rgbIndex : 0;
+        const unsigned y = recurrent_ ? recurrent_->depthIndex : 0;
+        auto prepare = [&](bool backendChanged) {
+            auto& inT = inputs[x];
+            auto& outT = outputs[y];
+            fillTensorDesc(inT, inMeta_);
+            fillTensorDesc(outT, outMeta_);
+            if (shared_.active()) {
+                packRgb(rgba, shared_.input(), n, layout_);
+                shared_.bind(inT, outT);
+            } else {
+                packRaw(rgba, n, inT, outT);
+            }
+            if (!recurrent_) return;
+            auto& r = *recurrent_;
+            auto& si = inputs[1-x];
+            auto& so = outputs[1-y];
+            fillTensorDesc(si, r.input);
+            fillTensorDesc(so, r.output);
+            if (shared_.active()) {
+                shared_.bindState(si, so);
+            } else {
+                bindRaw(si, r.rawIn);
+                bindRaw(so, r.rawOut);
+            }
+            r.state.begin(DepthAction::InferFull, frame,
+                          shared_.active() ? shared_.stateInput() : r.rawIn.data(), backendChanged);
+        };
+        prepare(false);
 
         const auto packed = Timer::now();
         auto executionStart = packed;
-        auto err = api_->graphExecute(graph_, &inT, 1, &outT, 1, sample, nullptr);
+        auto err = api_->graphExecute(graph_, inputs, count, outputs, count, sample, nullptr);
         if (err != QNN_SUCCESS && sample) {
             // Diagnostics must not force a switch away from shared I/O.
             PILIVR_QNN_LOGI("QNN sampled execute failed (%lu), retrying without profiling", (unsigned long)err);
             sample=nullptr;
             executionStart = Timer::now();
-            err = api_->graphExecute(graph_, &inT, 1, &outT, 1, nullptr, nullptr);
+            err = api_->graphExecute(graph_, inputs, count, outputs, count, nullptr, nullptr);
             if (err == QNN_SUCCESS || !shared_.active()) profile_.close();
         }
         if (err != QNN_SUCCESS && shared_.active()) {
@@ -368,15 +402,14 @@ public:
             PILIVR_QNN_LOGI("QNN shared execute failed (%lu), retrying RAW", (unsigned long)err);
             shared_.reset();
             prepareRawBuffers();
-            fillTensorDesc(inT, inMeta_);
-            fillTensorDesc(outT, outMeta_);
-            packRaw(rgba, n, inT, outT);
+            prepare(true);
             executionStart = Timer::now();
-            err = api_->graphExecute(graph_, &inT, 1, &outT, 1, nullptr, nullptr);
+            err = api_->graphExecute(graph_, inputs, count, outputs, count, nullptr, nullptr);
         }
         const auto end = Timer::now();
         using Ms = std::chrono::duration<double, std::milli>;
         if (err != QNN_SUCCESS) {
+            resetState();
             PILIVR_QNN_LOGE("QNN graphExecute failed: %lu", (unsigned long)err);
             return nullptr;
         }
@@ -384,6 +417,11 @@ public:
         // and sampled profile reads, which should not be attributed to the NPU.
         executeMs_=Ms(end-executionStart).count();
         if (sample && !profile_.collect()) profile_.close();
+        if (recurrent_ && !recurrent_->state.finish(true, shared_.active()
+                ? shared_.stateOutput() : recurrent_->rawOut.data())) {
+            PILIVR_QNN_LOGE("Invalid R1 recurrent state");
+            return nullptr;
+        }
         callMs_=Ms(Timer::now()-start).count();
 #if PILI_TEST
         PILIVR_QNN_LOGI("QNN_TIMING width=%d packMs=%.4f executeMs=%.4f totalMs=%.4f shared=%d",
@@ -413,6 +451,10 @@ public:
 
 private:
     void prepareRawBuffers() {
+        if (recurrent_) {
+            recurrent_->rawIn.resize(pilivr_r1::State::elements);
+            recurrent_->rawOut.resize(pilivr_r1::State::elements);
+        }
         if (inPackMode_ == InputPackMode::RawByteU8) inU8_.resize(inMeta_.elemCount());
         outF32_.resize(outMeta_.elemCount());
     }
@@ -498,6 +540,35 @@ private:
         return m;
     }
 
+    // Keep the compiled port order for graphExecute. R1 exports state_out first.
+    bool readR1Meta(const Qnn_Tensor_t* ins, const Qnn_Tensor_t* outs) {
+        if (w_ != 518 || h_ != 294) return false;
+        TensorMeta inputs[] = {readTensorMeta(ins[0]), readTensorMeta(ins[1])};
+        TensorMeta outputs[] = {readTensorMeta(outs[0]), readTensorMeta(outs[1])};
+        const unsigned x = inputs[0].name == "image_rgb_u8" ? 0 : 1;
+        const unsigned y = outputs[0].name == "depth_map" ? 0 : 1;
+        const auto& si = inputs[1-x];
+        const auto& so = outputs[1-y];
+        if (inputs[x].type != QNN_TENSOR_TYPE_APP_WRITE || si.type != QNN_TENSOR_TYPE_APP_WRITE ||
+            outputs[y].type != QNN_TENSOR_TYPE_APP_READ || so.type != QNN_TENSOR_TYPE_APP_READ ||
+            inputs[x].dims != std::vector<uint32_t>{1,294,518,3} ||
+            inputs[x].dataType != QNN_DATATYPE_UFIXED_POINT_8 ||
+            outputs[y].dims != std::vector<uint32_t>{1,294,518,1} ||
+            si.name != "state_in" || so.name != "state_out" ||
+            si.dataType != QNN_DATATYPE_FLOAT_32 || so.dataType != QNN_DATATYPE_FLOAT_32 ||
+            si.dims != std::vector<uint32_t>{1,21,37,16} || so.dims != si.dims) return false;
+
+        // The fused RGB contract validates the image/depth names and encoding.
+        inMeta_ = std::move(inputs[x]);
+        outMeta_ = std::move(outputs[y]);
+        recurrent_ = std::make_unique<RecurrentIo>();
+        recurrent_->rgbIndex = x;
+        recurrent_->depthIndex = y;
+        recurrent_->input = std::move(inputs[1-x]);
+        recurrent_->output = std::move(outputs[1-y]);
+        return true;
+    }
+
     bool extractBinaryMeta(void* binData, size_t binSize, const std::string& graphName) {
         if (!binData || binSize == 0) return false;
         void* sysLib = dlopen("libQnnSystem.so", RTLD_NOW | RTLD_LOCAL);
@@ -557,7 +628,12 @@ private:
                     ins = g.graphInfoV3.graphInputs; nIn = g.graphInfoV3.numGraphInputs;
                     outs = g.graphInfoV3.graphOutputs; nOut = g.graphInfoV3.numGraphOutputs;
                 }
-                if (gName && graphName == gName && nIn == 1 && nOut == 1 && ins && outs) {
+                if (!gName || graphName != gName || !ins || !outs) continue;
+                if (graphName == pilivr_r1::graphName) {
+                    found = nIn == 2 && nOut == 2 && readR1Meta(ins, outs);
+                    break;
+                }
+                if (nIn == 1 && nOut == 1) {
                     TensorMeta inM = readTensorMeta(ins[0]);
                     TensorMeta outM = readTensorMeta(outs[0]);
                     auto validType = [](Qnn_TensorType_t t) {
@@ -605,6 +681,13 @@ private:
     uint16_t inU16Lut_[3][256]{};
     float inF32Lut_[3][256]{};
     TensorMeta inMeta_, outMeta_;
+    struct RecurrentIo {
+        TensorMeta input, output;
+        unsigned rgbIndex, depthIndex;
+        pilivr_r1::State state;
+        std::vector<float> rawIn, rawOut;
+    };
+    std::unique_ptr<RecurrentIo> recurrent_;
     std::vector<uint8_t> inU8_, outU8_;
     std::vector<uint16_t> inU16_, outU16_;
     std::vector<float> inF32_, outF32_;

@@ -1,6 +1,6 @@
 # PiliVR 3D · PICO 4 Ultra 选片与播放
 
-[默认 APK](PiliVR-3D.apk) 使用 DA2 Small W8A16。首次使用以 518×294 的 U1 多域蒸馏权重启动，可切换到原版 E4 448×252。保留有效的历史选择。当前尚无该版本的头显帧率实测。[E4 基线与 E8 运动补偿](../docs/DA2_E4_BASELINE.md) 记录模型来源、构建与同片对照方法。
+[默认 APK](PiliVR-3D.apk) 使用 DA2 Small W8A16。首次使用以 518×294 的 R1 Local 1215 递归模型启动，可切换到原版 E4 448×252。保留有效的历史选择。当前尚无该版本的头显帧率实测。[R1 模型与 E8 运动补偿](../docs/DA2_E4_BASELINE.md) 记录模型来源、构建与同片对照方法。
 
 在「播放设置 → 字幕处理」中可按需开启硬字幕保护或内封字幕首轨。默认关闭。参见 [E4 双眼回放与字幕检查](../docs/DA2_SBS.md)。
 
@@ -119,7 +119,7 @@ $py = '..\bench\.venv\Scripts\python.exe'
 & $py verify.py --device
 ```
 
-从源码重编时，先按 [bench 说明](../bench/README.md) 准备 NDK、ncnn、三段普通 MP4 和 QAIRT，另按 [E4 说明](../docs/DA2_E4_BASELINE.md) 放置两份 context，随后运行以下命令。
+从源码重编时，先按 [bench 说明](../bench/README.md) 准备 NDK、ncnn、三段普通 MP4 和 QAIRT，另按 [模型说明](../docs/DA2_E4_BASELINE.md) 放置两份 context，随后运行以下命令。
 
 ```powershell
 & $py prepare.py

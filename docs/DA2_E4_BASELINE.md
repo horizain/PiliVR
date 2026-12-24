@@ -1,6 +1,16 @@
-# PiliVR · DA2 E4 基线与 E8 对照
+# PiliVR · DA2 R1、E4 基线与 E8 对照
 
-当前默认 518×294 使用 DA2 Small U1 多域蒸馏权重。448×252 保留原版 E4。两档均为全图 W8A16，使用原生 RGB8 输入。`--da2 e4` 和 `--da2 e8` 共用更新后的 518 权重。文件路径、图名 `da2_518_a16`、输入输出及 V69 目标保持不变，当前两档摘要见[模型表](da2/README.md)。
+默认 518×294 使用 DA2 Small R1 Local 1215，448×252 保留单帧 E4。两档均为 V69 W8A16，图像输入为 RGB8。构建保留原有资源路径及参数名，图名和 SHA-256 见[模型表](da2/README.md)。
+
+## R1 接口与验证范围
+
+518 的图名为 `da2_r1_518`。模型以 U1 为底座，在 DPT 特征及当前深度上学习局部时序修正。输入依次为 `image_rgb_u8` 和 `state_in`，输出依次为 `state_out` 和 `depth_map`。两个状态端口均为 NHWC FP32，形状为 1×21×37×16，每个占 49,728 字节。运行时按名称识别端口，按编译顺序提交。共享内存注册覆盖全部四个端口，切换到 RAW 时清空历史并重试当前帧。
+
+[状态管理](../player/native/r1_state.h)使用两次成功推理间的源帧 PTS 差，每次输入只衰减一次，系数为 `exp(-Δt/180ms)`。首帧、切镜、预览、暂停、设置变化、非正时间差和间隔超过 80 ms 时从零状态开始。失败或无效输出不保留历史。光流传播帧和显示插帧不更新状态。
+
+对比 U1（`2c05883`），39 个独立片段中有 36 个在 CPU 回放中改善。按每眼 2400 像素折算，运动补偿后的平均视差残差从 1.058 降至 0.871 px，降幅为 17.66%。固定机位静态区下降 19.62%。5 段 TUM RGB-D 的近邻前后次序正确率从 86.91% 降至 86.05%，纵深变化方向正确率从 64.37% 升至 67.01%。量化图仅做了 3 帧 x86 HTP 状态回灌抽检。头显 P95 时延、长时热稳定性和实看片段仍待验证。
+
+## 历史基线
 
 U1 冻结 ViT 编码器，在首轮蒸馏后继续使用 132 个筛选通过的 [YouTube UGC](https://media.withyoutube.com/) 镜头微调解码器，共 528 步。在 54 个留出镜头的前 8 帧上，FP32 运动残差均值相对原版下降 3.63%，其中 46 个镜头改善。该指标为光流对齐后按片段深度跨度归一化的帧间绝对差，包含真实运动。量化图仅在 x86 HTP 后端抽检，头显时延与双眼观感待测。
 
@@ -8,7 +18,7 @@ U1 冻结 ViT 编码器，在首轮蒸馏后继续使用 132 个筛选通过的 
 
 ## 构建
 
-在仓库根目录的 PowerShell 中运行。沿用现有 Android、QAIRT 2.53 和 OpenXR 构建环境。默认 E4 的两份 V69 context 已随仓库提供，构建时从正式资源目录读取并校验。E4 的摘要见 [model_assets.py](../player/model_assets.py)。替换模型时先核对图名、SDK、目标 SoC 和 IO，再显式更新基线。
+在仓库根目录的 PowerShell 中运行。沿用现有 Android、QAIRT 2.53 和 OpenXR 构建环境。默认的两份 V69 context 已随仓库提供，构建时从正式资源目录读取并校验。当前摘要见 [model_assets.py](../player/model_assets.py)。替换模型时先核对图名、SDK、目标 SoC 和 IO，再显式更新基线。
 
 - `player/assets/qnn/e4/da2_448_a16_htp_v69.bin`
 - `player/assets/qnn/e4/da2_518_a16_htp_v69.bin`
@@ -25,14 +35,14 @@ $python = ".\bench\.venv\Scripts\python.exe"
 
 E4 和 E8 共用已提交的二进制。mp、e7 等实验选项需要另外生成相应的 context，放到 bench/.cache/da2 下的同名图目录。各方案的取舍、原始数据和复现方法见[实验记录](da2/README.md)。
 
-日常包为 `player/PiliVR-3D.apk`。诊断构建生成 `player/build/test.apk` 及带版本名的副本，最后一次构建决定 test.apk 的内容。无参数、`--da2 e4`、`--da2 a16` 均指向 E4。旧构建入口仍可用 `--model stock`。日常与测试包使用同一包名和签名，不可并排安装。
+日常包为 `player/PiliVR-3D.apk`。诊断构建生成 `player/build/test.apk` 及带版本名的副本，最后一次构建决定 test.apk 的内容。无参数、`--da2 e4`、`--da2 a16` 均使用 448 E4 和 518 R1。旧构建入口仍可用 `--model stock`。日常与测试包使用同一包名和签名，不可并排安装。
 
 | 诊断包 | 使用的 context | 时序路径 |
 |---|---|---|
-| DA2-e4-stageB.apk | a16 | 基线 |
+| DA2-e4-stageB.apk | a16 | 448 E4 和 518 R1 |
 | DA2-mp-stageB.apk | mp | E3 性能对照 |
 | DA2-e7-stageB.apk | e6 | E7 加强滤波 |
-| DA2-e8-stageB.apk | a16 | E4 加 GPU 运动重投影 |
+| DA2-e8-stageB.apk | a16 | 默认模型加 GPU 运动重投影 |
 
 E4 的输入契约为 `image_rgb_u8`、NHWC、UFIXED_POINT_8、scale 1、offset 0，输出为 `depth_map`、FLOAT_32。通过上游输入类型分派和本地布局检查后，只执行一次 RGBA 到 RGB 的打包。首次使用默认 518×294，沿用有效的保存档位。
 

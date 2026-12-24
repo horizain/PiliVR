@@ -125,9 +125,13 @@ struct Zip {
         auto t=Clock::now();
 #ifdef PILI_DA2_VARIANT
         require((w==448 && h==252) || (w==518 && h==294), "Unsupported Stage A resolution");
-        const std::string graph="da2_"+std::to_string(w)+"_" PILI_DA2_VARIANT;
+        const std::string assetStem="da2_"+std::to_string(w)+"_" PILI_DA2_VARIANT;
+        std::string graph=assetStem;
+#ifdef PILI_DA2_R1
+        if(w==518)graph=pilivr_r1::graphName;
+#endif
         qnn=std::make_unique<pilivr_qnn::QnnDepth>(
-            assets,w,h,"qnn/"+graph+"_htp_v69.bin",graph,false,true);
+            assets,w,h,"qnn/"+assetStem+"_htp_v69.bin",graph,false,true);
         require(qnn->ok(),"Invalid DA2 context "+graph);
         usingQnn=isDa2=true;
 #else
@@ -268,11 +272,28 @@ struct Zip {
             }
         }
     }
+    // Check the same active-area luma grid as normalize before R1 consumes history.
+    bool lumaCutBeforeInfer(bool fullLuma) const {
+        const auto active=detectActiveFrameRGBA(rgba.data(),w,h);
+        int changed=0,sampled=0;
+        for(int y=active.y0;y<active.y1;++y){
+            const int begin=y*w+active.x0,end=y*w+active.x1;
+            for(int i=(begin+15)&~15;i<end;i+=16){
+                changed+=std::abs(luma709(&rgba[i*4])-lastLuma[fullLuma?i:i/16])>.14f;
+                ++sampled;
+            }
+        }
+        return sampled>0 && changed*10>sampled*3;
+    }
     bool infer(bool useMotionPrior=false,bool externalCut=false,bool skipCpuTemporal=false,
-               bool keepMotionHistory=false,bool inspect=false) {
+               bool keepMotionHistory=false,bool inspect=false,DepthCadenceInput frame={}) {
         const float* raw=nullptr;
         if(usingQnn){
-            raw=qnn->infer(rgba.data(),inspect);
+            if(qnn->recurrent()){
+                frame.sceneCut=frame.sceneCut||externalCut||!history||
+                    lumaCutBeforeInfer(keepMotionHistory||useMotionPrior);
+            }
+            raw=qnn->infer(rgba.data(),inspect,frame);
             if(!raw){
                 LOGE("QNN HTP inference failed transiently; falling back to flat depth");
                 flat();
@@ -291,7 +312,9 @@ struct Zip {
             raw=static_cast<const float*>(output.data);
         }
 #endif
-        return normalize(raw,useMotionPrior,externalCut,skipCpuTemporal,keepMotionHistory);
+        const bool cut=normalize(raw,useMotionPrior,externalCut,skipCpuTemporal,keepMotionHistory);
+        if(usingQnn && (!history || (cut && !frame.sceneCut)))qnn->resetState();
+        return cut;
     }
     bool normalize(const float* raw,bool useMotionPrior,bool externalCut,bool skipCpuTemporal,
                    bool keepMotionHistory){
@@ -489,14 +512,14 @@ struct Movie {
         Clock::time_point started{};
         double captureMs=0.;
         int rgbaToken=-1, motionToken[2]{-1,-1};
-        bool temporalCandidate=false, reproject=false;
+        bool temporalCandidate=false, reproject=false, pausedOrPreview=false;
         std::vector<uint16_t> motionForward, motionReverse;
         PendingCapture():motionForward(120*67*4),motionReverse(120*67*4){}
         void clear(){
             valid=false; rgbaReady=false; motionReady=false; zip=nullptr;
             sourceIndex=-1; timestamp=0; rgbaToken=-1;
             motionToken[0]=motionToken[1]=-1; motionTokenReady[0]=motionTokenReady[1]=false;
-            temporalCandidate=false; reproject=false;
+            temporalCandidate=false; reproject=false; pausedOrPreview=false;
         }
     } pending;
 
@@ -1396,7 +1419,7 @@ void main(){
         glViewport(0,0,zip.w,zip.h);glDrawArrays(GL_TRIANGLES,0,3);
     }
     bool queueCapture(Zip& zip,int sourceIndex,int64_t pts,const Clock::time_point& started,
-                      bool temporalCandidate){
+                      bool temporalCandidate,bool preview=false){
         if(pending.valid)return false;
         reduceSource(zip,rgb[sourceIndex]);
         const int rgba=rgbaReadback.issue(0,0,zip.w,zip.h,GL_RGBA,GL_UNSIGNED_BYTE,zip.rgba.size());
@@ -1405,6 +1428,7 @@ void main(){
         pending.valid=true;pending.zip=&zip;pending.sourceIndex=sourceIndex;
         pending.timestamp=pts;pending.started=started;pending.rgbaToken=rgba;
         pending.temporalCandidate=temporalCandidate;
+        pending.pausedOrPreview=preview||!app.playing.load();
         if(temporalCandidate){
             attach(fbo,motionMap[0]);
             pending.motionToken[0]=motionReadback.issue(0,0,120,67,GL_RGBA,GL_HALF_FLOAT,
@@ -1500,7 +1524,10 @@ void main(){
             }
         }
         const auto tNcnn=Clock::now();
-        const bool inferCut=zip.infer(useMotion,cut,gpuTemporal,interpolation,app.inspection!=0);
+        DepthCadenceInput frame;
+        frame.ptsNs=pending.timestamp;
+        frame.pausedOrPreview=pending.pausedOrPreview||!app.playing.load();
+        const bool inferCut=zip.infer(useMotion,cut,gpuTemporal,interpolation,app.inspection!=0,frame);
         if(inferCut) cut=true;
         ncnnMs=millis(tNcnn);
         motionMs=0;
@@ -1927,6 +1954,7 @@ void main(){
             int inspect=app.inspection;
             bool inspectionChanged=lastInspect!=inspect;
             lastInspect=inspect;
+            if((changed||reset) && z518 && z518->qnn)z518->qnn->resetState();
             if(reset||inspectionChanged){
                 htp={};htpIo=0;
                 htpNpu=htpWait=htpRpc=htpVtcm=htpP95=-1.f;
@@ -1963,6 +1991,7 @@ void main(){
                 propSlot=0; propagated=0;
             }
             if (ensureSourceTextures(app.sourceWidth.load(), app.sourceHeight.load(), W, stereoModeNow)) {
+                if(z518 && z518->qnn)z518->qnn->resetState();
                 if(pending.valid){
                     rgbaReadback.cancel(pending.rgbaToken);
                     motionReadback.cancel(pending.motionToken[0]);
@@ -2092,7 +2121,8 @@ void main(){
                     app.outputPeriodNs=interpolation?std::max<int64_t>(1,sourcePeriod/2):sourcePeriod;
                 }
                 previousIndex=pi;previousPts=ppts;havePrevious=true;
-                lastInferPts = ppts; lastInferMs = aiMs; consecutivePropagated = 0; hasAnchorDepth = true; hasPrevSmall = true;
+                lastInferPts = pzip.history ? ppts : 0; lastInferMs = aiMs; consecutivePropagated = 0;
+                hasAnchorDepth = pzip.history; hasPrevSmall = true;
                 if(inspectionChanged||reset)
                     LOGI("DEPTH rendered=%d view=%d source=%dx%d",strength!=0||inspect,inspect,pzip.w,pzip.h);
                 flushFps(interpolation);
@@ -2266,7 +2296,7 @@ void main(){
                 if(hasPrevSmall && !smallSwapped) std::swap(zip.small, zip.prevSmall);
                 lumaSeeded = true;
             }
-            if(!queueCapture(zip,cur,timestamp,started,interpolation&&pair)){
+            if(!queueCapture(zip,cur,timestamp,started,interpolation&&pair,preview)){
                 previousIndex=prevIndexBeforeQueue;
                 havePrevious=havePreviousBeforeQueue;
                 ++pboMiss;

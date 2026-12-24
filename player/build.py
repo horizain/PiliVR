@@ -1,4 +1,4 @@
-"""Reproducible local debug APK. DA2 E4 by default. Use --model for the legacy build."""
+"""Reproducible local debug APK. DA2 R1 Local 518 and E4 448 by default. Use --model for the legacy build."""
 import argparse
 import hashlib
 from pathlib import Path
@@ -28,7 +28,7 @@ APK=ROOT/"PiliVR-3D.apk"
 TEST=False
 RAW_ONLY=False
 TRIAL=None
-# E4 uses the original compiled graph names, including the a16 suffix.
+# Keep a16 asset names for both widths. Only the default 518 graph is recurrent.
 DA2="a16"
 E7=False
 E8=False
@@ -59,6 +59,7 @@ def native():
         *(["-DPILI_QNN_RAW_ONLY=1"] if RAW_ONLY else []),
         *(["-DPILI_DA2_E8=1"] if E8 else []),
         *(["-DPILI_DA2_E7=1"] if E7 else []),
+        *(["-DPILI_DA2_R1=1"] if DA2=="a16" and TRIAL not in E4_TILE_HASHES else []),
         *(['-DPILI_DA2_VARIANT="'+DA2+'"'] if DA2 else []),
         "-Wall","-Wextra","-Wno-missing-field-initializers","-fvisibility=hidden",
         "-fPIC","-shared","-static-libstdc++","-Wl,--exclude-libs,ALL",
@@ -203,7 +204,7 @@ if __name__=="__main__":
     variants=args.add_mutually_exclusive_group()
     variants.add_argument("--e4-trial",choices=["raw","shared",*E4_TILE_HASHES],
                           help="Isolated 30 fps demo with pinned E4 448 and selected 518 context")
-    variants.add_argument("--da2", choices=["e4","u8","mp","qat","a16","e5","e6","e7","e8"], help="Default E4 (a16) 448/518 QNN contexts (e7 uses E6 weights, e8 adds motion to E4)")
+    variants.add_argument("--da2", choices=["e4","u8","mp","qat","a16","e5","e6","e7","e8"], help="Default a16 contexts: E4 448 and R1 Local 518 (e7 uses E6 weights, e8 adds motion)")
     variants.add_argument("--model",choices=["stock","edge01","dance160","final_temporal"],help="Opt into the legacy model set")
     opts=args.parse_args()
     TRIAL=opts.e4_trial
