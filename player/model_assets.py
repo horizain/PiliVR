@@ -40,6 +40,7 @@ def validate_e4(z):
 
 SIZES={320:192,384:224,512:288}
 ROOTS={"edge01":BENCH/"experiments/edge01/assets","stock":BENCH/".cache",
+       "dance160": BENCH / ".cache",
        "final_temporal":BENCH/"experiments/pilivr_final_temporal_v1/assets"}
 WEIGHTS={
     "edge01":"2987bc2943f08e6c786eebbcf4c2ae675ffcbb25bba9474bf894e8f18abfa393",

@@ -35,12 +35,14 @@ def package(path=None):
     subprocess.run([BT/"zipalign.exe","-c","-P","16","4",path],check=True)
     with zipfile.ZipFile(path) as z:
         need(not z.testzip(),"corrupt ZIP entry")
+        legacy="assets/zip.bin" in z.namelist()
         for entry in ("assets/demo.mp4","assets/dusk-lake.png",
                       "lib/arm64-v8a/libpilivr.so","lib/arm64-v8a/libopenxr_loader.so",
-                      "lib/arm64-v8a/libncnn.so","lib/arm64-v8a/libvlc.so","classes.dex","AndroidManifest.xml"):
+                      "lib/arm64-v8a/libvlc.so","classes.dex","AndroidManifest.xml"):
             need(z.getinfo(entry).file_size>0,entry)
+        if legacy:
+            need(z.getinfo("lib/arm64-v8a/libncnn.so").file_size>0,"lib/arm64-v8a/libncnn.so")
         need(z.getinfo("assets/demo.mp4").compress_type==zipfile.ZIP_STORED,"asset must support openFd")
-        legacy="assets/zip.bin" in z.namelist()
         if legacy:
             need(len({z.read(f"assets/zip_{w}.param") for w in WIDTHS})==len(WIDTHS),"duplicate input graphs")
         else:
@@ -229,13 +231,20 @@ def current_traces(require90=False,full=False):
     need(tuple(map(int,size.groups()[2:]))==(w,w*9//16,w,w*5//12),"wrong layer dimensions")
     sky=re.search(r"LAKE format=(\d+) faces=(\d+) source=(\d+)x(\d+)",installed)
     need(sky and f"LAYERS count={int(sky[2])+2} film=0 ui=1 projection=1 panel=8" in installed,"no panorama with home")
-    boot=re.findall(r"ZipDepth (\d+x\d+) Vulkan ready (\d+) ms",installed)
-    need([s[0] for s in boot]==["320x192","384x224","512x288"],"missing depth models")
+    qnn=re.findall(r"ZipDepth (448x252|518x294) QNN-HTP-V69 ready (\d+) ms",installed)
+    if qnn:
+        need({s for s,_ in qnn}=={"448x252","518x294"},"missing depth models")
+        boot=qnn
+        widths=(448,518)
+    else:
+        boot=re.findall(r"ZipDepth (\d+x\d+) Vulkan ready (\d+) ms",installed)
+        need([s[0] for s in boot]==["320x192","384x224","512x288"],"missing depth models")
+        widths=tuple(WIDTHS)
     interp=re.findall(r"INTERPOLATE active=(\d+) requested=(\d+) capability=(\d+)",installed)
     need(interp and all(int(a)<=int(r) and int(a)<=int(c) for a,r,c in interp),"missing or inconsistent interpolation state")
     home=[float(n) for n in re.findall(r"XR focused=1 display=([\d.]+) newVideo=0.0 stereoViews=2 HUD=1 menu=1",installed)][1:11]
     need(home and any(abs(h-rate)<2 for h in home),"missing steady home observations")
-    records=[(s,e,w) for s in range(len(MOVIES)) for e in EYES for w in WIDTHS]
+    records=[(s,e,w) for s in range(len(MOVIES)) for e in EYES for w in widths]
     have=[(s,e,w) for s,e,w in records if (RESULTS/(sample_key(MOVIES[s],e,w)+".log")).exists()]
     if full:need(len(have)==len(records),"18 playback runs required")
     followup=login_followup()

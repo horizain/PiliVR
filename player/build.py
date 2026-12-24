@@ -64,9 +64,11 @@ def native():
         "-fPIC","-shared","-static-libstdc++","-Wl,--exclude-libs,ALL",
         "-ffunction-sections","-fdata-sections","-Wl,--gc-sections","-Wl,--no-undefined",
         "-Wl,-z,max-page-size=16384","-Wl,-soname,libpilivr.so",
-        "-I"+str(NCNN/"include/ncnn"),"-I"+str(QAIRT/"include/QNN"),"-L"+str(NCNN/"lib"),
+        *(["-I"+str(NCNN/"include/ncnn"),"-L"+str(NCNN/"lib")] if not DA2 else []),
+        "-I"+str(QAIRT/"include/QNN"),
         "-I"+str(XR/"prefab/modules/headers/include"),"-L"+str(XR/"jni/arm64-v8a"),
-        ROOT/"native/player.cpp","-lncnn","-lopenxr_loader","-landroid","-llog","-ldl","-lEGL","-lGLESv3","-ljnigraphics","-o",out)
+        ROOT/"native/player.cpp",*(["-lncnn"] if not DA2 else []),
+        "-lopenxr_loader","-landroid","-llog","-ldl","-lEGL","-lGLESv3","-ljnigraphics","-o",out)
     run(NDK/"llvm-strip.exe","--strip-unneeded",out)
     return out
 
@@ -155,7 +157,9 @@ def build(tmp):
             QAIRT/"lib/hexagon-v69/unsigned/libQnnHtpV69Skel.so",
             QAIRT/"lib/hexagon-v69/unsigned/libCalculator_skel.so",
         ]
-        for lib in [so,NCNN/"lib/libncnn.so",XR/"jni/arm64-v8a/libopenxr_loader.so",*sorted((VLC/"jni/arm64-v8a").glob("*.so")),*qnn_libs]:
+        libs=[so,*([NCNN/"lib/libncnn.so"] if not DA2 else []),XR/"jni/arm64-v8a/libopenxr_loader.so",
+              *sorted((VLC/"jni/arm64-v8a").glob("*.so")),*qnn_libs]
+        for lib in libs:
             z.write(lib,"lib/arm64-v8a/"+lib.name)
         if DA2:
             for w in (448,518):
@@ -185,8 +189,6 @@ def build(tmp):
                 z.write(qf,"assets/qnn/"+qf.name,zipfile.ZIP_STORED)
         z.write(demo(),"assets/demo.mp4",zipfile.ZIP_STORED)
         z.write(ROOT/"assets/dusk-lake.png","assets/dusk-lake.png",zipfile.ZIP_STORED)
-        for f in sorted((ROOT/"assets/samples").glob("*.jpg")):
-            z.write(f,"assets/samples/"+f.name,zipfile.ZIP_STORED)
         for f in (ROOT/"notices").glob("*.txt"):
             z.write(f,"assets/notices/"+f.name)
     sign(unsigned,tmp)

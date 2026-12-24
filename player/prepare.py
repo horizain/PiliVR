@@ -65,6 +65,10 @@ def fetch(item):
     if not target.is_file():
         temp = TOOLS / (name + ".tmp")
         subprocess.run(["curl.exe", "-fsSL", "--retry", "3", "--connect-timeout", "30", url, "-o", temp], check=True)
+        digest = hashlib.sha256(temp.read_bytes()).hexdigest()
+        if digest != sha:
+            temp.unlink(missing_ok=True)
+            raise ValueError("unexpected archive hash for " + name)
         temp.replace(target)
     with target.open("rb") as f:
         if hashlib.file_digest(f, "sha256").hexdigest() != sha:
