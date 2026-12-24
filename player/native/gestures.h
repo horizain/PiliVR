@@ -39,7 +39,7 @@ struct Gestures {
     void update(Input& ctrl,const XrPosef& origin,const Screen& screen,int kind,const std::vector<Target>& targets,
                 int testX=-1,int testY=-1,int testClick=0,
                 const std::vector<Target>& playlistTargets={},bool playlistOpen=false,bool dockOpen=true,
-                const std::vector<Target>& settingsTargets={},bool settingsOpen=false){
+                const std::vector<Target>& settingsTargets={},bool settingsOpen=false,bool curvedFilm=false){
         auto send=[&](int id,int x,int phase){
             ctrl.pointer(kind,id,x,phase);
         };
@@ -84,7 +84,8 @@ struct Gestures {
             if(isBrowseKind(kind)&&r.corner(BROWSE_ROWS))corner[i]=(r.x<768.f)==(r.y<BROWSE_ROWS*.5f)?4:3;
             if(kind==BAR||kind==HIDDEN){
                 auto& s=screenRays[i];
-                s.projectRect(film.pose(origin),h.pose.position,dir,{},PW,float(videoHeight(PW)),film.width);
+                if(curvedFilm)s.projectCylinder(film.pose(origin),film.width,film.distance,h.pose.position,dir,{},PW,float(videoHeight(PW)));
+                else s.projectRect(film.pose(origin),h.pose.position,dir,{},PW,float(videoHeight(PW)),film.width);
                 if(kind==BAR&&!r.hit.id&&s.corner(videoHeight(PW)))corner[i]=(s.x<768.f)==(s.y<videoHeight(PW)*.5f)?4:3;
                 if(corner[i]||(grab==i&&move.sx))r.end=s.end;
             }
@@ -136,7 +137,8 @@ struct Gestures {
                 auto& h=ctrl.hand[i];
                 if(!h.valid)continue;
                 const auto dir=rotate(h.pose.orientation,{0,0,-1});
-                filmR[i].projectRect(filmPlane,h.pose.position,dir,{},PW,float(videoHeight(PW)),film.width);
+                if(curvedFilm)filmR[i].projectCylinder(filmPlane,film.width,film.distance,h.pose.position,dir,{},PW,float(videoHeight(PW)));
+                else filmR[i].projectRect(filmPlane,h.pose.position,dir,{},PW,float(videoHeight(PW)),film.width);
                 filmR[i].press=h.press;filmR[i].held=h.held;
                 if(dkOpen)dockR[i].projectRect(dPlane,h.pose.position,dir,targets,PW,float(PH),film.width);
                 if(plOpen)plR[i].projectRect(plPlane,h.pose.position,dir,playlistTargets,float(PLAYLIST_W),float(PLAYLIST_H),plW);

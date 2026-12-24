@@ -1,16 +1,118 @@
 #pragma once
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <string>
+#include <vector>
+
+#ifdef PILI_REFRESH_POLICY_ONLY
+using Clock = std::chrono::steady_clock;
+#else
 #include "common.h"
+#endif
 
 // Use only the modes advertised to this particular OpenXR session. A request
 // is asynchronous, so verify it against the current mode and frame periods.
 struct Refresh {
+#ifndef PILI_REFRESH_POLICY_ONLY
     PFN_xrEnumerateDisplayRefreshRatesFB enumerate=nullptr;
     PFN_xrGetDisplayRefreshRateFB get=nullptr;
     PFN_xrRequestDisplayRefreshRateFB request=nullptr;
+#endif
+    std::vector<float> supported;
     float preferred=0,actual=0;
+    float candidate=0;
     bool pending=false,available=false;
     int attempts=0;
-    Clock::time_point next{};
+    Clock::time_point next{},candidateSince{};
+
+    static float findNear(float target,const std::vector<float>& rates){
+        for(float r:rates)if(std::abs(r-target)<=0.35f)return r;
+        return 0.f;
+    }
+    static float highestSupported(const std::vector<float>& rates){
+        float best=0.f;
+        for(float r:rates)if(r>best)best=r;
+        return best;
+    }
+    static float highestAtLeast(float minRate,const std::vector<float>& rates){
+        float best=0.f;
+        for(float r:rates)if(r>=minRate&&r>best)best=r;
+        return best;
+    }
+    static float bestMultiple(float effFps,const std::vector<float>& rates){
+        float bestRate=0.f,bestErr=1e9f;
+        if(std::isfinite(effFps)&&effFps>1.f){
+            for(float r:rates){
+                if(r<70.f)continue;
+                float ratio=r/effFps;
+                float err=std::abs(ratio-std::round(ratio));
+                if(bestRate<=0.f||err<bestErr-1e-4f||(std::abs(err-bestErr)<=1e-4f&&r>bestRate)){
+                    bestRate=r;bestErr=err;
+                }
+            }
+        }
+        if(bestRate>0.f)return bestRate;
+        float ninety=findNear(90.f,rates);
+        return ninety>0.f?ninety:highestSupported(rates);
+    }
+    static float firstSupported(std::initializer_list<float> targets,const std::vector<float>& rates){
+        for(float t:targets){float r=findNear(t,rates);if(r>0.f)return r;}
+        return 0.f;
+    }
+    static float selectTargetRate(float videoFps,bool activePlayback,bool interpolating,const std::vector<float>& supported){
+        if(supported.empty())return 0.f;
+        if(!activePlayback||!std::isfinite(videoFps)||videoFps<=1.f){
+            float r=findNear(90.f,supported);
+            return r>0.f?r:highestSupported(supported);
+        }
+        float effFps=interpolating?videoFps*2.f:videoFps;
+        float r=0.f;
+        if(effFps>=23.f&&effFps<=24.5f){
+            r=firstSupported({72.f,120.f,90.f},supported);
+        }else if(effFps>=46.5f&&effFps<=49.5f){
+            r=firstSupported({96.f,72.f,90.f},supported);
+        }else if(effFps>24.5f&&effFps<=25.6f){
+            r=firstSupported({100.f,75.f,90.f},supported);
+        }else if(effFps>49.5f&&effFps<=51.f){
+            r=firstSupported({100.f,90.f},supported);
+        }else if(effFps>=29.f&&effFps<=31.f){
+            r=firstSupported({90.f,120.f},supported);
+            if(r<=0.f)r=highestAtLeast(72.f,supported);
+        }else if(effFps>=58.f&&effFps<=61.5f){
+            r=firstSupported({120.f,90.f},supported);
+            if(r<=0.f)r=highestSupported(supported);
+        }
+        return r>0.f?r:bestMultiple(effFps,supported);
+    }
+
+    // Returns true when preferred changed. Debounces cadence switches unless no
+    // rate has been selected yet (initial selection or after modes/resume).
+    bool updateTarget(float videoFps,bool activePlayback,bool interpolating,Clock::time_point now){
+        const float desired=selectTargetRate(videoFps,activePlayback,interpolating,supported);
+        if(desired<=0.f)return false;
+        if(preferred<=0.f){
+            preferred=desired;candidate=0.f;
+            attempts=0;pending=true;
+            return true;
+        }
+        if(std::abs(desired-preferred)<=0.25f){
+            candidate=0.f;
+            return false;
+        }
+        if(std::abs(desired-candidate)>0.25f){
+            candidate=desired;candidateSince=now;
+            return false;
+        }
+        if(now-candidateSince>=std::chrono::milliseconds(1200)){
+            preferred=desired;candidate=0.f;
+            attempts=0;pending=true;
+            return true;
+        }
+        return false;
+    }
+
+#ifndef PILI_REFRESH_POLICY_ONLY
     void init(XrInstance instance,XrSession session,bool enabled){
         if(!enabled){LOGI("RATE XR_FB_display_refresh_rate unavailable");return;}
         auto load=[&](const char* name,auto& fn){
@@ -24,24 +126,29 @@ struct Refresh {
         modes(session);
     }
     void modes(XrSession session){
-        preferred=0;
+        preferred=0;candidate=0;supported.clear();
         uint32_t n=0;
         if(XR_FAILED(enumerate(session,0,&n,nullptr))||!n)return;
         std::vector<float> rates(n);
         if(XR_FAILED(enumerate(session,n,&n,rates.data())))return;
+        rates.resize(n);
+        supported=rates;
         std::string list;
-        for(auto rate:rates){
+        for(float rate:supported){
             char str[24];snprintf(str,sizeof(str)," %.2f",rate);list+=str;
-            if(std::abs(90.f-rate)<.25f)preferred=rate;
         }
-        LOGI("RATE supported=%s target=%.2f",list.c_str(),preferred);
+        LOGI("RATE supported=%s",list.c_str());
     }
-    void resume(XrSession session){if(available)modes(session);pending=true;attempts=0;next={};}
+    void setContentCadence(float videoFps,bool activePlayback,bool interpolating){
+        updateTarget(videoFps,activePlayback,interpolating,Clock::now());
+    }
+    void resume(XrSession session){if(available)modes(session);preferred=0;candidate=0;pending=true;attempts=0;next={};}
     void changed(const XrEventDataDisplayRefreshRateChangedFB& e){
         LOGI("RATE event from=%.2f to=%.2f",e.fromDisplayRefreshRate,e.toDisplayRefreshRate);
         pending=true;next={};
     }
-    void tick(XrSession session,XrDuration period,bool focused){
+    void tick(XrSession session,XrDuration period,bool focused,float videoFps=0.f,bool activePlayback=false,bool interpolating=false){
+        setContentCadence(videoFps,activePlayback,interpolating);
         if(!pending&&Clock::now()<next)return;
         pending=false;
         float hz=0;
@@ -55,6 +162,7 @@ struct Refresh {
             XrResult code=request(session,preferred);++attempts;
             LOGI("RATE request=%.2f result=%d attempt=%d",preferred,code,attempts);
         }
-        next=Clock::now()+(retry?700ms:2000ms);
+        next=Clock::now()+(retry?std::chrono::milliseconds(700):std::chrono::milliseconds(2000));
     }
+#endif
 };

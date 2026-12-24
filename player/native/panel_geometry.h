@@ -1,5 +1,6 @@
 #pragma once
 #include <openxr/openxr.h>
+#include "immersive_geometry.h"
 #include <vector>
 #include <algorithm>
 #include <cmath>
@@ -172,6 +173,26 @@ struct Ray {
         if(!inside)return;
         for(auto& r:targets){
             if(x>=r.left && x<r.right && y>=r.top && y<r.bottom){hit=r;return;}
+        }
+    }
+    void projectCylinder(const XrPosef& filmPose,float width,float distance,XrVector3f from,XrVector3f dir,
+                         const std::vector<Target>& targets,float logicalW,float logicalH){
+        const float aspect=logicalH>0.f?logicalW/logicalH:(16.f/9.f);
+        const CurvedScreenSpec spec=computeCurvedScreen(width,distance,aspect);
+        const XrVector3f cylCenter=add(filmPose.position,rotate(filmPose.orientation,{0.f,0.f,spec.centerOffsetZ}));
+        const auto inv=inverse(filmPose.orientation);
+        const auto p=rotate(inv,add(from,mul(cylCenter,-1)));
+        const auto d=rotate(inv,dir);
+        const CylinderHit ch=intersectCylinderRay(p.x,p.y,p.z,d.x,d.y,d.z,spec,10.f);
+        if(!ch.hit)return;
+        start=from;end=add(from,mul(dir,std::min(ch.t,10.f)));
+        visible=true;
+        x=ch.u*logicalW;
+        y=ch.v*logicalH;
+        inside=ch.inside&&x>=0.f&&x<logicalW&&y>=0.f&&y<logicalH;
+        if(!inside)return;
+        for(auto& r:targets){
+            if(x>=r.left&&x<r.right&&y>=r.top&&y<r.bottom){hit=r;return;}
         }
     }
     void project(const XrPosef& plane,XrVector3f from,XrVector3f dir,const std::vector<Target>& targets,int kind,float width=0){

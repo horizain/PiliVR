@@ -49,6 +49,9 @@ struct Theater {
     int drawnEdgeMode=-1;
     float drawnFadeStrength=-1.f;
     bool geometryChanged=true;
+    bool cylinderSupported=false,lastCurvedFilm=false;
+    HeadParallaxState parallaxState{};
+    Clock::time_point lastParallaxAt=Clock::now();
     XrPosef origin{{0,0,0,1},{0,0,0}};
     Clock::time_point stats=Clock::now();
     int submitted=0,changes=0;
@@ -80,7 +83,8 @@ struct Theater {
         bool rateControl=enable(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
         int skyType=enable(XR_KHR_COMPOSITION_LAYER_EQUIRECT2_EXTENSION_NAME)?2:
             enable(XR_KHR_COMPOSITION_LAYER_EQUIRECT_EXTENSION_NAME)?1:0;
-        LOGI("Extensions=%u bd=%d ultra=%d",n,bd,ultra);
+        cylinderSupported = enable(XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME);
+        LOGI("Extensions=%u bd=%d ultra=%d cylinder=%d",n,bd,ultra,cylinderSupported);
         XrInstanceCreateInfoAndroidKHR android{XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR};
         android.applicationVM=app.vm;android.applicationActivity=app.activity;
         XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO};
@@ -668,10 +672,27 @@ void main(){
         };
         const bool panel=show&&r.hudVersion!=0;
         const bool dockOpen=theaterMode&&panel&&dockVisible;
+        const float dtSec=float(millis(lastParallaxAt))*0.001f;
+        lastParallaxAt=Clock::now();
+        const bool parallaxOn=app.headParallax.load()&&anchored&&(state.viewStateFlags&XR_VIEW_STATE_POSITION_VALID_BIT);
+        if(parallaxOn){
+            const XrVector3f headPos=mul(add(views[0].pose.position,views[1].pose.position),0.5f);
+            const XrVector3f rel=rotate(inverse(origin.orientation),add(headPos,mul(origin.position,-1)));
+            constexpr float kBaseShifts[]={0.f,.020f,.030f,.040f};
+            const float baseOff=kBaseShifts[std::clamp(app.strength.load(),0,3)]*
+                (std::clamp(app.baseline.load(),8000,12500)*0.0001f)*(std::clamp(app.spaceDepth.load(),75,135)*0.01f);
+            parallaxState=updateHeadParallax(rel.x,rel.y,pointing.film.distance,baseOff,dtSec,true,parallaxState);
+        }else{
+            parallaxState={0.f,0.f};
+        }
+        app.headParallaxX.store(parallaxState.x);
+        app.headParallaxY.store(parallaxState.y);
+        const bool curvedFilmNow=cylinderSupported&&app.curvedScreen.load();
+        if(curvedFilmNow!=lastCurvedFilm){lastCurvedFilm=curvedFilmNow;geometryChanged=true;}
         const std::vector<Target> noPlaylistTargets;
         pointing.update(*controls,origin,screen,panelKind,targets,testX,testY,testClick,
                         plOpen?playlistTargets:noPlaylistTargets,plOpen,dockOpen,
-                        setOpen?settingsTargets:noPlaylistTargets,setOpen);
+                        setOpen?settingsTargets:noPlaylistTargets,setOpen,curvedFilmNow);
         const bool pointers=(panel||theaterMode)&&(pointing.rays[0].visible||pointing.rays[1].visible);
         const int curEdge=app.edgeMode.load();
         const float curFade=app.fadeStrength.load();
@@ -684,6 +705,10 @@ void main(){
         }
         if(film){
             auto pose=pointing.film.pose(origin);
+            auto submitFilm=[&](int eyeIdx){
+                if(curvedFilmNow)layers.cylinder(local,r.film[eyeIdx],pose,pointing.film.width,pointing.film.distance,visibility(eyeIdx),filmAlpha);
+                else layers.quad(local,r.film[eyeIdx],pose,pointing.film.width,visibility(eyeIdx),filmAlpha);
+            };
             if(slot>=0){
                 Frame& cur=app.frames[slot];
                 Frame snap{};
@@ -702,8 +727,7 @@ void main(){
                     if(snap.stream!=activeStream||r.filmStream!=activeStream){
                         r.filmId=0;r.filmStream=0;
                     }else if(r.filmId!=0&&room(2)){
-                        for(int i=0;i<2;i++)
-                            layers.quad(local,r.film[i],pose,pointing.film.width,visibility(i),filmAlpha);
+                        for(int i=0;i<2;i++)submitFilm(i);
                     }
                 }else{
                     bool filmUpdated=false;
@@ -712,7 +736,7 @@ void main(){
                             updateFilm(snap,i,sample);
                             filmUpdated=true;
                         }
-                        if(room(2))layers.quad(local,r.film[i],pose,pointing.film.width,visibility(i),filmAlpha);
+                        if(room(2))submitFilm(i);
                     }
                     if(filmUpdated){
                         r.filmId=snap.id;r.filmStream=snap.stream;
@@ -728,8 +752,7 @@ void main(){
                     }
                 }
             }else if(r.filmId!=0&&r.filmStream==activeStream&&room(2)){
-                for(int i=0;i<2;i++)
-                    layers.quad(local,r.film[i],pose,pointing.film.width,visibility(i),filmAlpha);
+                for(int i=0;i<2;i++)submitFilm(i);
             }
         }
         if(panel&&theaterMode){
@@ -851,7 +874,8 @@ void main(){
             configure();
             XrFrameWaitInfo wi{XR_TYPE_FRAME_WAIT_INFO}; XrFrameState state{XR_TYPE_FRAME_STATE};
             XR(xrWaitFrame(session,&wi,&state));
-            refresh.tick(session,state.predictedDisplayPeriod,focused);
+            const bool videoPlaying = app.playing.load() && app.stream.load() != 0 && !isBrowseKind(panelKind) && panelKind != CALIBRATION;
+            refresh.tick(session,state.predictedDisplayPeriod,focused, app.trackFps.load(), videoPlaying, app.interpActive.load());
             XrFrameBeginInfo bi{XR_TYPE_FRAME_BEGIN_INFO};XR(xrBeginFrame(session,&bi));
             if(focused)controls->poll(local,state.predictedDisplayTime,panelKind);
             LayerList layers;

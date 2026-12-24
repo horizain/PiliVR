@@ -241,8 +241,71 @@ static void multiQuadGeometry(){
     }
     std::cout<<"PASS multi-quad WindowSpec, equal-height playlist/dock placement, arbitrary-aspect ray projection\n";
 }
+static void curvedFilmProjection(){
+    const WindowPlacement film{0,0,3.1f,5.2f};
+    const XrPosef origin{{0,0,0,1},{0,0,0}};
+    const XrPosef filmPose=film.pose(origin);
+    const float logicalH=float(videoHeight(PW));
+    const CurvedScreenSpec spec=computeCurvedScreen(film.width,film.distance,float(PW)/logicalH);
+
+    Ray centerRay;
+    centerRay.projectCylinder(filmPose,film.width,film.distance,{0,0,0},{0,0,-1},{},PW,logicalH);
+    assert(centerRay.visible&&centerRay.inside);
+    assert(std::abs(centerRay.x-PW*.5f)<1e-3f&&std::abs(centerRay.y-logicalH*.5f)<1e-3f);
+
+    for(float fraction:{-.8f,-.4f,.35f,.85f}){
+        const float theta=fraction*spec.centralAngle*.5f;
+        const XrVector3f onArc{spec.radius*std::sin(theta),0.f,-film.distance+spec.radius*(1.f-std::cos(theta))};
+        const XrVector3f from{0,.05f,.2f};
+        auto d=add(onArc,mul(from,-1.f));
+        const float len=std::sqrt(d.x*d.x+d.y*d.y+d.z*d.z);
+        Ray r;r.projectCylinder(filmPose,film.width,film.distance,from,mul(d,1.f/len),{},PW,logicalH);
+        const float expectedX=(.5f+theta/spec.centralAngle)*PW;
+        assert(r.visible&&r.inside);
+        assert(std::abs(r.x-expectedX)<.05f&&std::abs(r.y-logicalH*.5f)<.05f);
+        Ray flat;flat.projectRect(filmPose,from,mul(d,1.f/len),{},PW,logicalH,film.width);
+        assert(flat.visible&&std::abs(flat.x-r.x)>1.f);
+        ++rays;
+    }
+
+    for(float outside:{-1.3f,1.3f}){
+        const float theta=outside*spec.centralAngle*.5f;
+        const XrVector3f onArc{spec.radius*std::sin(theta),0.f,-film.distance+spec.radius*(1.f-std::cos(theta))};
+        Ray r;r.projectCylinder(filmPose,film.width,film.distance,{0,0,0},mul(onArc,1.f/std::sqrt(onArc.x*onArc.x+onArc.z*onArc.z)),{},PW,logicalH);
+        assert(r.visible&&!r.inside);
+        ++rays;
+    }
+    Ray back;back.projectCylinder(filmPose,film.width,film.distance,{0,0,0},{0,0,1},{},PW,logicalH);
+    assert(!back.visible&&!back.inside);
+
+    auto aimDir=[](float yaw){
+        return XrQuaternionf{0,std::sin(yaw*.5f),0,std::cos(yaw*.5f)};
+    };
+    Replay curved;curved.g.film=film;curved.hand[0].valid=true;curved.hand[0].pose={{0,0,0,1},{0,0,0}};
+    curved.g.update(curved,origin,curved.screen,THEATER_SINGLE,{},-1,-1,0,{},false,false,{},false,true);
+    assert(curved.g.rays[0].visible&&curved.g.rays[0].inside);
+    assert(std::abs(curved.g.rays[0].x-PW*.5f)<.5f);
+    assert(std::abs(curved.g.rays[0].y-logicalH*.5f)<.5f);
+    curved.hand[0].pose.orientation=aimDir(.35f);
+    curved.g.update(curved,origin,curved.screen,THEATER_SINGLE,{},-1,-1,0,{},false,false,{},false,true);
+    assert(curved.g.rays[0].visible&&curved.g.rays[0].inside&&curved.g.rays[0].x<PW*.5f);
+    curved.hand[0].pose.orientation=aimDir(-1.4f);
+    curved.g.update(curved,origin,curved.screen,THEATER_SINGLE,{},-1,-1,0,{},false,false,{},false,true);
+    assert(!curved.g.rays[0].inside);
+
+    Replay flatR;flatR.g.film=film;flatR.hand[0].valid=true;flatR.hand[0].pose={{0,0,0,1},{0,0,0}};
+    flatR.g.update(flatR,origin,flatR.screen,THEATER_SINGLE,{},-1,-1,0,{},false,false,{},false,false);
+    assert(flatR.g.rays[0].visible&&std::abs(flatR.g.rays[0].x-PW*.5f)<1e-3f);
+
+    for(int kind:{BAR,HIDDEN}){
+        Replay barR;barR.g.film=film;barR.hand[1].valid=true;barR.hand[1].pose={{0,0,0,1},{0,0,0}};
+        barR.g.update(barR,origin,barR.screen,kind,{},-1,-1,0,{},false,false,{},false,true);
+        assert(barR.actions.empty());
+    }
+    std::cout<<"PASS curved film cylinder ray projection, arc offsets, outside-arc miss, curved Gestures update\n";
+}
 int main(int argc,char** argv){
-    manipulate();warp();stereoSurface();replay();multiQuadGeometry();
+    manipulate();warp();stereoSurface();replay();multiQuadGeometry();curvedFilmProjection();
     std::ifstream input(argc>1?argv[1]:"build/targets-v050.txt");
     if(!input&&argc==1)input.open("player/build/targets-v050.txt");
     assert(input.good());

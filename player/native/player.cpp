@@ -203,6 +203,10 @@ JNI_FN(inspectDepth)(JNIEnv* env,jobject self,jint presentation){
 JNI_FN(movie)(JNIEnv* env,jobject self,jint stream,jfloat aspect,jboolean reset){
     if(auto app=get(env,self)){
         if(stream!=app->stream.load())app->trackFps=0.f;
+        if(stream==0||stream!=app->stream.load()){
+            app->sourceWidth=1920;
+            app->sourceHeight=1080;
+        }
         app->aspect=(aspect>.05f&&aspect<20.f?aspect:16.f/9);
         if(reset||stream!=app->stream.load()){
             app->subtitleResetSerial=app->subtitleSerial.load();
@@ -216,6 +220,14 @@ JNI_FN(movie)(JNIEnv* env,jobject self,jint stream,jfloat aspect,jboolean reset)
 JNI_FN(trackRate)(JNIEnv* env,jobject self,jint stream,jfloat fps){
     if(auto app=get(env,self);app && app->stream.load()==stream)
         app->trackFps=fps>0.f && fps<1000.f?fps:0.f;
+}
+JNI_FN(sourceSize)(JNIEnv* env,jobject self,jint stream,jint width,jint height){
+    if(auto app=get(env,self); app && (stream==0 || app->stream.load()==stream)){
+        const int w=(width>=64&&width<=8192)?int(width):1920;
+        const int h=(height>=64&&height<=8192)?int(height):1080;
+        const bool changed=(app->sourceWidth.exchange(w)!=w)|(app->sourceHeight.exchange(h)!=h);
+        if(changed)app->refresh();
+    }
 }
 JNI_FN(stereoVideo)(JNIEnv* env,jobject self,jboolean enabled){
     if(auto app=get(env,self)){
@@ -293,6 +305,16 @@ JNI_FN(edgeStyle)(JNIEnv* env,jobject self,jint mode,jfloat strength){
     if(auto app=get(env,self)){
         app->edgeMode=mode==0?0:1;
         app->fadeStrength=std::isfinite(strength)?std::clamp(strength,0.f,1.f):.16f;
+        app->refresh();
+    }
+}
+JNI_FN(immersiveConfig)(JNIEnv* env,jobject self,jboolean curvedScreen,jboolean headParallax,jboolean decoupledDepth){
+    if(auto app=get(env,self)){
+        app->curvedScreen=curvedScreen;
+        app->headParallax=headParallax;
+        app->decoupledDepth=decoupledDepth;
+        if(!headParallax){ app->headParallaxX=0.f; app->headParallaxY=0.f; }
+        LOGI("IMMERSIVE curved=%d parallax=%d decoupled=%d",curvedScreen?1:0,headParallax?1:0,decoupledDepth?1:0);
         app->refresh();
     }
 }

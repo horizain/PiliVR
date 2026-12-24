@@ -1,5 +1,6 @@
 #pragma once
 #include "common.h"
+#include "immersive_geometry.h"
 
 // An OpenXR sub-image keeps referring to the most recently released image.
 // Reuse static quads across head poses instead of copying them at the HMD rate.
@@ -170,6 +171,8 @@ struct LayerList {
     XrCompositionLayerProjectionView views[2]{};
     XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     XrCompositionLayerQuad quads[12]{};
+    XrCompositionLayerCylinderKHR cylinders[4]{};
+    uint32_t cylinderCount=0;
     const XrCompositionLayerBaseHeader* headers[13]{};
     uint32_t count=0;
     void quad(XrSpace local,const Swap& sw,const XrPosef& pose,float width,XrEyeVisibility eye,bool alpha){
@@ -180,6 +183,23 @@ struct LayerList {
         if(alpha)q.layerFlags=XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
         q.subImage=sw.image();q.pose=pose;q.size={width,width*sw.h/sw.w};
         headers[count++]=reinterpret_cast<const XrCompositionLayerBaseHeader*>(&q);
+    }
+    void cylinder(XrSpace local,const Swap& sw,const XrPosef& filmPose,float width,float distance,XrEyeVisibility eye,bool alpha){
+        require(count<12&&cylinderCount<4&&sw.valid,"invalid cylinder submission");
+        const float aspect=sw.h>0?float(sw.w)/float(sw.h):(16.f/9.f);
+        const CurvedScreenSpec spec=computeCurvedScreen(width,distance,aspect);
+        auto& c=cylinders[cylinderCount++];
+        c={XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR};
+        c.space=local;
+        c.eyeVisibility=eye;
+        if(alpha)c.layerFlags=XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+        c.subImage=sw.image();
+        c.pose.orientation=filmPose.orientation;
+        c.pose.position=add(filmPose.position,rotate(filmPose.orientation,{0.f,0.f,spec.centerOffsetZ}));
+        c.radius=spec.radius;
+        c.centralAngle=spec.centralAngle;
+        c.aspectRatio=spec.aspectRatio;
+        headers[count++]=reinterpret_cast<const XrCompositionLayerBaseHeader*>(&c);
     }
     void pointers(XrSpace local){
         projection.layerFlags=XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
