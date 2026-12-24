@@ -3,10 +3,24 @@ package dev.pilivr.zipplayer
 import dev.pilivr.zipplayer.Route.*
 import java.util.Locale
 
-data class Options(val depth: Int = 384, val level: Int = 2, val eye: Int = 2400, val width: Int = 52,
+data class Options(val depth: Int = 518, val level: Int = 2, val eye: Int = 2400, val width: Int = 52,
                    val distance: Int = 31, val hz: Int = 0, val baseline: Int = 0, val current: String = "",
-                   val audio: Boolean = false, val interpolate: Boolean = false, val spaceDepth: Int = 100)
-enum class Action { PICK, PICK_FOLDER, KEYBOARD, DISPLAY, IPD, QUALITY, LEVEL, CENTER, RESUME, AUDIO, RESTART, EXIT, CLEAR_HISTORY, INTERPOLATE, SPACE_DEPTH }
+                   val audio: Boolean = false, val interpolate: Boolean = false, val spaceDepth: Int = 100,
+                   val edgeMode: EdgeMode = EdgeMode.FADE, val fadeStrength: Float = 0.16f,
+                   val stereoFormat: Int = 0, val audioOffsetMs: Int = 0, val dualPane: Boolean = false,
+                   val playlistOpen: Boolean = true, val dockVisible: Boolean = true,
+                   val settingsOpen: Boolean = false,
+                   val playbackRate: Float = 1.0f, val autoNext: Boolean = true,
+                   val danmakuEnabled: Boolean = true, val danmakuArea: Float = 0.50f,
+                   val danmakuFontScale: Float = 1.0f, val danmakuAlpha: Float = 0.85f,
+                   val danmakuSpeed: Float = 1.0f,
+                   val systemIpdTenths: Int = 640, val convBias: Int = 0)
+enum class Action {
+    PICK, PICK_FOLDER, KEYBOARD, DISPLAY, IPD, QUALITY, LEVEL, CENTER, RESUME, AUDIO, RESTART, EXIT, CLEAR_HISTORY, INTERPOLATE, SPACE_DEPTH,
+    EDGE_MODE, FADE_STRENGTH, STEREO_FORMAT, AUDIO_OFFSET, TOGGLE_DUAL, TOGGLE_PLAYLIST, TOGGLE_DOCK,
+    FOCUS_MODE, RESCAN_FOLDERS, REMOVE_FOLDER, TOGGLE_SETTINGS,
+    PLAYBACK_RATE, AUTO_NEXT, DANMAKU_CONFIG, IPD_PRESET, CONV_BIAS, IPD_SYSTEM
+}
 
 interface PortalHost {
     fun refreshImages() {}
@@ -15,11 +29,14 @@ interface PortalHost {
     fun redraw()
     fun options(): Options
     fun files(): List<Video>
+    fun localFolders(): List<LocalFolder> = emptyList()
     fun act(action: Action, value: Int = 0)
     fun start(item: Video, tracks: Tracks?, stereo: Boolean, startMs: Long)
     fun background(task: () -> Unit)
     fun later(ms: Long, task: () -> Unit)
 }
+
+private val fourColumnRoutes = setOf(HOME, LIVE, PARTITION, POPULAR, RESULTS, RELATED, FOLLOW, LATER, HISTORY, SAVED, CLOUD_HISTORY, CLOUD_LATER, FAVORITES)
 
 /** A page remains live while a detail page is on top, preserving results, selection and scroll position. */
 class Page(val route: Route, var query: String = "", var seed: Video? = null) {
@@ -30,15 +47,15 @@ class Page(val route: Route, var query: String = "", var seed: Video? = null) {
     // -1 preserves the explicit next/previous page view until manual scrolling.
     var scrollY=-1
     var introLines=0
-    val columns get()=when(route){LOCAL,COMMENTS,INTRO->1;PARTS,FOLDERS->2;else->3}
-    val pitch get()=when(route){LOCAL->150;COMMENTS->207;INTRO->48;PARTS->153;FOLDERS->152;HOME->308;else->318}
-    val top get()=when(route){HOME->155;INTRO->240;else->207}
-    val bottom get()=if(route==INTRO)1080 else 1130
+    private val folderGrid get()=route==LOCAL && localTab==1 && selectedFolderId.isEmpty()
+    val columns get()=if(folderGrid)2 else when(route){LOCAL,COMMENTS,INTRO->1;PARTS,FOLDERS->2;in fourColumnRoutes->4;else->3}
+    val pitch get()=if(folderGrid)148 else when(route){LOCAL->148;COMMENTS->204;INTRO->48;PARTS->148;FOLDERS->148;in fourColumnRoutes->318;else->312}
+    val top get()=when(route){HOME->104;INTRO->236;PARTITION->304;LIVE->272;POPULAR->204;else->204}
+    val bottom get()=if(route==INTRO)1264 else 1308
     fun limit(total:Int):Int {
         val rows=(total+columns-1)/columns
         return when(route){
-            HOME->((rows-1)*pitch).coerceAtLeast(0)
-            INTRO->((rows-11)*pitch).coerceAtLeast(0)
+            INTRO->((rows-14)*pitch).coerceAtLeast(0)
             else->((rows-step/columns)*pitch).coerceAtLeast(0)
         }
     }
@@ -61,6 +78,15 @@ class Page(val route: Route, var query: String = "", var seed: Video? = null) {
     var waiting = false
     var request = 0
     var focus = ""
+    var localTab: Int = 0
+    var selectedFolderId: String = ""
+    var regionId: Int = 1
+    var regionRanking: Boolean = false
+    var popularMode: Int = 0
+    var liveTab: Int = 0
+    var liveAreaId: Int = 0
+    var liked: Boolean = false
+    var refreshSeq: Int = 0
     var suggestions = emptyList<String>()
     var replies = listOf<Reply>()
     var folders = listOf<Group>()
@@ -68,19 +94,18 @@ class Page(val route: Route, var query: String = "", var seed: Video? = null) {
     var qr: QR? = null
     var status: LoginStatus? = null
     var dialog = ""
-    val step get() = when (route) {
-        // The browse layer is 1536x1152. Two 3-column rows fit below the
-        // hero, so keep both rows in the first home page instead of leaving
-        // the lower half of the window unused.
-        HOME -> 6
-        PARTS, FOLDERS -> 8
-        COMMENTS -> 3
-        LOCAL -> 4
+    val step get() = when {
+        folderGrid -> 14
+        route == LOCAL -> 7
+        route in fourColumnRoutes -> 12
+        route == PARTS || route == FOLDERS -> 8
+        route == COMMENTS -> 4
+        route == INTRO -> 14
         else -> 6
     }
     fun selected(): Video? {
         val info = meta ?: return seed
-        val p = info.parts.getOrNull(part) ?: return info.video
+        val p = info.parts.getOrNull(part) ?: return seed ?: info.video
         return info.video.copy(part=p.index,cid=p.cid,duration=p.seconds,
             subtitle=if(info.parts.size>1) p.label else "",
             position=if (p.cid==seed?.cid) seed?.position ?: 0L else 0L)
@@ -109,8 +134,32 @@ class Portal(val host: PortalHost, val api: Catalogue, val shelf: Shelf) {
         private set
     private var serial = 0
 
+    val scrollMemory = ScrollMemory()
+    var theater: TheaterState = TheaterState()
+    private var theaterPendingRollback = false
+
+    private fun routeKey(p: Page = page) = when (p.route) {
+        LOCAL -> "route:LOCAL:${p.query}:${p.localTab}:${p.selectedFolderId}"
+        PARTITION -> "route:PARTITION:${p.regionId}:${p.regionRanking}"
+        LIVE -> "route:LIVE:${p.liveTab}:${p.liveAreaId}"
+        POPULAR -> "route:POPULAR:${p.popularMode}"
+        else -> "route:${p.route.name}:${p.query}"
+    }
+    private fun saveScroll(p: Page = page) {
+        scrollMemory.save(routeKey(p), ScrollAnchor(p.scrollY, p.focus, p.number))
+    }
+    private fun restoreScroll(p: Page = page) {
+        val anchor = scrollMemory.get(routeKey(p)) ?: return
+        p.number = anchor.rowOffset.coerceAtLeast(0)
+        if (anchor.scrollY >= 0) {
+            val total = if (p.route == INTRO) p.introLines else total(p)
+            p.scrollY = anchor.scrollY.coerceIn(0, p.limit(total).coerceAtLeast(0))
+        } else {
+            p.scrollY = -1
+        }
+    }
     private fun render() {
-        if (active && !destroyed) host.redraw()
+        if ((active || theater.active) && !destroyed) host.redraw()
     }
     private fun problem(e: Throwable): String = when (e) {
         is Problem -> e.hint
@@ -149,13 +198,14 @@ class Portal(val host: PortalHost, val api: Catalogue, val shelf: Shelf) {
     fun hide() {
         active = false
         clearTransient()
+        targets = emptyList()
+        if (stack.isEmpty()) return
         page.focus=""
         page.dialog=""
         if (page.route == ACCOUNT) {
             cancelCode(page)
             if (canGoBack) stack.removeAt(stack.lastIndex)
         }
-        targets = emptyList()
     }
     fun close() {
         destroyed = true
@@ -168,6 +218,10 @@ class Portal(val host: PortalHost, val api: Catalogue, val shelf: Shelf) {
         suggests++
         hintSequence++
         message = ""
+        if (theaterPendingRollback) {
+            theaterPendingRollback = false
+            if (theater.active) theater = theater.copy(active = false, focusMode = false, settingsOpen = false)
+        }
     }
     private fun replace(p: Page) {
         stack.forEach { if (it.route == ACCOUNT) cancelCode(it) }
@@ -175,6 +229,8 @@ class Portal(val host: PortalHost, val api: Catalogue, val shelf: Shelf) {
         stack.add(p)
     }
     private fun leave() {
+        if (stack.isEmpty()) return
+        saveScroll()
         if (page.route == ACCOUNT) cancelCode(page)
         clearTransient()
         page.dialog = ""
@@ -194,24 +250,46 @@ class Portal(val host: PortalHost, val api: Catalogue, val shelf: Shelf) {
             else if (route in feeds && !page.waiting) load(page,true)
             return
         }
+        fun popBrowse() {
+            val popped = stack.removeAt(stack.lastIndex)
+            if (popped.route == ACCOUNT) cancelCode(popped)
+        }
         if (route == HOME) {
-            if (stack[0].route == HOME) {
+            if (stack.isNotEmpty() && stack[0].route == HOME) {
+                saveScroll()
                 leave()
-                while (stack.size>1) stack.removeAt(stack.lastIndex)
+                while (stack.size>1) popBrowse()
                 updateLocal(page)
+                restoreScroll(page)
                 render()
-            } else push(Page(HOME),true)
+            } else {
+                push(Page(HOME),true)
+                restoreScroll(page)
+            }
         } else if (route in tabs) {
             leave()
-            while (stack.size>1) stack.removeAt(stack.lastIndex)
+            while (stack.size>1) popBrowse()
             stack.add(Page(route))
             load(page)
         } else push(Page(route))
     }
     fun back() {
+        if (stack.isEmpty()) return
+        if (theater.focusMode) { setFocusMode(false); return }
         if (resolving) { clearTransient(); render(); return }
         if (page.dialog.isNotBlank()) { page.dialog="";page.focus="";render();return }
+        if (page.route == LOCAL && page.localTab == 1 && page.selectedFolderId.isNotEmpty()) {
+            page.selectedFolderId = ""
+            page.scrollY = -1
+            page.number = 0
+            page.focus = ""
+            page.offsets.clear()
+            render()
+            return
+        }
+        if (!active && theater.active) { closeTheater(); return }
         if (!canGoBack) {
+            if (theater.active) { closeTheater(); return }
             if (host.options().current.isNotBlank()) host.act(Action.RESUME)
             else confirm("exit")
             return
@@ -219,6 +297,7 @@ class Portal(val host: PortalHost, val api: Catalogue, val shelf: Shelf) {
         leave()
         stack.removeAt(stack.lastIndex)
         updateLocal(page)
+        restoreScroll(page)
         render()
     }
     fun confirm(type: String) { page.dialog=type;page.focus="";render() }
@@ -254,8 +333,9 @@ class Portal(val host: PortalHost, val api: Catalogue, val shelf: Shelf) {
         }
         p.list.clear()
         p.list.addAll(all)
-        p.number = minOf(p.number,(p.list.size - 1).coerceAtLeast(0) / p.step)
-        if(p.scrollY>=0)p.scrollY=p.scrollY.coerceAtMost(p.limit(p.list.size))
+        val count = total(p)
+        p.number = minOf(p.number,(count - 1).coerceAtLeast(0) / p.step)
+        if(p.scrollY>=0)p.scrollY=p.scrollY.coerceIn(0,p.limit(count))
         return true
     }
     private fun useful(p: Page, n: Int) = !destroyed && stack.contains(p) && p.request == n
@@ -309,19 +389,32 @@ class Portal(val host: PortalHost, val api: Catalogue, val shelf: Shelf) {
                 }
             }
             in feeds -> {
+                if (p.route == LIVE && p.liveTab == 1 && member == null) {
+                    p.request++
+                    p.waiting = false
+                    p.error = ""
+                    p.list.clear()
+                    p.hasNext = false
+                    render()
+                } else {
                 val n = ++p.request
                 val endpoint=when {
                     p.route==HOME && p.query.isNotEmpty() -> RESULTS
                     p.source=="热门精选" -> POPULAR
                     else -> p.route
                 }
-                val request = Request(endpoint,p.batch+1,p.query,p.cursor)
+                val request = Request(endpoint,p.batch+1,p.query,p.cursor,if (endpoint == HOME) p.refreshSeq else 0)
                 p.waiting=true
                 async({
-                    if (request.route != HOME) api.feed(request) else {
-                        val result = runCatching { api.feed(request) }.getOrNull()
-                        if (result != null && result.videos.isNotEmpty()) result
-                        else api.feed(request.copy(route=POPULAR)).copy(source="热门精选")
+                    when (p.route) {
+                        PARTITION -> api.regionFeed(p.regionId, p.batch + 1, p.regionRanking)
+                        POPULAR -> api.popularFeed(p.popularMode, p.batch + 1)
+                        LIVE -> api.liveFeed(p.liveAreaId, p.batch + 1, p.liveTab == 1)
+                        else -> if (request.route != HOME) api.feed(request) else {
+                            val result = runCatching { api.feed(request) }.getOrNull()
+                            if (result != null && result.videos.isNotEmpty()) result
+                            else api.feed(request.copy(route=POPULAR)).copy(source="热门精选")
+                        }
                     }
                 }) { r ->
                     if (useful(p,n)) {
@@ -344,13 +437,20 @@ class Portal(val host: PortalHost, val api: Catalogue, val shelf: Shelf) {
                         render()
                     }
                 }
+                }
             }
             else -> {}
         }
         render()
     }
     fun retry() { if (page.route == ACCOUNT) code() else load(page,advance=page.number>0 || page.list.isNotEmpty()) }
-    fun refresh() { if (!page.waiting) {host.refreshImages();load(page,reset=true)} }
+    fun refresh() {
+        if (!page.waiting) {
+            if (page.route == HOME) page.refreshSeq++
+            host.refreshImages()
+            load(page,reset=true)
+        }
+    }
     fun topic(query:String) {
         if (page.route!=HOME) return
         page.dialog=""
@@ -362,24 +462,24 @@ class Portal(val host: PortalHost, val api: Catalogue, val shelf: Shelf) {
         if(!active || pixels==0 || p.dialog.isNotEmpty() || resolving)return false
         if(p.route !in feeds && p.route !in setOf(PARTS,FOLDERS,LOCAL,COMMENTS,INTRO,HISTORY,SAVED,LATER))
             return false
-        val total=if(p.route==INTRO)p.introLines else total(p)
+        val total=total(p)
         val max=p.limit(total)
         if(max==0 && !p.hasNext)return false
-        val start=when {
+        val prevScrollY=when {
             p.scrollY>=0 -> p.scrollY
-            p.route==INTRO -> p.number*11*p.pitch
-            p.route==HOME && p.number>0 -> p.number*p.pitch
+            p.route==INTRO -> p.number*14*p.pitch
             else -> p.offset/p.columns*p.pitch
         }
-        val next=(start+pixels).coerceIn(0,max)
+        val next=(prevScrollY+pixels).coerceIn(0,max)
         if(next!=p.scrollY){
             p.scrollY=next
             p.focus=""
+            saveScroll(p)
             render()
         }
-        if(pixels>0 && next>=max-p.pitch && p.hasNext && !p.waiting && p.error.isEmpty())
-            load(p)
-        return true
+        val loadingMore=pixels>0 && next>=max-p.pitch && p.hasNext && !p.waiting && p.error.isEmpty()
+        if(loadingMore) load(p)
+        return next!=prevScrollY || loadingMore
     }
     fun more(delta: Int) {
         val p=page
@@ -398,6 +498,8 @@ class Portal(val host: PortalHost, val api: Catalogue, val shelf: Shelf) {
         PARTS -> p.meta?.parts?.size ?: 0
         FOLDERS -> p.folders.size
         COMMENTS -> p.replies.size
+        INTRO -> p.introLines
+        LOCAL -> if (p.localTab == 1 && p.selectedFolderId.isEmpty()) host.localFolders().size else entries(p).size
         else -> entries(p).size
     }
     fun hero(p: Page): Video? {
@@ -410,12 +512,34 @@ class Portal(val host: PortalHost, val api: Catalogue, val shelf: Shelf) {
         return recent ?: host.files().firstOrNull { it.position>0 } ?: p.list.firstOrNull() ?: host.files().lastOrNull()
     }
     fun entries(p: Page): List<Video> {
+        if (p.route == LOCAL && p.localTab == 1 && p.selectedFolderId.isNotEmpty()) {
+            val folder = host.localFolders().firstOrNull { it.id == p.selectedFolderId }
+            return p.list.filter { v -> v.folderId == p.selectedFolderId || (folder != null && v.id in folder.videoIds) }
+        }
         if (p.route != HOME) return p.list
         val id = hero(p)?.id
         return p.list.filterNot { it.id == id }
     }
 
+    fun setLocalTab(tab: Int) {
+        page.localTab = if (tab == 1) 1 else 0
+        page.selectedFolderId = ""
+        page.scrollY = -1
+        page.number = 0
+        page.focus = ""
+        render()
+    }
+    fun openLocalFolder(folderId: String) {
+        page.localTab = 1
+        page.selectedFolderId = folderId
+        page.scrollY = -1
+        page.number = 0
+        page.focus = ""
+        render()
+    }
+
     fun detail(v: Video) {
+        saveScroll()
         val fresh = shelf.progress(v)
         push(Page(DETAIL,seed=fresh))
     }
@@ -465,10 +589,300 @@ class Portal(val host: PortalHost, val api: Catalogue, val shelf: Shelf) {
         hint(if(added) "已加入$text" else "已从${text}移除")
     }
     fun quality(qn: Int) { shelf.preference=qn;render() }
+
+    fun watch(item: Video, queue: List<Video> = emptyList(), stereo: Boolean = true) {
+        openTheater(item, queue, stereo)
+    }
+    fun openTheater(item: Video, queue: List<Video>, stereo: Boolean = true) {
+        val newlyOpened = !theater.active
+        theaterPendingRollback = false
+        clearTransient()
+        saveScroll(page)
+        val merged = (listOf(item) + queue + entries(page)).distinctBy { it.id }
+        theater = TheaterState(
+            active = true,
+            playlistOpen = true,
+            dockVisible = true,
+            focusMode = false,
+            queue = merged,
+            currentId = item.id,
+            playlistScrollY = 0
+        )
+        theaterPendingRollback = newlyOpened
+        host.act(Action.TOGGLE_DUAL, 1)
+        play(item, stereo)
+        render()
+    }
+    fun ensureTheater(item: Video, openPlaylist: Boolean? = null) {
+        val base = if (theater.queue.any { it.id == item.id }) theater.queue else listOf(item) + theater.queue
+        val merged = (base + entries(page) + host.files()).distinctBy { it.id }
+        theater = theater.copy(
+            active = true,
+            playlistOpen = openPlaylist ?: theater.playlistOpen,
+            dockVisible = true,
+            focusMode = false,
+            queue = merged,
+            currentId = item.id
+        )
+    }
+    fun selectTheaterItem(index: Int, stereo: Boolean = true) {
+        if (resolving) return
+        val item = theater.queue.getOrNull(index) ?: return
+        val fresh = shelf.progress(item)
+        play(fresh, stereo)
+        render()
+    }
+    fun closeTheater() {
+        if (!theater.active) return
+        saveScroll(page)
+        theaterPendingRollback = false
+        clearTransient()
+        host.act(Action.TOGGLE_DUAL, 0)
+        theater = theater.copy(active = false, focusMode = false, settingsOpen = false)
+        restoreScroll(page)
+        render()
+    }
+    fun togglePlaylist() {
+        val open = !theater.playlistOpen
+        theater = theater.copy(playlistOpen = open, focusMode = if (open) false else theater.focusMode)
+        host.act(Action.TOGGLE_PLAYLIST, if (open) 1 else 0)
+        render()
+    }
+    fun toggleSettings(open: Boolean? = null) {
+        val next = open ?: !theater.settingsOpen
+        theater = theater.copy(settingsOpen = next, focusMode = if (next) false else theater.focusMode)
+        host.act(Action.TOGGLE_SETTINGS, if (next) 1 else 0)
+        render()
+    }
+    fun toggleDock(visible: Boolean? = null) {
+        val next = visible ?: !theater.dockVisible
+        theater = theater.copy(dockVisible = next)
+        host.act(Action.TOGGLE_DOCK, if (next) 1 else 0)
+        render()
+    }
+    fun setFocusMode(on: Boolean) {
+        theater = theater.copy(focusMode = on, dockVisible = if (on) false else true)
+        host.act(Action.FOCUS_MODE, if (on) 1 else 0)
+        render()
+    }
+    fun scrollPlaylist(deltaPx: Int) {
+        if (theater.queue.isEmpty()) return
+        val max = (theater.queue.size * 108 - (794 - 84)).coerceAtLeast(0)
+        val next = (theater.playlistScrollY + deltaPx).coerceIn(0, max)
+        if (next != theater.playlistScrollY) {
+            theater = theater.copy(playlistScrollY = next)
+            render()
+        }
+    }
+    fun setEdgeMode(mode: EdgeMode) {
+        shelf.setEdgeMode(mode)
+        host.act(Action.EDGE_MODE, mode.code)
+        render()
+    }
+    fun setFadeStrength(strength: Float) {
+        shelf.setFadeStrength(strength)
+        host.act(Action.FADE_STRENGTH, (shelf.fadeStrength * 100f).toInt())
+        render()
+    }
+    fun setStereoFormat(format: Int) {
+        shelf.setStereoFormat(format)
+        host.act(Action.STEREO_FORMAT, shelf.stereoFormat)
+        render()
+    }
+    fun setAudioOffsetMs(ms: Int) {
+        shelf.setAudioOffsetMs(ms)
+        host.act(Action.AUDIO_OFFSET, shelf.audioOffsetMs)
+        render()
+    }
+    fun setRegion(rid: Int) {
+        if (page.route != PARTITION) return
+        saveScroll()
+        page.regionId = rid
+        load(page, reset = true)
+    }
+    fun setRegionRanking(ranking: Boolean) {
+        if (page.route != PARTITION) return
+        saveScroll()
+        page.regionRanking = ranking
+        load(page, reset = true)
+    }
+    fun setPopularMode(mode: Int) {
+        if (page.route != POPULAR) return
+        saveScroll()
+        page.popularMode = mode.coerceIn(0, 2)
+        load(page, reset = true)
+    }
+    fun setLiveTab(tab: Int) {
+        if (page.route != LIVE) return
+        saveScroll()
+        page.liveTab = tab.coerceIn(0, 1)
+        load(page, reset = true)
+    }
+    fun setLiveArea(areaId: Int) {
+        if (page.route != LIVE) return
+        saveScroll()
+        page.liveAreaId = areaId
+        load(page, reset = true)
+    }
+    fun setPlaybackRate(rate: Float) {
+        shelf.setPlaybackRate(rate)
+        host.act(Action.PLAYBACK_RATE, (shelf.playbackRate * 100f).toInt())
+        render()
+    }
+    fun setAutoNext(on: Boolean) {
+        shelf.setAutoNext(on)
+        host.act(Action.AUTO_NEXT, if (on) 1 else 0)
+        render()
+    }
+    fun setDanmakuEnabled(on: Boolean) {
+        shelf.setDanmakuEnabled(on)
+        host.act(Action.DANMAKU_CONFIG, 0)
+        render()
+    }
+    fun setDanmakuArea(area: Float) {
+        shelf.setDanmakuArea(area)
+        host.act(Action.DANMAKU_CONFIG, 0)
+        render()
+    }
+    fun setDanmakuFontScale(scale: Float) {
+        shelf.setDanmakuFontScale(scale)
+        host.act(Action.DANMAKU_CONFIG, 0)
+        render()
+    }
+    fun setDanmakuAlpha(alpha: Float) {
+        shelf.setDanmakuAlpha(alpha)
+        host.act(Action.DANMAKU_CONFIG, 0)
+        render()
+    }
+    fun setDanmakuSpeed(speed: Float) {
+        shelf.setDanmakuSpeed(speed)
+        host.act(Action.DANMAKU_CONFIG, 0)
+        render()
+    }
+    fun danmakuConfig(): DanmakuConfig = DanmakuConfig(shelf.danmakuEnabled, shelf.danmakuArea,
+        shelf.danmakuFontScale, shelf.danmakuAlpha, shelf.danmakuSpeed)
+    fun playNextInTheater(): Boolean {
+        val currentId = theater.currentId
+        val detailPage = stack.lastOrNull { it.route == DETAIL }
+        val meta = detailPage?.meta
+        if (detailPage != null && meta != null && (currentId == meta.video.id || detailPage.seed?.id == currentId)) {
+            val parts = meta.parts
+            val curItem = theater.queue.firstOrNull { it.id == currentId } ?: detailPage.selected()
+            val pIdx = parts.indexOfFirst { it.cid > 0 && it.cid == curItem?.cid }.let { i ->
+                if (i >= 0) i else parts.indexOfFirst { pt -> pt.index == (curItem?.part ?: (detailPage.part + 1)) }
+            }
+            val nextIndex = if (pIdx >= 0) pIdx + 1 else detailPage.part + 1
+            val nextPart = parts.getOrNull(nextIndex)
+            if (nextPart != null) {
+                detailPage.part = nextIndex
+                val base = curItem ?: meta.video
+                val nextItem = base.copy(title = meta.video.title, part = nextPart.index, cid = nextPart.cid,
+                    duration = nextPart.seconds, subtitle = if (parts.size > 1) nextPart.label else "", position = 0L)
+                play(nextItem, stereo = true, restart = true)
+                return true
+            }
+        }
+        val idx = theater.queue.indexOfFirst { it.id == currentId }
+        if (idx >= 0 && idx + 1 < theater.queue.size) {
+            selectTheaterItem(idx + 1)
+            return true
+        }
+        return false
+    }
+    fun likeCurrentDetail() {
+        if (member == null) { hint("请先登录 B 站"); return }
+        val p = page
+        val v = p.selected() ?: return
+        val aid = if (v.aid > 0) v.aid else (p.meta?.aid ?: 0L)
+        if (aid <= 0L) return
+        val next = !p.liked
+        async({ api.toggleLike(aid, next) }) { r ->
+            r.onSuccess { ok ->
+                if (ok) {
+                    p.liked = next
+                    hint(if (p.liked) "已点赞" else "已取消点赞")
+                } else hint("点赞失败，请稍后重试")
+                render()
+            }.onFailure {
+                hint(problem(it))
+            }
+        }
+    }
+    fun addCurrentToCloudLater() {
+        val v = page.selected() ?: page.seed ?: return
+        val added = shelf.toggle(v, false)
+        updateLocal(page)
+        if (member != null && !v.local && !v.isLive) {
+            async({ api.addCloudLater(v.id) }) { r ->
+                r.onFailure { hint(problem(it)) }
+            }
+        }
+        hint(if (added) "已加入稍后看" else "已从稍后看移除")
+        render()
+    }
+    fun reportCloudHistory(item: Video?, elapsedMs: Long) {
+        if (member != null && item != null && !item.local && !item.isLive &&
+            item.aid > 0 && item.cid > 0 && elapsedMs > 1000) {
+            async({ runCatching { api.reportHistory(item.aid, item.cid, elapsedMs / 1000L) } }) {}
+        }
+    }
+    fun snapshot(): SceneSnapshot {
+        val mode = when {
+            theater.active && theater.focusMode -> AppMode.FOCUS
+            theater.active && theater.playlistOpen -> AppMode.THEATER_DUAL
+            theater.active -> AppMode.THEATER_SINGLE
+            page.route == HOME -> AppMode.HOME
+            else -> AppMode.BROWSE
+        }
+        return SceneSnapshot(
+            mode = mode,
+            filmVisible = theater.active,
+            playlistVisible = theater.active && theater.playlistOpen && !theater.focusMode,
+            dockVisible = theater.active && theater.dockVisible && !theater.focusMode,
+            settingsVisible = theater.active && theater.settingsOpen && !theater.focusMode,
+            coverFit = true,
+            edgeMode = shelf.edgeMode,
+            fadeStrength = shelf.fadeStrength,
+            theater = theater
+        )
+    }
+
     fun play(item: Video, stereo: Boolean = true, restart: Boolean = false) {
         if (resolving) return
+        saveScroll()
+        val previousId = theater.currentId
+        if (theater.active) theater = theater.copy(currentId = item.id)
         val pos=if (restart) 0L else item.position * 1000L
-        if (item.local) { host.start(item,null,stereo,pos);return }
+        if (item.local) {
+            theaterPendingRollback = false
+            host.start(item,null,stereo,pos)
+            return
+        }
+        if (item.isLive && item.roomId > 0) {
+            val n=++playingRequest
+            val qn=shelf.preference
+            val p=page
+            p.focus=""
+            resolving=true
+            render()
+            async({ api.liveStream(item.roomId, qn) }) { r ->
+                if ((!active && !theater.active) || playingRequest!=n || (!theater.active && p!==page)) return@async
+                resolving=false
+                r.onSuccess { tracks ->
+                    theaterPendingRollback = false
+                    host.start(item, tracks, stereo, 0L)
+                }.onFailure {
+                    if (theater.active && theater.currentId == item.id && previousId.isNotEmpty())
+                        theater = theater.copy(currentId = previousId)
+                    if (theaterPendingRollback) {
+                        theaterPendingRollback = false
+                        theater = theater.copy(active = false, focusMode = false, settingsOpen = false)
+                    }
+                    hint(problem(it))
+                }
+            }
+            return
+        }
         val n=++playingRequest
         val qn=shelf.preference
         val p=page
@@ -483,9 +897,20 @@ class Portal(val host: PortalHost, val api: Catalogue, val shelf: Shelf) {
             } else item
             v to api.stream(v.id,v.cid,qn)
         }) { r ->
-            if (!active || playingRequest!=n || p!==page) return@async
+            if ((!active && !theater.active) || playingRequest!=n || (!theater.active && p!==page)) return@async
             resolving=false
-            r.onSuccess { (v,t) -> host.start(v,t,stereo,pos) }.onFailure { hint(problem(it)) }
+            r.onSuccess { (v,t) ->
+                theaterPendingRollback = false
+                host.start(v,t,stereo,pos)
+            }.onFailure {
+                if (theater.active && theater.currentId == item.id && previousId.isNotEmpty())
+                    theater = theater.copy(currentId = previousId)
+                if (theaterPendingRollback) {
+                    theaterPendingRollback = false
+                    theater = theater.copy(active = false, focusMode = false, settingsOpen = false)
+                }
+                hint(problem(it))
+            }
         }
     }
     fun type(text: String) {
@@ -642,7 +1067,13 @@ class Portal(val host: PortalHost, val api: Catalogue, val shelf: Shelf) {
         if (targets.map { it.key to it.box } != result.map { it.key to it.box }) {
             serial = if (serial>=10_000_000) 1 else serial+1
         }
-        result.forEachIndexed { i,h -> h.id=if(h.key=="spaceDepth") SPACE_DEPTH_TRACK_ID else 10000+serial*128+i }
+        result.forEachIndexed { i,h ->
+            h.id=when(h.key){
+                "spaceDepth" -> SPACE_DEPTH_TRACK_ID
+                "fadeStrength" -> FADE_TRACK_ID
+                else -> 10000+serial*128+i
+            }
+        }
         targets=result
     }
     fun rects(): IntArray {
@@ -667,16 +1098,28 @@ class Portal(val host: PortalHost, val api: Catalogue, val shelf: Shelf) {
     fun drag(id: Int, x: Int, phase: Int): Boolean {
         if (!active) return false
         val t=targets.firstOrNull { it.id==id } ?: return false
-        if (t.key != "spaceDepth") return false
-        val value=((x-t.box.x)*60f/t.box.w+75f).toInt().coerceIn(75,135)
-        host.act(Action.SPACE_DEPTH,value)
-        return true
+        when (t.key) {
+            "spaceDepth" -> {
+                val value=((x-t.box.x)*60f/t.box.w+75f).toInt().coerceIn(75,135)
+                host.act(Action.SPACE_DEPTH,value)
+                return true
+            }
+            "fadeStrength" -> {
+                val percent=((x-t.box.x)*37f/t.box.w+8f).toInt().coerceIn(8,45)
+                setFadeStrength(percent/100f)
+                return true
+            }
+        }
+        return false
     }
     fun press(key: String) {
         if (active) targets.firstOrNull { it.key==key }?.press?.invoke()
     }
     fun key(k: Int) {
-        if (!active) return
+        if (k==8 || k==9) {
+            if (scrollPlaylistKey(k)) return
+            if (!active) return
+        } else if (!active) return
         if (k==2) { back(); return }
         if(k==5 && page.focus.isEmpty() && page.dialog.isNotEmpty()){
             targets.firstOrNull{it.key=="accept"}?.let{it.press();return}
@@ -708,14 +1151,21 @@ class Portal(val host: PortalHost, val api: Catalogue, val shelf: Shelf) {
             if (k==9 || k==7) more(1) else more(-1)
         }
     }
+    private fun scrollPlaylistKey(k: Int): Boolean {
+        if (active || !theater.active || !theater.playlistOpen || theater.focusMode) return false
+        val before = theater.playlistScrollY
+        scrollPlaylist(if (k == 8) -108 else 108)
+        return theater.playlistScrollY != before
+    }
     companion object {
         // Kept outside the rolling target-id range and clear of Cinema's
         // button ids (118 is the playback OPTIONS button) so native gesture
         // code can recognize this continuous control across redraws.
         const val SPACE_DEPTH_TRACK_ID=199
+        const val FADE_TRACK_ID=198
         val topics=listOf("","海洋纪录片","航拍中国","城市漫步","星空延时","音乐现场","山地骑行","数码影像")
-        val tabs=listOf(HOME,POPULAR,FOLLOW,LATER)
-        val feeds=setOf(HOME,POPULAR,RESULTS,RELATED,FOLLOW,CLOUD_HISTORY,CLOUD_LATER,FAVORITES)
+        val tabs=listOf(HOME,LIVE,PARTITION,POPULAR,FOLLOW,LATER,LOCAL)
+        val feeds=setOf(HOME,LIVE,PARTITION,POPULAR,RESULTS,RELATED,FOLLOW,CLOUD_HISTORY,CLOUD_LATER,FAVORITES)
         val accountPages=setOf(FOLLOW,FOLDERS,FAVORITES,CLOUD_HISTORY,CLOUD_LATER)
     }
 }

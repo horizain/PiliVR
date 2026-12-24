@@ -1,17 +1,21 @@
 package dev.pilivr.zipplayer
 
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.roundToInt
 
 /** Playback control artwork shared with the desktop render checks. Inputs are presentation data only. */
-data class NowPlaying(val title:String, val elapsed:Long, val duration:Long, val paused:Boolean,
+data class NowPlaying @JvmOverloads constructor(val title:String, val elapsed:Long, val duration:Long, val paused:Boolean,
                       val ended:Boolean, val seeking:Boolean, val message:String, val depth:Int,
                       val strength:Int, val inspection:Int, val screen:Int, val hz:Int,
                       val sourceW:Int,val sourceH:Int, val expanded:Boolean,val focus:Int=0,
                       val screenWidth:Int=52,val screenDistance:Int=31,val spaceDepth:Int=100,
-                      val interpolate:Boolean=true,val captions:Int=0)
+                      val interpolate:Boolean=true,val captions:Int=0,val edgeMode:Int=1,
+                      val fadeStrength:Float=0.16f,val playlistOpen:Boolean=false,val stereoFormat:Int=0,
+                      val audioOffsetMs:Int=0, val playbackRate:Float=1.0f, val danmakuEnabled:Boolean=true,
+                      val danmakuArea:Float=0.50f, val isLive:Boolean=false)
 
 object Cinema {
     const val PLAY=5
@@ -30,20 +34,341 @@ object Cinema {
     const val CAPTIONS=170
     const val REWIND=141
     const val FORWARD=142
+    const val DOCK_HOME=201
+    const val DOCK_TOGGLE_LIST=202
+    const val DOCK_EDGE_GLASS=203
+    const val DOCK_EDGE_FADE=204
+    const val DOCK_LOCAL=205
+    const val DOCK_FOCUS=206
+    const val DOCK_DANMAKU=207
+    const val STEREO_FORMAT_BASE=210
+    const val AUDIO_OFFSET_LESS=216
+    const val AUDIO_OFFSET_MORE=217
+    const val PLAYBACK_RATE_BASE=220
+    const val DANMAKU_AREA_BASE=230
+    const val EDGE_FADE_TRACK=198
     const val L=285
     const val R=1251
+    const val DOCK_SEEK_L=1030
+    const val DOCK_SEEK_R=1418
+    @JvmField val playbackRates = floatArrayOf(0.5f, 1.0f, 1.25f, 1.5f, 2.0f)
+    @JvmField val danmakuAreas = floatArrayOf(0.0f, 0.25f, 0.50f, 1.0f)
+    @JvmStatic fun seekRatio(x:Int,dock:Boolean=false):Float {
+        val l=if(dock) DOCK_SEEK_L else L
+        val r=if(dock) DOCK_SEEK_R else R
+        return ((x-l).toFloat()/(r-l)).coerceIn(0f,1f)
+    }
     val levels=listOf("2D","轻微","标准","增强")
     val inspection=listOf("关闭","并排","画中画")
     val interpLabels=listOf("关闭","开启")
     var depths=listOf(322,518,644)
         private set
     @JvmStatic fun configureDepths(stageA:Boolean) {
-        depths=if(stageA) listOf(448,518) else listOf(322,518,644)
+        depths=if(stageA) listOf(448,518) else listOf(320,384,512)
     }
     @JvmStatic fun supportsDepth(w:Int)=w in depths
     @JvmStatic fun nextDepth(w:Int)=depths[(depths.indexOf(w)+1)%depths.size]
-    @JvmStatic fun depthHeight(w:Int)=when(w){322->182;448->252;518->294;644->364;else->error("Unknown depth tier $w")}
+    @JvmStatic fun depthHeight(w:Int)=when(w){320->192;384->224;512->288;448->252;518->294;322->182;644->364;else->error("Unknown depth tier $w")}
     fun draw(c:Surface2D,state:NowPlaying):IntArray = PlayPanel(c,state).render()
+    fun drawDock(c:Surface2D,state:NowPlaying):IntArray {
+        val out=mutableListOf<Int>()
+        val white=0xffeef1f4.toInt()
+        fun hit(id:Int,b:Box){out.addAll(listOf(id,b.x,b.y,b.r,b.b))}
+        fun mid(text:String,cx:Int,cy:Int,size:Int,color:Int=white,bold:Boolean=false) {
+            c.text(text,cx-c.measure(text,size,bold)*.5f,cy+size*.35f,size,color,bold)
+        }
+        fun label(text:String,x:Int,cy:Int,size:Int,color:Int=white,bold:Boolean=false) {
+            c.text(text,x.toFloat(),cy+size*.35f,size,color,bold)
+        }
+        // Authored in the 1536x640 independent Dock quad coordinate space (PH=640).
+        if(state.message.isNotEmpty()){
+            val msg=state.message.take(48)
+            val mw=(c.measure(msg,26,false)+76).toInt().coerceAtMost(980)
+            val mb=Box(768-mw/2,152,mw,68)
+            c.smoke(mb,34,true)
+            mid(msg,768,mb.cy,26,white)
+        }
+        val pill=Box(96,262,1344,108)
+        c.glow(pill.inset(-4),58,pill.cx,pill.b+4,680,0x28000000)
+        c.gradient(pill,54,0xeb1a202b.toInt(),0xeb141a24.toInt())
+        c.edge(pill,54,0x3cffffff,1.4f)
+        c.gradient(Box(pill.x+48,pill.y+1,pill.w-96,2),1,0x38ffffff,0x00ffffff,true)
+
+        val cy=pill.cy
+        val home=Box(112,cy-28,56,56)
+        c.fill(home,28,0x14ffffff)
+        c.icon(Icon.BACK,home.cx,home.cy,28,white)
+        hit(DOCK_HOME,home)
+
+        val split=Box(176,cy-28,56,56)
+        c.veil(split,state.playlistOpen,useLens=false)
+        c.icon(Icon.SPLIT,split.cx,split.cy,30,white)
+        hit(DOCK_TOGGLE_LIST,split)
+
+        c.fill(Box(240,cy-28,200,56),28,0x22ffffff)
+        val glassOn=state.edgeMode==EdgeMode.GLASS.code
+        val glass=Box(245,cy-24,93,48)
+        val fade=Box(342,cy-24,93,48)
+        if(glassOn){c.fill(glass,24,0xffffffff.toInt());c.edge(glass,24,0x66ffffff,1f)}
+        else c.fill(glass,24,0x10ffffff)
+        mid("玻璃框",glass.cx,glass.cy,20,if(glassOn)0xff1d2430.toInt() else white,glassOn)
+        if(!glassOn)c.fill(fade,24,0xffffffff.toInt())
+        mid("渐隐",fade.cx,fade.cy,20,if(!glassOn)0xff1d2430.toInt() else white,!glassOn)
+        hit(DOCK_EDGE_GLASS,glass)
+        hit(DOCK_EDGE_FADE,fade)
+
+        val local=Box(448,cy-28,144,56)
+        c.fill(local,28,0x14ffffff)
+        c.icon(Icon.LOCAL,local.x+26,local.cy,26,white)
+        label("本地视频",local.x+44,local.cy,20)
+        hit(DOCK_LOCAL,local)
+
+        val flat=Box(600,cy-28,76,56)
+        c.veil(flat,state.strength>0,useLens=false)
+        mid(if(state.strength>0)"3D" else "2D",flat.cx,flat.cy,22,white,true)
+        hit(FLAT,flat)
+
+        val dm=Box(684,cy-28,60,56)
+        c.veil(dm,state.danmakuEnabled,useLens=false)
+        mid("弹",dm.cx,dm.cy,23,white,true)
+        hit(DOCK_DANMAKU,dm)
+
+        val map=Box(752,cy-28,56,56)
+        c.veil(map,state.inspection!=0,useLens=false)
+        c.icon(Icon.DEPTH,map.cx,map.cy,27,white)
+        hit(MAP,map)
+
+        val opt=Box(816,cy-28,56,56)
+        c.fill(opt,28,0x14ffffff)
+        c.veil(opt,state.expanded,useLens=false)
+        c.icon(Icon.SLIDERS,opt.cx,opt.cy,27,white)
+        hit(OPTIONS,opt)
+
+        val focus=Box(880,cy-28,56,56)
+        c.fill(focus,28,0x14ffffff)
+        c.icon(Icon.EXPAND,focus.cx,focus.cy,27,white)
+        hit(DOCK_FOCUS,focus)
+
+        c.fill(Box(946,cy-18,1,36),0,0x2affffff)
+        val play=Box(956,cy-28,56,56)
+        c.veil(play,state.paused||state.ended,useLens=false)
+        if(state.paused||state.ended)c.icon(Icon.PLAY,play.cx,play.cy,26,white)
+        else for(dx in listOf(-6,6))c.fill(Box(play.cx+dx-3,cy-13,6,26),3,white)
+        hit(PLAY,play)
+
+        if(state.isLive){
+            val livePill=Box(1024,cy-22,396,44)
+            c.fill(livePill,22,0x2eff3b4b)
+            c.edge(livePill,22,0x44ff6b78,1f)
+            c.fill(Box(livePill.x+26,cy-7,14,14),7,0xffe84545.toInt())
+            label("直播中  ·  实时 3D 渲染",livePill.x+52,cy,22,0xffffeef0.toInt(),true)
+        } else {
+            val seek=Box(1022,cy-26,404,52)
+            val sx=1030
+            val sw=388
+            c.fill(Box(sx,cy-3,sw,6),3,0x3cffffff)
+            val ratio=if(state.duration>0)(state.elapsed.toDouble()/state.duration).coerceIn(0.0,1.0).toFloat() else 0f
+            val px=(sx+sw*ratio).toInt()
+            if(px>sx)c.fill(Box(sx,cy-3,px-sx,6),3,white)
+            c.fill(Box(px-7,cy-7,14,14),7,white)
+            hit(SEEK,seek)
+        }
+        // Bottom grab bar for moving the film/theater plane
+        c.fill(Box(678,392,180,8),4,0x80ffffff.toInt())
+        for(i in out.indices step 5){
+            if(out[i]==state.focus){
+                c.fill(Box((out[i+1]+out[i+3])/2-14,out[i+4]-4,28,3),2,0xbfffffff.toInt())
+                break
+            }
+        }
+        return out.toIntArray()
+    }
+    fun drawPlaylist(c:Surface2D,queue:List<Video>,currentId:String,scrollY:Int,
+                     edgeMode:EdgeMode=EdgeMode.FADE,focusKey:String=""):IntArray {
+        // Exact 420x820 logical coordinate system matching PLAYLIST_W x PLAYLIST_H in native/panel_geometry.h
+        val frame=Box(0,0,420,820)
+        c.backdropDarkPane(frame,edgeMode)
+        val white=0xfff2f5f8.toInt()
+        val sub=0xffaeb8c6.toInt()
+        val mint=0xff8ddbd5.toInt()
+        val out=mutableListOf<Int>()
+        fun hit(id:Int,b:Box){out.addAll(listOf(id,b.x,b.y,b.r,b.b))}
+        fun cut(s:String,w:Int,size:Int,bold:Boolean):String {
+            if(c.measure(s,size,bold)<=w)return s
+            var low=0;var high=s.length
+            while(low<high){val mid=(low+high+1)/2;if(c.measure(s.take(mid)+"…",size,bold)<=w)low=mid else high=mid-1}
+            return s.take(low.coerceAtLeast(0))+"…"
+        }
+        fun lines(raw:String,w:Int,size:Int):List<String> {
+            var s=raw.trim()
+            val res=mutableListOf<String>()
+            while(s.isNotEmpty()&&res.size<2){
+                if(c.measure(s,size,true)<=w){res.add(s);break}
+                val t=cut(s,w,size,true).removeSuffix("…")
+                var len=t.length.coerceAtLeast(1)
+                if(len<s.length&&s[len].isLowSurrogate())len++
+                res.add(s.take(len).trimEnd())
+                s=s.drop(len).trimStart()
+            }
+            return res
+        }
+
+        val back=Box(14,10,118,56)
+        c.fill(back,28,0x14ffffff)
+        c.icon(Icon.BACK,back.x+24,back.cy,24,white)
+        c.text("首页",(back.x+44).toFloat(),back.cy+8f,22,white,false)
+        hit(DOCK_HOME,back)
+
+        val title="播放列表"
+        c.text(title,210f-c.measure(title,24,true)*.5f,45f,24,white,true)
+
+        val hide=Box(288,10,118,56)
+        c.fill(hide,28,0x14ffffff)
+        c.icon(Icon.SPLIT,hide.x+24,hide.cy,24,white)
+        c.text("收起",(hide.x+44).toFloat(),hide.cy+8f,22,white,false)
+        hit(DOCK_TOGGLE_LIST,hide)
+        c.fill(Box(10,75,400,1),0,if(edgeMode==EdgeMode.FADE)0x0dffffff else 0x1cffffff)
+
+        val rowPitch=108
+        val rowH=104
+        val maxScroll=(queue.size*rowPitch-(794-84)).coerceAtLeast(0)
+        val sy=scrollY.coerceIn(0,maxScroll)
+        val first=(sy/rowPitch).coerceAtLeast(0)
+        val last=minOf(queue.size,((sy+710)/rowPitch)+1)
+        c.beginClip(Box(0,84,420,710),sy)
+        for(i in first until last){
+            val v=queue[i]
+            val b=Box(10,84+i*rowPitch,400,rowH)
+            val active=v.id==currentId
+            val focused=focusKey=="row:$i"||focusKey==(5000+i).toString()
+            if(active){
+                c.fill(b.copy(y=b.y+4),22,0x2e07101d)
+                c.gradient(b,22,0xff2b374b.toInt(),0xff263247.toInt())
+                c.fill(Box(b.x+22,b.y+1,b.w-44,1),1,0x28ffffff)
+            } else if(focused){
+                c.fill(b,22,0x16ffffff)
+            }
+            val thumb=Box(b.x+12,b.y+12,144,80)
+            val ref=if(v.local)v.id else v.poster
+            val shade=when((v.id.hashCode() and Int.MAX_VALUE)%4){
+                0->0xff2c4654.toInt();1->0xff44465e.toInt();2->0xff2d5450.toInt();else->0xff4b4a60.toInt()
+            }
+            c.gradient(thumb,13,shade,0xff1d2734.toInt(),true)
+            if(ref.isEmpty()||!c.photo(ref,thumb,13))c.icon(Icon.SCREEN,thumb.cx,thumb.cy,30,0x99ffffff.toInt())
+            c.edge(thumb,13,0x22ffffff,1f)
+            val tx=b.x+168
+            val tw=b.w-180
+            lines(v.label,tw,20).forEachIndexed { j,s ->
+                c.text(cut(s,tw,20,true),(tx).toFloat(),(b.y+32+j*26).toFloat(),20,white,true)
+            }
+            val meta=if(active)"正在播放" else v.creator.ifEmpty { if(v.local)"本地视频" else "哔哩哔哩" }
+            c.text(cut(meta,tw,17,false),tx.toFloat(),(b.y+88).toFloat(),17,if(active)mint else sub,false)
+            if(focused)c.fill(Box(b.x+20,b.b-5,28,3),2,mint)
+        }
+        c.endClip()
+
+        queue.indices.forEach { i ->
+            val top=84+i*rowPitch-sy
+            val y=maxOf(84,top)
+            val bottom=minOf(794,top+rowH)
+            if(bottom-y>=48)hit(5000+i,Box(10,y,400,bottom-y))
+        }
+        // Bottom handle pill
+        c.fill(Box(146,804,128,6),3,0x45ffffff)
+        return out.toIntArray()
+    }
+    fun drawSideSettings(c:Surface2D,state:NowPlaying,edgeMode:EdgeMode=EdgeMode.FADE,focusKey:String=""):IntArray {
+        val frame=Box(0,0,420,820)
+        c.backdropDarkPane(frame,edgeMode)
+        val white=0xfff2f5f8.toInt()
+        val sub=0xffaeb8c6.toInt()
+        val mint=0xff8ddbd5.toInt()
+        val out=mutableListOf<Int>()
+        fun hit(id:Int,b:Box){out.addAll(listOf(id,b.x,b.y,b.r,b.b))}
+        fun pill(b:Box,label:String,active:Boolean,id:Int,size:Int=19){
+            if(active){
+                c.gradient(b,b.h/2,0xff2b374b.toInt(),0xff263247.toInt())
+                c.fill(Box(b.x+16,b.y+1,b.w-32,1),1,0x28ffffff)
+                c.edge(b,b.h/2,0x30ffffff,1f)
+            } else {
+                c.fill(b,b.h/2,0x14ffffff)
+            }
+            var text=label
+            if(c.measure(text,size,active)>b.w-10)text=text.take(4)
+            c.text(text,b.cx-c.measure(text,size,active)*.5f,b.cy+size*.35f,size,if(active)white else sub,active)
+            if(focusKey==id.toString())c.fill(Box(b.cx-14,b.b-5,28,3),2,mint)
+            hit(id,b)
+        }
+
+        c.icon(Icon.SLIDERS,32,38,26,white)
+        c.text("播放设置",58f,47f,24,white,true)
+        val hide=Box(288,10,118,56)
+        c.fill(hide,28,0x14ffffff)
+        c.icon(Icon.SLIDERS,hide.x+24,hide.cy,24,white)
+        c.text("收起",(hide.x+44).toFloat(),hide.cy+8f,22,white,false)
+        hit(OPTIONS,hide)
+        c.fill(Box(10,75,400,1),0,if(edgeMode==EdgeMode.FADE)0x0dffffff else 0x1cffffff)
+
+        fun label(text:String,y:Int){c.text(text,14f,y.toFloat(),20,sub,false)}
+
+        label("立体强度",95)
+        levels.forEachIndexed { i,name ->
+            pill(Box(10+i*102,102,94,42),name,state.strength==i,STRENGTH+i)
+        }
+
+        label("估深分辨率",164)
+        val dw=(400-(depths.size-1)*11)/depths.size
+        depths.forEachIndexed { i,d ->
+            pill(Box(10+i*(dw+11),171,dw,42),"$d×${depthHeight(d)}",state.depth==d,d)
+        }
+
+        label("片源立体格式",233)
+        val stereoLabels=listOf("自动","2D","Full","Half","上下")
+        stereoLabels.forEachIndexed { i,name ->
+            pill(Box(10+i*81,240,76,42),name,state.stereoFormat==i,STEREO_FORMAT_BASE+i,size=18)
+        }
+
+        label("播放倍速",302)
+        val rateLabels=listOf("0.5x","1.0x","1.25x","1.5x","2.0x")
+        rateLabels.forEachIndexed { i,name ->
+            val on=(!state.isLive && abs(state.playbackRate-playbackRates[i])<0.05f) || (state.isLive && i==1)
+            pill(Box(10+i*81,309,76,42),name,on,PLAYBACK_RATE_BASE+i,size=18)
+        }
+
+        label("B 站弹幕",371)
+        val dmLabels=listOf("关闭","1/4","半屏","满屏")
+        dmLabels.forEachIndexed { i,name ->
+            val on=if(i==0) !state.danmakuEnabled else state.danmakuEnabled && abs(state.danmakuArea-danmakuAreas[i])<0.1f
+            pill(Box(10+i*102,378,94,42),name,on,DANMAKU_AREA_BASE+i,size=18)
+        }
+
+        label("深度图",440)
+        inspection.forEachIndexed { i,name ->
+            pill(Box(10+i*137,447,126,42),name,state.inspection==i,INSPECT+i)
+        }
+
+        label("运动插帧",509)
+        interpLabels.forEachIndexed { i,name ->
+            pill(Box(10+i*204,516,196,42),name,(if(state.interpolate)1 else 0)==i,INTERPOLATE+i)
+        }
+
+        label("字幕处理",578)
+        val capLabels=listOf("关闭","硬字幕","内封")
+        capLabels.forEachIndexed { i,name ->
+            pill(Box(10+i*137,585,126,42),name,state.captions==i,CAPTIONS+i)
+        }
+
+        label("音画偏移",647)
+        pill(Box(10,654,116,42),"−10ms",false,AUDIO_OFFSET_LESS,size=18)
+        val offText="${state.audioOffsetMs} ms"
+        c.text(offText,210f-c.measure(offText,21,true)*.5f,682f,21,white,true)
+        pill(Box(294,654,116,42),"+10ms",false,AUDIO_OFFSET_MORE,size=18)
+
+        pill(Box(14, 714, 392, 54), "瞳距与立体舒适度标定", false, CALIBRATE, size = 20)
+
+        c.fill(Box(146,796,128,6),3,0x45ffffff)
+        return out.toIntArray()
+    }
     /** Directional navigation moves focus only. A/X activates the focused action. */
     @JvmStatic fun navigate(open:Boolean,current:Int,key:Int,strength:Int):Int {
         val rows=if(open)listOf(listOf(OPTIONS,HIDE),List(4){STRENGTH+it},depths,
@@ -57,12 +382,28 @@ object Cinema {
         val other=rows[(i+if(key==8)-1 else 1).coerceIn(0,rows.lastIndex)]
         return other[((j+.5f)*other.size/rows[i].size).toInt().coerceIn(0,other.lastIndex)]
     }
+    @JvmStatic fun navigate(open:Boolean,current:Int,key:Int,strength:Int,theater:Boolean):Int {
+        if(!theater)return navigate(open,current,key,strength)
+        val rows=if(open)listOf(listOf(OPTIONS),List(4){STRENGTH+it},depths,
+            List(5){STEREO_FORMAT_BASE+it},List(5){PLAYBACK_RATE_BASE+it},List(4){DANMAKU_AREA_BASE+it},
+            List(3){INSPECT+it},listOf(INTERPOLATE,INTERPOLATE+1),List(3){CAPTIONS+it},
+            listOf(AUDIO_OFFSET_LESS,AUDIO_OFFSET_MORE),listOf(CALIBRATE))
+            else listOf(listOf(DOCK_HOME,DOCK_TOGGLE_LIST,DOCK_EDGE_GLASS,DOCK_EDGE_FADE,
+                DOCK_LOCAL,FLAT,DOCK_DANMAKU,MAP,OPTIONS,DOCK_FOCUS,PLAY))
+        val i=rows.indexOfFirst {current in it}
+        if(i<0)return if(open) STRENGTH+strength.coerceIn(0,3) else PLAY
+        if(key !in 6..9)return current
+        val j=rows[i].indexOf(current)
+        if(key==6||key==7)return rows[i][(j+if(key==6)-1 else 1).coerceIn(0,rows[i].lastIndex)]
+        val other=rows[(i+if(key==8)-1 else 1).coerceIn(0,rows.lastIndex)]
+        return other[((j+.5f)*other.size/rows[i].size).toInt().coerceIn(0,other.lastIndex)]
+    }
 }
 
-internal fun Surface2D.veil(b:Box,active:Boolean=false,track:Int=0) {
+internal fun Surface2D.veil(b:Box,active:Boolean=false,track:Int=0,useLens:Boolean=true) {
     val rad=b.h/2
     if(!active)return
-    if(lens(b,track))return
+    if(useLens && lens(b,track))return
     // visionOS-style selection. The fill stays neutral so album art can show
     // through the control without inheriting the old blue/teal tint.
     gradient(b,rad,0x3cffffff,0x16ffffff)

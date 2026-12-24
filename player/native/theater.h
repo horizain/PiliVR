@@ -18,12 +18,15 @@ struct Theater {
     XrSession session{};
     XrSpace local{},view{};
     bool running=false,focused=false,anchored=false,srgb=false;
-    bool show=false,menu=false;
+    bool show=false,menu=false,latchedMenuActive=false;
+    uint32_t maxLayerCount=16;
     int panelKind=HIDDEN,lastEyes=0;
     float previewShift=0;
+    float previewConv = 0;
     Pointing pointing;
     Glass glass;
-    std::vector<Target> targets;
+    std::vector<Target> targets,playlistTargets,settingsTargets;
+    bool playlistVisible=false,settingsVisible=false,dockVisible=true;
     int testX=-1,testY=-1,testClick=0;
     int slot=-1,displayedStream=0,displayedMode=0,displayedStrength=-1;
     XrTime base=0;
@@ -39,9 +42,12 @@ struct Theater {
     GLuint scene=0;
     GLint sceneTex=-1,sceneSrgb=-1,scenePanelKind=-1,sceneEye=-1,sceneHover=-1;
     GLint sceneLensCount=-1,sceneLenses=-1,sceneLightPoint=-1,sceneGuide=-1;
+    GLint scenePanelSize=-1,sceneEdgeMode=-1,sceneFadeStrength=-1,sceneHoverStyle=-1;
     using CopyImage=void(*)(GLuint,GLenum,GLint,GLint,GLint,GLint,GLuint,GLenum,GLint,GLint,GLint,GLint,GLsizei,GLsizei,GLsizei);
     CopyImage copyImage=nullptr;
     int lastRate=0,lastLayerCount=-1,lastPanel=-1,displayedWidth=0;
+    int drawnEdgeMode=-1;
+    float drawnFadeStrength=-1.f;
     bool geometryChanged=true;
     XrPosef origin{{0,0,0,1},{0,0,0}};
     Clock::time_point stats=Clock::now();
@@ -93,8 +99,9 @@ struct Theater {
         XrSystemProperties device{XR_TYPE_SYSTEM_PROPERTIES};
         XR(xrGetSystemProperties(instance,system,&device));
         auto limits=device.graphicsProperties;
+        maxLayerCount=limits.maxLayerCount;
         LOGI("LIMIT layers=%u maxSwap=%ux%u",limits.maxLayerCount,limits.maxSwapchainImageWidth,limits.maxSwapchainImageHeight);
-        require(limits.maxLayerCount>=4,"four OpenXR layers required");
+        require(maxLayerCount>=4,"four OpenXR layers required");
         PFN_xrGetOpenGLESGraphicsRequirementsKHR requirements=nullptr;
         XR(xrGetInstanceProcAddr(instance,"xrGetOpenGLESGraphicsRequirementsKHR",reinterpret_cast<PFN_xrVoidFunction*>(&requirements)));
         XrGraphicsRequirementsOpenGLESKHR g{XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_ES_KHR};
@@ -130,7 +137,7 @@ struct Theater {
             copyImage=reinterpret_cast<CopyImage>(eglGetProcAddress("glCopyImageSubData"));
         configure();
         lake=std::make_unique<Lake>();
-        lake->init(app,env,session,skyType,srgb,limits.maxLayerCount);
+        lake->init(app,env,session,skyType,srgb,maxLayerCount);
         pointing.init();
         pointing.window.distance=.001f*app.windowMm;
         pointing.window.width=.001f*app.windowWidthMm;
@@ -141,12 +148,16 @@ out vec4 color;
 uniform highp sampler2D tex;
 uniform bool srgb;
 uniform int panelKind;
+uniform vec2 panelSize;
+uniform int edgeMode;
+uniform float fadeStrength;
+uniform int hoverStyle;
 uniform vec4 hover;
 uniform int lensCount;
 uniform vec4 lenses[8];
 uniform vec2 lightPoint;
 uniform int eye;
-uniform vec2 guide;
+uniform vec3 guide;
 // Thin clear glass. Preserve the alpha of the independent XR layer rather
 // than blurring the movie, so its moving light shows through the control.
 vec4 lensAt(vec2 p, vec4 a, vec4 c) {
@@ -175,30 +186,79 @@ vec4 lensAt(vec2 p, vec4 a, vec4 c) {
     float sheen=(.055-.021*local.y+.075*sweep+.038*bend)*inside;
     return mix(c,vec4(1.),clamp((spec+sheen)*f,0.,1.));
 }
+float roundedSdf(vec2 p, vec2 center, vec2 halfSize, float radius){
+    vec2 q=abs(p-center)-(halfSize-vec2(radius));
+    return length(max(q,vec2(0.)))+min(max(q.x,q.y),0.)-radius;
+}
 void main(){
     vec2 coord=panelKind>0?vec2(uv.x,1.-uv.y):vec2((float(eye)+uv.x)*.5,uv.y);
     vec4 c=texture(tex,coord);
     if(panelKind>0){
-        vec2 p=coord*vec2(1536.,(panelKind==6||panelKind==8)?1152.:640.);
+        vec2 p=coord*panelSize;
         for(int k=0;k<lensCount;k++)c=lensAt(p,lenses[k],c);
-        if(all(greaterThan(p,hover.xy))&&all(lessThan(p,hover.zw))){
-            // Brighten existing glyphs only. Hover is never a second button.
-            float white=min(c.r,min(c.g,c.b));
-            c=mix(c,vec4(1.),.28*smoothstep(.42,.80,white));
+        if(hover.z>hover.x&&hover.w>hover.y&&all(greaterThan(p,hover.xy))&&all(lessThan(p,hover.zw))){
+            if(hoverStyle==1){
+                vec2 hs=(hover.zw-hover.xy)*.5, hc=(hover.xy+hover.zw)*.5;
+                float sd=roundedSdf(p,hc,hs,18.);
+                float card=1.-smoothstep(-1.,1.,sd);
+                float rim=(1.-smoothstep(.8,2.6,abs(sd+1.2)))*card;
+                c.rgb=mix(c.rgb,vec3(.90,.96,1.)*max(c.a,.65),.14*card);
+                c.a=clamp(c.a+.10*card,0.,1.);
+                c.rgb=mix(c.rgb,vec3(1.)*c.a,.42*rim);
+                float indY=1.-smoothstep(2.,4.,abs(p.y-(hover.w-10.)));
+                float lx0=hover.x+hs.x*.65,lx1=hover.z-hs.x*.65;
+                float indX=smoothstep(lx0,lx0+10.,p.x)*(1.-smoothstep(lx1-10.,lx1,p.x));
+                float ind=indY*indX;
+                c=mix(c,vec4(.62,.85,.89,1.),ind);
+            }else{
+                // Brighten existing glyphs only. Hover is never a second button.
+                float white=min(c.r,min(c.g,c.b));
+                c=mix(c,vec4(1.),.28*smoothstep(.42,.80,white));
+            }
         }
         if(panelKind==3){
-            // The centre is on the panel. Only the two side markers have disparity.
-            vec2 s=p-vec2(768.,280.);
+            vec2 center=vec2(768.,274.);
+            vec2 s=p-center;
             float halfLine=abs(s.x);
-            if(s.y*guide.x>5.&&s.y*guide.x<75.){
+            if(s.y*guide.x>6.&&s.y*guide.x<72.){
                 vec3 tint=guide.x<0.?vec3(.45,.96,.86):vec3(1.,.73,.36);
                 c=mix(c,vec4(tint,1.),1.-smoothstep(2.5,3.5,halfLine));
             }
-            vec2 target=s-vec2(sign(s.x)*(192.+guide.y),0.);
-            float dist=length(target);
-            float ring=1.-smoothstep(1.4,2.7,abs(dist-21.));
-            c=mix(c,vec4(.93,.98,1.,1.),max(ring,1.-smoothstep(4.,5.,dist)));
+            if(s.x<0.){
+                vec2 nearCenter=vec2(-178.-guide.y*0.85-guide.z,0.);
+                float dist=length(s-nearCenter);
+                float ring=1.-smoothstep(1.2,2.2,abs(dist-22.));
+                float dotMask=1.-smoothstep(4.,5.,dist);
+                c=mix(c,vec4(.35,.95,.85,1.),max(ring,dotMask));
+            }else if(s.x>0.){
+                vec2 farCenter=vec2(178.+guide.y*0.85-guide.z,0.);
+                float dist=length(s-farCenter);
+                float ring=1.-smoothstep(1.2,2.2,abs(dist-22.));
+                float dotMask=1.-smoothstep(4.,5.,dist);
+                c=mix(c,vec4(1.,.96,.86,1.),max(ring,dotMask));
+            }
         }
+        bool fadeTarget=panelKind==6||panelKind==8||panelKind==9;
+        if(edgeMode==0&&fadeTarget){
+            float d=roundedSdf(p,panelSize*.5,panelSize*.5,28.);
+            float inside=1.-smoothstep(-.5,.5,d);
+            float rim=(1.-smoothstep(2.,4.5,abs(d+3.)))*inside;
+            c.a*=inside;
+            c.rgb=c.rgb*inside+vec3(.78,.92,1.)*c.a*.22*rim;
+        }else if(edgeMode==1&&fadeTarget){
+            float k=clamp(fadeStrength/.16,0.,8.);
+            float fx=smoothstep(0.,max(.025*k,1e-5),min(coord.x,1.-coord.x));
+            float fy=smoothstep(0.,max(.03*k,1e-5),min(coord.y,1.-coord.y));
+            float feather=fx*fy;
+            c=vec4(c.rgb*feather,c.a*feather);
+        }
+    }else if(edgeMode==0){
+        vec2 fp=vec2(uv.x,1.-uv.y)*panelSize;
+        float d=roundedSdf(fp,panelSize*.5,panelSize*.5,36.);
+        float inside=1.-smoothstep(-.5,.5,d);
+        float rim=(1.-smoothstep(2.,4.5,abs(d+3.)))*inside;
+        c.a*=inside;
+        c.rgb=c.rgb*inside+vec3(.78,.92,1.)*c.a*.18*rim;
     }
     if(srgb) {
         // Android's Canvas premultiplies in sRGB. OpenXR expects linear
@@ -219,6 +279,14 @@ void main(){
         sceneLenses=glGetUniformLocation(scene,"lenses[0]");
         sceneLightPoint=glGetUniformLocation(scene,"lightPoint");
         sceneGuide=glGetUniformLocation(scene,"guide");
+        scenePanelSize=glGetUniformLocation(scene,"panelSize");
+        sceneEdgeMode=glGetUniformLocation(scene,"edgeMode");
+        sceneFadeStrength=glGetUniformLocation(scene,"fadeStrength");
+        sceneHoverStyle=glGetUniformLocation(scene,"hoverStyle");
+        glUniform2f(scenePanelSize,1536,640);
+        glUniform1i(sceneEdgeMode,1);
+        glUniform1f(sceneFadeStrength,.16f);
+        glUniform1i(sceneHoverStyle,0);
         glUniform1i(sceneTex,0);
         glUniform1i(sceneSrgb,srgb);
         glcheck("XR init");
@@ -269,8 +337,10 @@ void main(){
         if(resize||lastRate!=int(std::lround(refresh.actual*10)))report(rejected);
     }
     void focusedState(bool v) {
+        app.xrFocused=v;
         if(focused==v)return;
         focused=v;
+        app.refresh();
         if(!v){controls->clear();pointing.cancelDrag();}
         if(v){
             app.center++;refresh.resume(session);stats=Clock::now();submitted=changes=0;
@@ -308,8 +378,13 @@ void main(){
         {
             std::lock_guard lock(app.uiMutex);
             panelKind=app.panel;
+            latchedMenuActive=app.menuActive.load();
             show=panelKind!=HIDDEN;menu=panelKind>=LIST&&panelKind!=TOOLS;
             previewShift=app.previewShift;
+            previewConv=app.previewConv;
+            playlistVisible=app.playlistVisible;
+            settingsVisible=app.settingsVisible;
+            dockVisible=app.dockVisible;
 #if PILI_TEST
             testX=app.aimX;testY=app.aimY;testClick=app.aimClick;
             if(testClick==1)app.aimClick=2;
@@ -320,6 +395,18 @@ void main(){
                 glass.assign(app.lenses,panelKind,when);
                 renderSet->upload(app);
             }
+            if(app.playlistVisible&&renderSet->playlistVersion!=app.playlistVersion&&!app.playlistUi.empty()){
+                playlistTargets=app.playlistTargets;
+                renderSet->uploadPlaylist(app);
+            }else if(!app.playlistVisible){
+                playlistTargets.clear();
+            }
+            if(app.settingsVisible&&renderSet->settingsVersion!=app.settingsVersion&&!app.settingsUi.empty()){
+                settingsTargets=app.settingsTargets;
+                renderSet->uploadSettings(app);
+            }else if(!app.settingsVisible){
+                settingsTargets.clear();
+            }
         }
         const int stream=app.stream;
         GLsync waitFence=nullptr;
@@ -328,7 +415,7 @@ void main(){
         {
         std::lock_guard lock(app.frameMutex);
         const uint64_t total=app.produced.load();
-        if(!total){slot=-1;app.reading=-1;return;}
+        if(!total){slot=-1;app.reading=-1;renderSet->filmId=0;renderSet->filmStream=0;return;}
         const int64_t period=app.outputPeriodNs.load();
         // Only re-anchor the presentation clock on stream change or a genuine >5%
         // cadence change (e.g. toggling interpolation). Small EMA jitter in frame
@@ -363,9 +450,10 @@ void main(){
         int wantedSlot=int((wanted-1)%app.frames.size());
         if(app.frames[wantedSlot].id!=wanted||app.frames[wantedSlot].stream!=stream)
             wantedSlot=app.latest;
-        if(wantedSlot<0||app.frames[wantedSlot].stream!=stream){
+        if(wantedSlot<0||app.frames[wantedSlot].id==0||app.frames[wantedSlot].stream!=stream){
             slot=-1;
             app.reading=-1;
+            renderSet->filmId=0;renderSet->filmStream=0;
             base=0;baseStream=-1;baseProduced=0;basePeriod=0;
             return;
         }
@@ -378,7 +466,7 @@ void main(){
                 waitFence=cur.fence;
                 cur.fence=nullptr;
             }
-            app.consumed=cur.id;
+            if(cur.id>app.consumed.load())app.consumed=cur.id;
             displayedId=cur.id;
             if(cur.mode!=displayedMode||cur.stream!=displayedStream||cur.strength!=displayedStrength||cur.width!=displayedWidth){
                 shouldLog=true;
@@ -415,7 +503,8 @@ void main(){
         auto& sw=renderSet->film[i];
         GLuint dest=sw.begin();
         bool copied=false;
-        if(copyImage&&cur.width==sw.w){
+        const int eMode=app.edgeMode.load();
+        if(copyImage&&cur.width==sw.w&&eMode!=0){
             while(glGetError()!=GL_NO_ERROR){}
             // Bitwise transfer. Input RGBA8 already contains display sRGB codes.
             copyImage(cur.tex,GL_TEXTURE_2D,0,i*cur.width,0,0,dest,GL_TEXTURE_2D,0,0,0,0,sw.w,sw.h,1);
@@ -428,6 +517,11 @@ void main(){
             glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,cur.tex);
             glUniform1i(scenePanelKind,0);
             glUniform1i(sceneEye,i);
+            glUniform2f(scenePanelSize,float(sw.w),float(sw.h));
+            glUniform1i(sceneEdgeMode,eMode);
+            glUniform1f(sceneFadeStrength,app.fadeStrength.load());
+            glUniform1i(sceneHoverStyle,0);
+            glUniform1i(sceneLensCount,0);
             glDrawArrays(GL_TRIANGLES,0,3);
         }
 #if PILI_TEST
@@ -443,15 +537,21 @@ void main(){
         sw.begin();
         glUseProgram(scene);
         glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,renderSet->hud);
-        glUniform1i(scenePanelKind,panelKind);
-        const auto& box=pointing.hover;
+        const bool dockPass=isTheaterKind(panelKind);
+        const auto& box=dockPass?pointing.dockHover:pointing.hover;
+        const bool isCardHover=isBrowseKind(panelKind)&&(box.right-box.left)>=260&&(box.bottom-box.top)>=190;
+        glUniform1i(scenePanelKind,dockPass?BAR:panelKind);
+        glUniform2f(scenePanelSize,float(PW),float(dockPass?PH:panelRows(panelKind)));
+        glUniform1i(sceneEdgeMode,app.edgeMode.load());
+        glUniform1f(sceneFadeStrength,app.fadeStrength.load());
+        glUniform1i(sceneHoverStyle,isCardHover?1:0);
         glUniform4f(sceneHover,box.left,box.top,box.right,box.bottom);
-        glUniform1i(sceneLensCount,glass.active);
-        if(glass.active){
+        glUniform1i(sceneLensCount,dockPass?0:glass.active);
+        if(!dockPass&&glass.active){
             glUniform4fv(sceneLenses,glass.active,glass.rects.data());
             glUniform2f(sceneLightPoint,glass.x,glass.y);
         }
-        glUniform2f(sceneGuide,i?1.f:-1.f,(i?1.f:-1.f)*previewShift);
+        glUniform3f(sceneGuide,i?1.f:-1.f,(i?1.f:-1.f)*previewShift,(i?1.f:-1.f)*previewConv);
         glDrawArrays(GL_TRIANGLES,0,3);
 #if PILI_TEST
         proof(sw,sample,"ui",i);
@@ -459,6 +559,44 @@ void main(){
         (void)sample;
 #endif
         glcheck("UI quad");
+        sw.end();
+    }
+    void updatePlaylist(){
+        auto& sw=renderSet->playlist;
+        if(!sw.valid&&renderSet->playlistTex==0)return;
+        sw.begin();
+        glUseProgram(scene);
+        glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,renderSet->playlistTex);
+        glUniform1i(scenePanelKind,THEATER_DUAL);
+        glUniform2f(scenePanelSize,PLAYLIST_W,PLAYLIST_H);
+        glUniform1i(sceneEdgeMode,app.edgeMode.load());
+        glUniform1f(sceneFadeStrength,app.fadeStrength.load());
+        glUniform1i(sceneHoverStyle,1);
+        const auto& box=pointing.playlistHover;
+        glUniform4f(sceneHover,box.left,box.top,box.right,box.bottom);
+        glUniform1i(sceneLensCount,0);
+        glUniform3f(sceneGuide,0,0,0);
+        glDrawArrays(GL_TRIANGLES,0,3);
+        glcheck("playlist quad");
+        sw.end();
+    }
+    void updateSettings(){
+        auto& sw=renderSet->settings;
+        if(!sw.valid&&renderSet->settingsTex==0)return;
+        sw.begin();
+        glUseProgram(scene);
+        glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,renderSet->settingsTex);
+        glUniform1i(scenePanelKind,THEATER_DUAL);
+        glUniform2f(scenePanelSize,SETTINGS_W,SETTINGS_H);
+        glUniform1i(sceneEdgeMode,app.edgeMode.load());
+        glUniform1f(sceneFadeStrength,app.fadeStrength.load());
+        glUniform1i(sceneHoverStyle,1);
+        const auto& box=pointing.settingsHover;
+        glUniform4f(sceneHover,box.left,box.top,box.right,box.bottom);
+        glUniform1i(sceneLensCount,0);
+        glUniform3f(sceneGuide,0,0,0);
+        glDrawArrays(GL_TRIANGLES,0,3);
+        glcheck("settings quad");
         sw.end();
     }
     bool render(XrTime when,LayerList& layers){
@@ -496,7 +634,6 @@ void main(){
             }
         }
         latch(when);
-        pointing.update(*controls,origin,screen,panelKind,targets,testX,testY,testClick);
         std::string sample;
 #if PILI_TEST
         {
@@ -509,22 +646,48 @@ void main(){
         }
 #endif
         RenderSet& r=*renderSet;
-        // Browsing pauses the movie and keeps the film quad visible behind the
-        // list panel, including the home page. Returning from playback therefore
-        // leaves the last stereo frame on screen beside the browse window.
-        const bool film=(slot>=0&&panelKind!=CALIBRATION) ||
-                        (isBrowseKind(panelKind)&&r.filmId!=0);
+        const bool theaterMode=isTheaterKind(panelKind);
+        const bool plOpen=playlistVisible&&panelKind==THEATER_DUAL;
+        const bool setOpen=settingsVisible;
+        // Home, browse and playlist pages own the frame: never leave a stale movie quad
+        // behind them, even across transient frames before menuActive settles.
+        const bool film=!latchedMenuActive&&windowSpec(panelKind).filmVisible&&(slot>=0||r.filmId!=0)&&
+            panelKind!=CALIBRATION&&panelKind!=BROWSE_HOME&&panelKind!=BROWSE&&panelKind!=LIST&&panelKind!=LOADING;
+        if(!film&&(isBrowseKind(panelKind)||panelKind==LIST||latchedMenuActive)){
+            r.filmId=0;r.filmStream=0;
+            slot=-1;
+            std::lock_guard lock(app.frameMutex);
+            app.reading=-1;
+        }
+        const int activeStream=app.stream.load();
+        if(activeStream==0||(r.filmId!=0&&r.filmStream!=activeStream)){
+            r.filmId=0;r.filmStream=0;
+        }
+        auto room=[&](uint32_t n){
+            return layers.count+n<=12&&layers.count+n+1<=maxLayerCount;
+        };
         const bool panel=show&&r.hudVersion!=0;
-        const bool pointers=panel&&(pointing.rays[0].visible||pointing.rays[1].visible);
+        const bool dockOpen=theaterMode&&panel&&dockVisible;
+        const std::vector<Target> noPlaylistTargets;
+        pointing.update(*controls,origin,screen,panelKind,targets,testX,testY,testClick,
+                        plOpen?playlistTargets:noPlaylistTargets,plOpen,dockOpen,
+                        setOpen?settingsTargets:noPlaylistTargets,setOpen);
+        const bool pointers=(panel||theaterMode)&&(pointing.rays[0].visible||pointing.rays[1].visible);
+        const int curEdge=app.edgeMode.load();
+        const float curFade=app.fadeStrength.load();
+        const bool edgeChanged=curEdge!=drawnEdgeMode||std::abs(curFade-drawnFadeStrength)>1e-4f;
+        const bool filmAlpha=true;
         const auto visibility=[](int i){return i?XR_EYE_VISIBILITY_RIGHT:XR_EYE_VISIBILITY_LEFT;};
-        if(lake)lake->submit(layers,local,views);
+        if(lake){
+            const uint32_t skyLayers=lake->layout==0?uint32_t(std::max(lake->faces,1)):1u;
+            if(room(skyLayers))lake->submit(layers,local,views);
+        }
         if(film){
             auto pose=pointing.film.pose(origin);
             if(slot>=0){
                 Frame& cur=app.frames[slot];
                 Frame snap{};
                 bool validSnap=false;
-                const int activeStream=app.stream.load();
                 {
                     std::lock_guard lock(app.frameMutex);
                     snap.id=cur.id;
@@ -536,27 +699,23 @@ void main(){
                 }
                 if(!validSnap){
                     slot=-1;
-                    if(snap.stream!=activeStream&&!isBrowseKind(panelKind)){
-                        r.filmId=0;
-                    }else if(r.filmId!=0){
+                    if(snap.stream!=activeStream||r.filmStream!=activeStream){
+                        r.filmId=0;r.filmStream=0;
+                    }else if(r.filmId!=0&&room(2)){
                         for(int i=0;i<2;i++)
-                            layers.quad(local,r.film[i],pose,pointing.film.width,visibility(i),false);
+                            layers.quad(local,r.film[i],pose,pointing.film.width,visibility(i),filmAlpha);
                     }
                 }else{
                     bool filmUpdated=false;
                     for(int i=0;i<2;i++){
-                        // Browsing pauses the movie. Keep the last film swapchain image
-                        // stable while the list UI is active so the two composition
-                        // layers cannot flash during UI repaints. Refresh it once when
-                        // the film swapchain is new.
-                        if(r.filmId==0||(!isBrowseKind(panelKind)&&r.filmId!=snap.id)||!sample.empty()){
+                        if(r.filmId==0||r.filmId!=snap.id||edgeChanged||!sample.empty()){
                             updateFilm(snap,i,sample);
                             filmUpdated=true;
                         }
-                        layers.quad(local,r.film[i],pose,pointing.film.width,visibility(i),false);
+                        if(room(2))layers.quad(local,r.film[i],pose,pointing.film.width,visibility(i),filmAlpha);
                     }
                     if(filmUpdated){
-                        r.filmId=snap.id;
+                        r.filmId=snap.id;r.filmStream=snap.stream;
                         GLsync newFence=glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);
                         glFlush();
                         GLsync oldFence=nullptr;
@@ -568,22 +727,54 @@ void main(){
                         if(oldFence)glDeleteSync(oldFence);
                     }
                 }
-            }else{
+            }else if(r.filmId!=0&&r.filmStream==activeStream&&room(2)){
                 for(int i=0;i<2;i++)
-                    layers.quad(local,r.film[i],pose,pointing.film.width,visibility(i),false);
+                    layers.quad(local,r.film[i],pose,pointing.film.width,visibility(i),filmAlpha);
             }
         }
-        if(panel){
+        if(panel&&theaterMode){
+            if(dockOpen&&room(1)){
+                if(panelKind!=r.drawnPanel||r.hudVersion!=r.drawnVersion||
+                   r.lastHover!=pointing.dockHover.id||edgeChanged||!r.ui[0].valid||!sample.empty()){
+                    updateUI(0,sample);
+                    r.drawnVersion=r.hudVersion;r.drawnPanel=panelKind;r.lastHover=pointing.dockHover.id;
+                }
+                layers.quad(local,r.ui[0],dockPose(origin,pointing.film),pointing.film.width,XR_EYE_VISIBILITY_BOTH,true);
+            }
+        }
+        if(theaterMode&&panelKind==THEATER_DUAL&&plOpen&&r.playlistVersion!=0&&room(1)){
+            if(r.playlistVersion!=r.drawnPlaylistVersion||r.lastPlaylistHover!=pointing.playlistHover.id||
+               edgeChanged||!r.playlist.valid){
+                updatePlaylist();
+                r.drawnPlaylistVersion=r.playlistVersion;r.lastPlaylistHover=pointing.playlistHover.id;
+            }
+            float plW,plH;playlistDimensions(pointing.film.width,plW,plH);
+            layers.quad(local,r.playlist,playlistPose(origin,pointing.film),plW,XR_EYE_VISIBILITY_BOTH,true);
+        }
+        if(theaterMode&&setOpen&&r.settingsVersion!=0&&room(1)){
+            if(r.settingsVersion!=r.drawnSettingsVersion||r.lastSettingsHover!=pointing.settingsHover.id||
+               edgeChanged||!r.settings.valid){
+                updateSettings();
+                r.drawnSettingsVersion=r.settingsVersion;r.lastSettingsHover=pointing.settingsHover.id;
+            }
+            float setW,setH;playlistDimensions(pointing.film.width,setW,setH);
+            layers.quad(local,r.settings,settingsPose(origin,pointing.film),setW,XR_EYE_VISIBILITY_BOTH,true);
+        }
+        if(panel&&!theaterMode){
             bool stereo=panelKind==CALIBRATION;
             bool moving=glass.update(when,pointing.rays[pointing.owner],!pointing.stick);
             for(int i=0;i<(stereo?2:1);i++){
                 if(moving||panelKind!=r.drawnPanel||r.hudVersion!=r.drawnVersion||
-                   r.lastHover!=pointing.hover.id||!sample.empty())updateUI(i,sample);
-                layers.quad(local,r.panelSwap(panelKind,i),pointing.planeFor(origin,panelKind,screen),pointing.width(panelKind),
+                   r.lastHover!=pointing.hover.id||edgeChanged||!sample.empty())updateUI(i,sample);
+                if(!room(1))break;
+                auto pose=pointing.planeFor(origin,panelKind,screen);
+                float w=pointing.width(panelKind);
+                layers.quad(local,r.panelSwap(panelKind,i),pose,w,
                     stereo?visibility(i):XR_EYE_VISIBILITY_BOTH,true);
             }
             r.drawnVersion=r.hudVersion;r.drawnPanel=panelKind;r.lastHover=pointing.hover.id;
         }
+        drawnEdgeMode=curEdge;drawnFadeStrength=curFade;
         // The last, transparent projection holds only the 3D controller beams.
         // Film and UI never pass through its eye buffers.
         for(int i=0;i<2;i++){
@@ -677,7 +868,18 @@ void main(){
     ~Theater(){
         app.requestStop();
         if(worker.joinable())worker.join();
-        if(running)xrRequestExitSession(session);
+        if(running&&session){
+            try{
+                xrRequestExitSession(session);
+                const auto deadline=Clock::now()+500ms;
+                while(running&&Clock::now()<deadline){
+                    events();
+                    if(running)std::this_thread::sleep_for(5ms);
+                }
+            }catch(const std::exception& e){
+                LOGE("teardown drain: %s",e.what());
+            }catch(...){}
+        }
         controls.reset();
         lake.reset();
         renderSet.reset();

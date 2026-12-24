@@ -26,8 +26,7 @@ object GuestGallery {
             val hits=JSONArray()
             for(t in h.ui.targets) {
                 // Retain geometry only. Do not embed URIs in this offline viewer.
-                val key=if(t.key.startsWith("card:")) t.key.split(':').take(2).joinToString(":")
-                    else if(t.key.startsWith("hero:cover")) "hero:cover" else t.key
+                val key=if(t.key.startsWith("card:")) t.key.split(':').take(2).joinToString(":") else t.key
                 hits.put(JSONArray(listOf(key,t.box.x,t.box.y,t.box.w,t.box.h)))
             }
             bounds.put(name,hits)
@@ -54,26 +53,31 @@ object GuestGallery {
             shot("popular")
             h.ui.go(Route.SEARCH)
             h.ui.type("海洋纪录片")
+            h.flushDelayed()
             shot("search")
             h.ui.search("海洋纪录片")
             shot("results")
             val results=h.ui.page.list.toList()
-            val found=results.firstOrNull { it.id=="BV1oh411C7yF" } ?: results.first { it.duration>90 && it.title.contains("海") }
-            h.ui.detail(found)
-            shot("detail")
-            if ((h.ui.page.meta?.parts?.size ?: 0)>1) {
-                h.ui.sub(Route.PARTS)
-                shot("parts")
+            val found=results.firstOrNull { it.id=="BV1oh411C7yF" }
+                ?: results.firstOrNull { it.duration>90 && it.title.contains("海") }
+                ?: results.firstOrNull()
+            if(found!=null) {
+                h.ui.detail(found)
+                shot("detail")
+                if ((h.ui.page.meta?.parts?.size ?: 0)>1) {
+                    h.ui.sub(Route.PARTS)
+                    shot("parts")
+                    h.ui.back()
+                }
+                h.ui.sub(Route.INTRO)
+                shot("intro")
                 h.ui.back()
+                h.ui.sub(Route.RELATED)
+                shot("related")
+                h.ui.back()
+                h.ui.sub(Route.COMMENTS)
+                shot("comments")
             }
-            h.ui.sub(Route.INTRO)
-            shot("intro")
-            h.ui.back()
-            h.ui.sub(Route.RELATED)
-            shot("related")
-            h.ui.back()
-            h.ui.sub(Route.COMMENTS)
-            shot("comments")
             h.ui.go(Route.HOME)
             h.ui.go(Route.FOLLOW)
             shot("follow")

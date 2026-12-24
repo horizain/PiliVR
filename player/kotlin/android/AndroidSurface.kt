@@ -22,15 +22,13 @@ import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 
 /** Decode only the covers of visible cards. All cache mutations and repaint callbacks run on main. */
-internal class Covers(private val app: MainActivity) {
+internal class Covers(val app: MainActivity) {
     private val pool=Executors.newFixedThreadPool(3)
     private val localPool=Executors.newSingleThreadExecutor()
     private val cache=object: LruCache<String,Bitmap>(28*1024*1024) {
         override fun sizeOf(key:String,value:Bitmap)=value.allocationByteCount
     }
     private val jobs=mutableSetOf<String>()
-    // Keep the last successful cover visible while a refresh or cache refill is in flight.
-    private val stable=LinkedHashMap<String,Bitmap>(64,0.75f,true)
     private val visible=java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val failures=mutableMapOf<String,Long>()
     private var redraw=false
@@ -41,8 +39,7 @@ internal class Covers(private val app: MainActivity) {
 
     fun get(ref:String):Bitmap? {
         visible.add(ref)
-        cache.get(ref)?.let { stable[ref]=it; return it }
-        stable[ref]?.let { return it }
+        cache.get(ref)?.let { return it }
         if(closed || ref in jobs || (failures[ref] ?: 0)>SystemClock.uptimeMillis()) return null
         jobs.add(ref)
         val file=ref=="demo" || ref.startsWith("content://")
@@ -61,18 +58,16 @@ internal class Covers(private val app: MainActivity) {
                     jobs.remove(ref)
                     if (image!=null) {
                         cache.put(ref,image)
-                        stable[ref]=image
-                        while(stable.size>64) stable.remove(stable.entries.first().key)
                         failures.remove(ref)
                     } else {
                         if(failures.size>=128) failures.clear()
                         failures[ref]=SystemClock.uptimeMillis()+10_000
                     }
-                    if(!redraw && ref in visible && app.browsing()) {
+                    if(!redraw && ref in visible && (app.browsing() || app.theaterActive())) {
                         redraw=true
                         app.ui.postDelayed({
                             redraw=false
-                            if(!closed && app.browsing() && app.resumed) app.repaint()
+                            if(!closed && (app.browsing() || app.theaterActive()) && app.resumed) app.repaint()
                         },75)
                     }
                 }
@@ -89,7 +84,7 @@ internal class Covers(private val app: MainActivity) {
                 if (it.declaredLength>0) meta.setDataSource(it.fileDescriptor,it.startOffset,it.declaredLength)
                 else meta.setDataSource(it.fileDescriptor)
                 val at=if (key=="demo") 5_000_000L else 9_000_000L
-                return meta.getScaledFrameAtTime(at,MediaMetadataRetriever.OPTION_CLOSEST_SYNC,960,540)
+                return meta.getScaledFrameAtTime(at,MediaMetadataRetriever.OPTION_CLOSEST_SYNC,480,270)
             }
         } finally { meta.release() }
         return null
@@ -103,7 +98,8 @@ internal class Covers(private val app: MainActivity) {
 }
 
 internal object CoverDecoder {
-    fun decode(bytes:ByteArray):Bitmap? {
+    @JvmOverloads
+    fun decode(bytes:ByteArray, maxW:Int=480, maxH:Int=270):Bitmap? {
         val opts=BitmapFactory.Options()
         opts.inSampleSize=1
         opts.inJustDecodeBounds=true
@@ -111,7 +107,7 @@ internal object CoverDecoder {
         if(opts.outWidth !in 1..12000 || opts.outHeight !in 1..12000) return null
         opts.inJustDecodeBounds=false
         var sample=1
-        while(opts.outWidth/sample>1500 || opts.outHeight/sample>1024) sample*=2
+        while(sample<64 && opts.outWidth/(sample*2)>=maxW && opts.outHeight/(sample*2)>=maxH) sample*=2
         opts.inSampleSize=sample
         opts.inPreferredConfig=Bitmap.Config.ARGB_8888
         return BitmapFactory.decodeByteArray(bytes,0,bytes.size,opts)
@@ -158,7 +154,7 @@ internal class AndroidSurface(private val covers:Covers):Surface2D {
         }
     }
     fun finish(hits:IntArray)=if(lenses.isEmpty())hits else hits+lenses.toIntArray()
-    fun frame(c:Canvas) { canvas=c;covers.begin();clearLenses();clipped=false }
+    fun frame(c:Canvas, resetCovers: Boolean = true) { canvas=c;if(resetCovers)covers.begin();clearLenses();clipped=false }
     override fun beginList(top:Int,bottom:Int,offset:Int) {
         clipped=true
         canvas.save()
@@ -166,14 +162,21 @@ internal class AndroidSurface(private val covers:Covers):Surface2D {
         canvas.translate(0f,-offset.toFloat())
     }
     override fun endList(){canvas.restore();clipped=false}
+    override fun beginClip(b:Box,offsetY:Int) {
+        clipped=true
+        canvas.save()
+        canvas.clipRect(b.x,b.y,b.r,b.b)
+        if(offsetY!=0)canvas.translate(0f,-offsetY.toFloat())
+    }
+    override fun endClip(){canvas.restore();clipped=false}
     fun clearCode() { symbol=null;codeFor="" }
     override fun backdrop(frame:Box) {
         // Cache only the diffuse background. Text, controls and images always render at
         // the selected display resolution, and the native cursor never needs a Canvas repaint.
-        // The browse layer is 1536x1152 logical units. Keep the cached
-        // backdrop at the same 4:3 aspect; the active Canvas is already
+        // The browse layer is 1536x1344 logical units (7/8 ratio). Keep the cached
+        // backdrop at the same aspect; the active Canvas is already
         // scaled to display pixels, so draw it in logical coordinates.
-        val dark=background ?: Bitmap.createBitmap(768,576,Bitmap.Config.ARGB_8888).also {
+        val dark=background ?: Bitmap.createBitmap(768,672,Bitmap.Config.ARGB_8888).also {
             val current=canvas
             canvas=Canvas(it).apply{scale(.5f,.5f)}
             super.backdrop(frame)
@@ -181,7 +184,7 @@ internal class AndroidSurface(private val covers:Covers):Surface2D {
             background=it
         }
         p.color=-1
-        box.set(0f,0f,1536f,1152f)
+        box.set(0f,0f,1536f,1344f)
         canvas.drawBitmap(dark,null,box,p)
     }
     private fun rect(b:Box,r:Int) {
@@ -241,6 +244,9 @@ internal class AndroidSurface(private val covers:Covers):Surface2D {
     }
     override fun photo(ref:String,b:Box,radius:Int):Boolean {
         val bmp=covers.get(ref) ?: return false
+        return drawCover(bmp,b,radius)
+    }
+    private fun drawCover(bmp:Bitmap,b:Box,radius:Int):Boolean {
         val scale=maxOf(b.w.toFloat()/bmp.width,b.h.toFloat()/bmp.height)
         mat.setScale(scale,scale)
         mat.postTranslate(b.x+(b.w-scale*bmp.width)/2,b.y+(b.h-scale*bmp.height)/2)

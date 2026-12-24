@@ -20,6 +20,34 @@ interface Surface2D {
     fun measure(s: String, size: Int, bold: Boolean): Float
     fun photo(ref: String, b: Box, radius: Int): Boolean
     fun code(link: String, b: Box)
+    fun beginClip(b: Box, offsetY: Int = 0) { beginList(b.y, b.b, offsetY) }
+    fun endClip() { endList() }
+    fun backdropLight(frame: Box, edgeMode: EdgeMode = EdgeMode.FADE, fadeStrength: Float = 0.16f) {
+        val soft = edgeMode == EdgeMode.FADE
+        val strength = fadeStrength.coerceIn(0.08f, 0.45f)
+        if (!soft) {
+            glow(frame.inset(-8), 60, frame.cx, frame.b - 20, frame.w / 2, 0x2017171a)
+            gradient(frame, 50, 0xf7ffffff.toInt(), 0xe8f1f1ed.toInt())
+            glow(frame, 50, frame.x + 180, frame.y - 30, 720, 0x66ffffff)
+            edge(frame, 50, 0xe8ffffff.toInt(), 2f)
+            gradient(Box(frame.x + 48, frame.y + 1, frame.w - 96, 3), 2, 0x00ffffff, 0xf2ffffff.toInt(), true)
+        } else {
+            val t = ((strength - 0.08f) / 0.37f).coerceIn(0f, 1f)
+            val alpha = (0xee - (t * (0xee - 0xd0)).toInt()).coerceIn(0xd0, 0xee)
+            gradient(frame, 48, (alpha shl 24) or 0x00f7f6f2, (alpha shl 24) or 0x00ecece8)
+            glow(frame, 48, frame.x + 240, frame.y - 40, 860, 0x3affffff)
+        }
+    }
+    fun backdropDarkPane(frame: Box, edgeMode: EdgeMode = EdgeMode.FADE) {
+        if (edgeMode == EdgeMode.GLASS) {
+            gradient(frame, 28, 0xd918202b.toInt(), 0xdc101722.toInt())
+            edge(frame, 28, 0x36ffffff, 1.2f)
+            gradient(Box(frame.x + 28, frame.y + 1, frame.w - 56, 2), 1, 0x48ffffff, 0x00ffffff, true)
+        } else {
+            gradient(frame, 28, 0xa8101722.toInt(), 0xa80b111b.toInt())
+            edge(frame, 28, 0x16ffffff, 1f)
+        }
+    }
     fun backdrop(frame: Box) {
         gradient(frame,56,0xb41c1c1c.toInt(),0xcc101010.toInt())
         glow(frame,56,144,115,729,0x18ffffff)
@@ -41,7 +69,8 @@ internal val WARM = 0xffffc894.toInt()
 
 internal enum class Icon {
     PLAY, BACK, NEXT, UP, SEARCH, ACCOUNT, HEART, CLOCK, SAVED, HOME, SLIDERS, LOCAL, HISTORY, ADD,
-    EYE, SCREEN, STAR, CHECK, CLOSE, MORE, DELETE, RELOAD, KEYBOARD, EXIT, COMMENT, LIST, AIM, DEPTH, LAYERS, DOWN
+    EYE, SCREEN, STAR, CHECK, CLOSE, MORE, DELETE, RELOAD, KEYBOARD, EXIT, COMMENT, LIST, AIM, DEPTH, LAYERS, DOWN,
+    SPLIT, EXPAND, MINUS, PLUS
 }
 
 internal fun Surface2D.icon(kind: Icon, x: Int, y: Int, size: Int, color: Int) {
@@ -115,5 +144,9 @@ internal fun Surface2D.icon(kind: Icon, x: Int, y: Int, size: Int, color: Int) {
         Icon.COMMENT -> {line(4,5,28,5,28,22,15,22,9,28,9,22,4,22,4,5);line(10,13,22,13)}
         Icon.LIST -> for (i in 7..25 step 9) {circle(5,i,2,true);line(11,i,28,i)}
         Icon.AIM -> {circle(16,16,10);circle(16,16,2,true);line(16,2,16,7);line(16,25,16,30);line(2,16,7,16);line(25,16,30,16)}
+        Icon.SPLIT -> {line(3,5,29,5,29,27,3,27,3,5);line(13,5,13,27)}
+        Icon.EXPAND -> {line(4,12,4,4,12,4);line(20,4,28,4,28,12);line(4,20,4,28,12,28);line(28,20,28,28,20,28)}
+        Icon.MINUS -> line(6,16,26,16)
+        Icon.PLUS -> {line(5,16,27,16);line(16,5,16,27)}
     }
 }

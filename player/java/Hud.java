@@ -18,18 +18,22 @@ import static dev.pilivr.zipplayer.MainActivity.*;
 final class Hud {
     static final String[] LEVEL={"2D","轻微","标准","增强"};
     static final int INK=0xfffafafa, DIM=0xcfffffff, MINT=0xffffffff;
-    Bitmap image;
-    Canvas c;
+    static final int IPD_TRACK_L=1074, IPD_TRACK_R=1430;
+    Bitmap image,playlistImage,sideSettingsImage;
+    Canvas c,playlistCanvas,sideSettingsCanvas;
     final TextPaint p=new TextPaint(Paint.ANTI_ALIAS_FLAG|Paint.SUBPIXEL_TEXT_FLAG);
     private final int[] rects=new int[5*32];
     private int used=0;
-    private int[] browseTargets;
+    private int[] browseTargets,playlistTargetsCache,sideSettingsTargetsCache;
     private void hit(int id,int x,int y,int w,int h){
         rects[used++]=id;rects[used++]=x;rects[used++]=y;
         rects[used++]=x+w;rects[used++]=y+h;
     }
     int[] targets(){return browseTargets!=null?browseTargets:Arrays.copyOf(rects,used);}
-    static float seekRatio(int x){return Math.max(0,Math.min(1,(x-(float)Cinema.L)/(Cinema.R-Cinema.L)));}
+    int[] playlistTargets(){return playlistTargetsCache!=null?playlistTargetsCache:new int[0];}
+    int[] sideSettingsTargets(){return sideSettingsTargetsCache!=null?sideSettingsTargetsCache:new int[0];}
+    static float seekRatio(int x){return Cinema.seekRatio(x,false);}
+    static float seekRatio(int x,boolean dock){return Cinema.seekRatio(x,dock);}
     static String resolution(int w){return "DA2 "+w+" × "+Cinema.depthHeight(w);}
     void box(float x,float y,float r,float b,float rad,int col){
         p.setColor(col);c.drawRoundRect(x,y,r,b,rad,rad,p);
@@ -67,7 +71,7 @@ final class Hud {
     Bitmap draw(MainActivity a){
         int width=a.display.eye;
         boolean browse=a.browsing();
-        int height=browse?width*3/4:width*5/12;
+        int height=browse?width*7/8:width*5/12;
         if(image==null||image.getWidth()!=width||image.getHeight()!=height){
             if(image!=null)image.recycle();
             image=Bitmap.createBitmap(width,height,Bitmap.Config.ARGB_8888);
@@ -84,16 +88,48 @@ final class Hud {
             box(336,174,1200,466,38,0x800e0e0e);
             mark(432,252);
             line("PiliVR  3D",500,293,54,INK,true,600);
-            line(a.failure.isEmpty()?"正在准备 ZipDepth 三档模型…":a.failure,418,386,36,DIM,false,744);
+            line(a.failure.isEmpty()?"正在准备 DA2 立体模型…":a.failure,418,386,36,DIM,false,744);
         }else bar(a);
         return image;
+    }
+    Bitmap drawPlaylist(MainActivity a){
+        int pw=Math.max(64,(a.display.eye*420/1536)&~3);
+        int ph=Math.max(64,(a.display.eye*820/1536)&~3);
+        if(playlistImage==null||playlistImage.getWidth()!=pw||playlistImage.getHeight()!=ph){
+            if(playlistImage!=null)playlistImage.recycle();
+            playlistImage=Bitmap.createBitmap(pw,ph,Bitmap.Config.ARGB_8888);
+            playlistCanvas=new Canvas(playlistImage);
+            playlistCanvas.scale(pw/420f,ph/820f);
+        }
+        playlistCanvas.drawColor(Color.TRANSPARENT,PorterDuff.Mode.CLEAR);
+        playlistTargetsCache=a.browser.playlist(playlistCanvas);
+        return playlistImage;
+    }
+    Bitmap drawSideSettings(MainActivity a){
+        int pw=Math.max(64,(a.display.eye*420/1536)&~3);
+        int ph=Math.max(64,(a.display.eye*820/1536)&~3);
+        if(sideSettingsImage==null||sideSettingsImage.getWidth()!=pw||sideSettingsImage.getHeight()!=ph){
+            if(sideSettingsImage!=null)sideSettingsImage.recycle();
+            sideSettingsImage=Bitmap.createBitmap(pw,ph,Bitmap.Config.ARGB_8888);
+            sideSettingsCanvas=new Canvas(sideSettingsImage);
+            sideSettingsCanvas.scale(pw/420f,ph/820f);
+        }
+        sideSettingsCanvas.drawColor(Color.TRANSPARENT,PorterDuff.Mode.CLEAR);
+        sideSettingsTargetsCache=a.browser.sideSettings(sideSettingsCanvas,buildNowPlaying(a));
+        return sideSettingsImage;
     }
     void list(MainActivity a){
         box(42,10,1494,630,40,0x9d101010);
         mark(98,51);
         line("本地片单",160,91,44,INK,true,330);
-        int files=a.library.files.size(),samples=Library.SAMPLE_KEYS.length;
-        int media=files+samples,nf=media+2,first=a.firstRow();
+        java.util.List<String> fileList=a.library.snapshotFiles();
+        int files=fileList.size();
+        int media=files,nf=media+2;
+        java.util.ArrayList<String> titles=new java.util.ArrayList<>();
+        for(String key:fileList)titles.add(a.library.title(key));
+        titles.add("1080P 测试片");titles.add("打开其他视频");titles.add("瞳距与标定");titles.add("银幕设置");
+        titles.add("切换音轨");titles.add(a.strength==0?"恢复 3D":"对比 2D 原画");titles.add("从头播放");titles.add("退出播放器");
+        int first=Math.max(0,Math.min(a.firstRow(),Math.max(0,(nf-1)/5*5)));
         line("播放设置",1033,88,37,INK,true,350);
         if(nf>5){
             if(first>0)button(PREV,"上一页",480,34,156,68,false);
@@ -104,20 +140,19 @@ final class Hud {
         for(int i=first;i<Math.min(first+5,nf);i++){
             int y=128+(i-first)*82;
             boolean on=i==a.selected;
-            boolean current=(i<files&&a.library.files.get(i).equals(a.playingKey))||
-                (i>=files&&i<media&&Library.SAMPLE_KEYS[i-files].equals(a.playingKey))||
+            boolean current=(i<files&&fileList.get(i).equals(a.playingKey))||
                 (i==media&&Library.DEMO.equals(a.playingKey));
             if(on)hit(-1,88,y,844,74);
             if(current)box(110,y+27,130,y+47,10,MINT);
-            line(a.rows.get(i),150,y+50,35,INK,on,544);
+            line(titles.get(i),150,y+50,35,INK,on,544);
             String label=i<files?(current?"当前影片":"影片"):
-                i<media?"SBS 对照":i==media?"12 秒测试":"文件选择器";
+                i==media?"12 秒测试":"文件选择器";
             line(label,714,y+48,27,DIM,false,206);
             hit(ROW+i,88,y,844,74);
         }
         for(int j=0;j<6;j++){
             int i=nf+j;
-            button(ROW+i,a.rows.get(i),1018,118+j*70,425,62,a.selected==i);
+            button(ROW+i,titles.get(i),1018,118+j*70,425,62,a.selected==i);
         }
         line("指向后扣扳机或按摇杆   ·   A / X 确认   ·   B / Y 返回",96,591,29,DIM,false,1106);
         button(MENU,"B / Y  返回",1216,549,224,62,false);
@@ -147,7 +182,7 @@ final class Hud {
         mark(99,48);
         line("银幕设置",159,87,43,INK,true,385);
         line("水平视角  "+d.angle()+"°",540,83,31,DIM,false,315);
-        line(a.strength==0?"2D 原画":"ZipDepth   "+a.mode,866,83,31,DIM,false,324);
+        line(a.strength==0?"2D 原画":"DA2   "+a.mode,866,83,31,DIM,false,324);
         centered("实际  "+rate(a),1330,83,31,a.rateTenths>=895?MINT:0xffffca80,true,254);
         box(94,115,1442,118,1,0x32ffffff);
         line("单眼渲染",98,182,35,a.screenIndex==0?MINT:INK,true,202);
@@ -171,58 +206,133 @@ final class Hud {
     String mm(int tenths){
         return tenths==0?"读取中":String.format(Locale.ROOT,"%.1f mm",tenths/10f);
     }
+    private void calCard(float x,float y,float w,float h,int fill,int border){
+        if(border!=0){
+            box(x,y,x+w,y+h,16,border);
+            box(x+2,y+2,x+w-2,y+h-2,14,fill);
+        }else box(x,y,x+w,y+h,15,fill);
+    }
+    private void calButton(int id,String label,int x,int y,int w,int h,boolean on,boolean primary,float size){
+        int border=on&&!primary?0xff74f4dc:0;
+        int fill=primary?0xff74f4dc:(on?0xff1c3d38:0xff222d38);
+        calCard(x,y,w,h,fill,border);
+        centered(label,x+w*.5f,y+h*.5f+size*.35f,size,primary?0xff0b1c1a:(on?0xffa2f9e8:INK),on||primary,w-14);
+        hit(id,x,y,w,h);
+    }
     void calibrate(MainActivity a){
-        box(40,10,1496,630,40,0xb4111111);
-        mark(92,49);
-        line("瞳距与辅助标定",152,87,42,INK,true,585);
-        line("单眼看刻度是否清晰，双眼看中央十字能否对齐",705,83,30,DIM,false,755);
-        box(92,116,1444,119,1,0x32ffffff);
+        final int mint=0xff74f4dc,amber=0xffffbb5d;
+        box(40,10,1496,630,40,0xd90d141c);
+        box(76,32,84,74,4,mint);
+        line("瞳距与立体舒适度标定",98,64,38,INK,true,680);
+        line("双眼注视中央十字：青/橙竖线对齐且左右深浅环清晰无重影即最佳",98,98,23,DIM,false,1000);
+        float deg=a.comfortDisparityDeg(a.draftTenths,a.draftConvSteps);
+        boolean comfy=deg<=0.85f;
+        box(1150,30,1460,90,28,comfy?0x2e74f4dc:0x3dffbb5d);
+        centered(String.format(Locale.ROOT,"%s %.2f° %s",comfy?"✓":"!",deg,comfy?"舒适融合区":"立体偏强"),
+            1305,67,25,comfy?mint:amber,true,294);
+        box(76,112,1460,114,1,0x24ffffff);
+        box(486,130,488,498,1,0x20ffffff);
+        box(1044,130,1046,498,1,0x20ffffff);
+
         int sel=CAL_ACTIONS[a.calIndex];
-        line("01   镜片瞳距",100,177,34,MINT,true,420);
-        line(mm(a.systemTenths),100,254,57,INK,true,412);
-        line("OpenXR 返回的眼位间距",100,308,28,DIM,false,420);
-        line("镜片由 PICO 系统调节",100,356,28,DIM,false,420);
-        button(IPD_SETTINGS,"打开系统瞳距",98,398,362,79,sel==IPD_SETTINGS);
-        // Shared fixation target. The XR shader adds a different vertical half to each eye.
-        rim(768,280,122,3,0x65ffffff);
-        rim(768,280,92,3,INK);
+        int sys=a.systemTenths>0?a.systemTenths:640;
+        int softVt=Math.max(580,Math.min(720,Math.round(sys*0.85f/5f)*5));
+        int cineVt=Math.max(580,Math.min(720,Math.round(sys*1.10f/5f)*5));
+        int activePreset=(a.draftTenths==softVt&&a.draftConvSteps==-2)?0:
+            (a.draftTenths==0&&a.draftConvSteps==0)?1:
+            (a.draftTenths==cineVt&&a.draftConvSteps==1)?2:-1;
+
+        // 01 Physical lenses and one-tap presets.
+        line("01  物理镜片与预设",76,148,25,mint,true,376);
+        line(mm(a.systemTenths),76,204,50,INK,true,376);
+        line("PICO 物理镜片间距",76,234,21,DIM,false,376);
+        calButton(CAL_PRESET_SOFT,"护眼柔和",76,244,376,48,activePreset==0||sel==CAL_PRESET_SOFT,false,23);
+        calButton(CAL_PRESET_AUTO,"跟随系统",76,298,376,48,activePreset==1||sel==CAL_PRESET_AUTO,false,23);
+        calButton(CAL_PRESET_CINEMA,"影院立体",76,352,376,48,activePreset==2||sel==CAL_PRESET_CINEMA,false,23);
+        calButton(IPD_SETTINGS,"调节 PICO 电动瞳距",76,408,376,68,sel==IPD_SETTINGS,false,26);
+
+        // Shared fixation target. Native shader draws the Nonius half-lines and stereo rings.
+        int cx=768,cy=274;
+        p.setColor(0x59050a10);c.drawCircle(cx,cy,142,p);
         for(int k=0;k<48;k++){
-            c.save();c.rotate(k*7.5f,768,280);
-            boolean major=k%6==0;
-            box(766,152,770,major?179:165,1,major?INK:DIM);
+            c.save();c.rotate(k*7.5f,cx,cy);
+            p.setColor(k%6==0?0xd9ffffff:0x73ffffff);p.setStrokeWidth(k%6==0?3f:2f);
+            c.drawLine(cx,cy-134,cx,cy-(k%6==0?114:121),p);
             c.restore();
         }
-        box(695,278,762,282,2,INK);box(774,278,841,282,2,INK);
-        rim(768,280,6,3,INK);
-        centered("近",576,353,28,DIM,true,72);
-        centered("远",960,353,28,DIM,true,72);
-        centered("左眼上半线",666,457,28,0xff74f4dc,true,190);
-        centered("右眼下半线",870,457,28,0xffffbb5d,true,190);
-        line("02   影片虚拟眼距",1072,177,34,MINT,true,398);
-        line(mm(a.draftTenths==0?a.systemTenths:a.draftTenths),1072,254,54,INK,true,382);
-        line(a.draftTenths==0?"跟随系统  ·  仅调影片视差":"手动  ·  仅调影片视差",1072,301,27,DIM,false,384);
-        button(LESS,"− 0.5",1070,324,177,67,sel==LESS);
-        button(MORE,"+ 0.5",1262,324,177,67,sel==MORE);
-        button(AUTO,"恢复跟随系统",1070,405,369,72,sel==AUTO);
-        box(92,510,1444,513,1,0x32ffffff);
-        button(CANCEL,"B / Y  取消",98,535,220,70,sel==CANCEL);
-        String hint=a.noteUntil>SystemClock.uptimeMillis()?a.note:"摇杆左右微调，上下选择   ·   扳机确认";
-        centered(hint,726,582,29,DIM,false,782);
-        button(SAVE,"保存并返回",1154,535,285,70,sel==SAVE);
+        p.setStrokeWidth(2f);rim(cx,cy,90,2.5f,0xe6ffffff);
+        box(cx-68,cy-1,cx+68,cy+1,1,0x99ffffff);
+        p.setColor(INK);c.drawCircle(cx,cy,4.5f,p);
+        int[] planeX={590,768,946};
+        String[] planeNames={"近 · 出屏","屏面基准","远 · 景深"};
+        int[] planeColors={mint,INK,amber};
+        for(int i=0;i<3;i++){
+            box(planeX[i]-18,410,planeX[i]+18,413,2,planeColors[i]);
+            centered(planeNames[i],planeX[i],433,22,planeColors[i],true,170);
+        }
+        centered("左眼青线  |  右眼橙线  (闭单眼查清晰度)",cx,458,20,DIM,false,430);
+
+        // 02 Virtual eye spacing, continuous IPD track and convergence plane.
+        line("02  虚拟眼距与会聚",1068,148,25,mint,true,390);
+        int effTenths=a.draftTenths==0?sys:a.draftTenths;
+        String vtLabel=a.draftTenths==0?
+            String.format(Locale.ROOT,"跟随系统 (%.1f mm)",effTenths/10f):
+            String.format(Locale.ROOT,"手动 %.1f mm",effTenths/10f);
+        line(vtLabel,1068,200,35,INK,true,390);
+        float ratio=Math.max(0f,Math.min(1f,(effTenths-580)/140f));
+        float knobX=IPD_TRACK_L+(IPD_TRACK_R-IPD_TRACK_L)*ratio;
+        box(IPD_TRACK_L,234,IPD_TRACK_R,242,4,0x38ffffff);
+        if(knobX>IPD_TRACK_L+1)box(IPD_TRACK_L,234,knobX,242,4,mint);
+        for(int t=580;t<=720;t+=10){
+            float tx=IPD_TRACK_L+(t-580)*(IPD_TRACK_R-IPD_TRACK_L)/140f;
+            box(tx-1,246,tx+1,252,1,0x44ffffff);
+        }
+        p.setColor(mint);c.drawCircle(knobX,238,15,p);
+        rim(knobX,238,21,2,0x88ffffff);
+        hit(IPD_TRACK,IPD_TRACK_L,210,IPD_TRACK_R-IPD_TRACK_L,56);
+        calButton(LESS,"−0.5",1068,276,188,54,sel==LESS,false,26);
+        calButton(MORE,"+0.5",1270,276,188,54,sel==MORE,false,26);
+
+        String convStatus=a.draftConvSteps<0?"推远 "+a.draftConvSteps:a.draftConvSteps>0?"出屏 +"+a.draftConvSteps:"标准 0";
+        int convColor=a.draftConvSteps==0?INK:(a.draftConvSteps<0?mint:amber);
+        line("会聚平面（防斗鸡眼）",1068,380,22,DIM,true,250);
+        line(convStatus,1332,380,24,convColor,true,126);
+        calButton(CONV_LESS,"← 推远护眼",1068,408,188,68,a.draftConvSteps<0||sel==CONV_LESS,false,23);
+        calButton(CONV_MORE,"增强出屏 →",1270,408,188,68,a.draftConvSteps>0||sel==CONV_MORE,false,23);
+
+        box(76,512,1460,514,1,0x24ffffff);
+        calButton(CANCEL,"B / Y 取消",76,528,220,68,sel==CANCEL,false,24);
+        boolean noted=a.noteUntil>SystemClock.uptimeMillis();
+        String hint=noted?a.note:"拖动滑杆或一键预设实时预览  ·  取消不保存";
+        centered(hint,612,573,22,noted?mint:DIM,false,596);
+        calButton(AUTO,"恢复跟随系统",928,528,224,68,a.draftTenths==0&&a.draftConvSteps==0,false,23);
+        calButton(SAVE,"保存并生效",1172,528,286,68,sel==SAVE,true,27);
     }
-    void bar(MainActivity a) {
+    NowPlaying buildNowPlaying(MainActivity a) {
         Playback v=a.video;
-        String title=v.item!=null?v.item.getLabel():a.library.title(a.playingKey==null?a.library.last():a.playingKey);
-        long t=a.seekPreview>=0?a.seekPreview:v.time();
+        String title=v!=null&&v.item!=null?v.item.getLabel():a.library.title(a.playingKey==null?a.library.last():a.playingKey);
+        long t=a.seekPreview>=0?a.seekPreview:v!=null?v.time():0;
         String status=!a.failure.isEmpty()?a.failure:a.ended?"播放结束":
-            v.network!=null&&v.buffering<100&&!a.paused?"正在缓冲  "+v.buffering+"%":
-            !v.started?"正在打开影片…":a.muted?"测试静音":"";
+            v!=null&&v.network!=null&&v.buffering<100&&!a.paused?"正在缓冲  "+v.buffering+"%":
+            v==null||!v.started?"正在打开影片…":a.muted?"测试静音":"";
         if(a.failure.isEmpty()&&a.noteUntil>SystemClock.uptimeMillis())status=a.note;
         if(a.seekPreview>=0)status="松开跳转    "+time(t);
-        browseTargets=a.browser.transport(c,new NowPlaying(title,t,v.duration(),a.paused,a.ended,
+        boolean expanded=a.quickSettings||(a.theaterActive()&&a.browser.snapshot().getSettingsVisible());
+        return new NowPlaying(title,t,v!=null?v.duration():0,a.paused,a.ended,
             a.seekPreview>=0,status,a.mode,a.strength,a.inspection,a.actualEye>0?a.actualEye:a.display.eye,
-            Math.round(a.rateTenths/10f),v.width,v.height,a.quickSettings,a.playFocus,
-            a.display.width,a.display.distance,a.spaceDepth,a.interpolationEnabled,a.captionMode));
+            Math.round(a.rateTenths/10f),v!=null?v.width:1920,v!=null?v.height:1080,expanded,a.playFocus,
+            a.display.width,a.display.distance,a.spaceDepth,a.interpolationEnabled,a.captionMode,
+            a.browser.edgeModeCode(),a.browser.fadeStrength(),a.browser.snapshot().getPlaylistVisible(),
+            a.browser.stereoFormatCode(),a.browser.audioOffsetMs(),
+            a.browser!=null?a.browser.playbackRate():1.0f,
+            a.browser!=null&&a.browser.danmakuEnabled(),
+            a.browser!=null?a.browser.danmakuArea():0.50f,
+            a.video!=null&&a.video.isLive);
+    }
+    void bar(MainActivity a) {
+        NowPlaying view=buildNowPlaying(a);
+        if(a.theaterActive()&&!a.quickSettings)browseTargets=a.browser.dock(c,view);
+        else browseTargets=a.browser.transport(c,view);
     }
 }
 

@@ -174,7 +174,7 @@ struct Controls {
             float h=hand[i].move.x,v=hand[i].move.y;
             float threshold=direction?.42f:.72f;
             if(std::abs(h)>std::abs(v)&&std::abs(h)>threshold)dir=h>0?RIGHT:LEFT;
-            else if(!isBrowseKind(kind) && std::abs(v)>threshold)dir=v>0?UP:DOWN;
+            else if(!isBrowseKind(kind) && !isTheaterKind(kind) && std::abs(v)>threshold)dir=v>0?UP:DOWN;
         }
         auto now=Clock::now();
         if(dir && (dir!=direction || now>=repeat)){

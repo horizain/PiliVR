@@ -8,10 +8,12 @@
 #if PILI_TEST
 #include "video_diagnostics.h"
 #endif
+#ifndef PILI_DA2_VARIANT
 #include <net.h>
 #include <gpu.h>
 #include <cpu.h>
 #include <pipelinecache.h>
+#endif
 #include <unistd.h>
 
 // The luma history and the un-normalized prediction use image coordinates (top row first).
@@ -26,8 +28,10 @@ struct PixelReadback {
         glDeleteBuffers(2,pbo);
     }
     enum class PollState { Pending, Ready, Failed };
-    void ensure(size_t bytes){
-        if(capacity>=bytes)return;
+    bool ensure(size_t bytes){
+        if(capacity>=bytes)return true;
+        capacity=0;
+        while(glGetError()!=GL_NO_ERROR){}
         for(auto& f:fence){
             if(f){glDeleteSync(f);f=nullptr;}
         }
@@ -37,11 +41,17 @@ struct PixelReadback {
             glBufferData(GL_PIXEL_PACK_BUFFER,bytes,nullptr,GL_STREAM_READ);
         }
         glBindBuffer(GL_PIXEL_PACK_BUFFER,0);
+        const GLenum err=glGetError();
+        if(err!=GL_NO_ERROR){
+            LOGE("PBO allocation failed with GL error 0x%x (%zu bytes)",unsigned(err),bytes);
+            return false;
+        }
         capacity=bytes;
+        return true;
     }
     // Queue a readback and return its PBO index. No CPU wait occurs here.
     int issue(int x,int y,int w,int h,GLenum format,GLenum type,size_t bytes){
-        ensure(bytes);
+        if(!ensure(bytes))return -1;
         const int i=next;
         if(fence[i]){
             const GLenum status=glClientWaitSync(fence[i],0,0);
@@ -92,19 +102,22 @@ struct PixelReadback {
 
 struct Zip {
     int w,h,n;
+#ifndef PILI_DA2_VARIANT
     ncnn::Net net;
+#endif
     std::unique_ptr<pilivr_qnn::QnnDepth> qnn;
     bool usingQnn=false;
     bool isDa2=false;
     pilivr::TemporalDepthStabilizer stabilizer;
     pilivr::TemporalFrameParams lastTempParams{};
+    ActiveFrameRect lastActiveRect{};
     GLuint small=0,depth=0,priorDepthTex=0;
     std::vector<uint8_t> rgba;
     std::vector<float> smooth,lastLuma,previousDepth,previousLuma,motFwdF,motRevF;
     bool history=false;
     float loState=0.f,hiState=0.f,convState=0.080f,sceneScale=1.f;
 
-    Zip(AAssetManager* assets,int width,int height,ncnn::PipelineCache* cache):w(width),h(height),n(w*h),
+    Zip(AAssetManager* assets,int width,int height,void* cache=nullptr):w(width),h(height),n(w*h),
         rgba(n*4),smooth(n,.5f),lastLuma(n) {
         auto t=Clock::now();
 #ifdef PILI_DA2_VARIANT
@@ -115,18 +128,9 @@ struct Zip {
         require(qnn->ok(),"Invalid DA2 context "+graph);
         usingQnn=isDa2=true;
 #else
-        if(w==644 || w==518 || w==322){
-            const std::string suffix=(w==322)?"_w8a8":"_w8a8_v2";
-            const std::string qAsset="qnn/da2_"+std::to_string(w)+suffix+"_htp_v69.bin";
-            const std::string qGraph="da2_"+std::to_string(w)+suffix;
-            auto cand=std::make_unique<pilivr_qnn::QnnDepth>(assets,w,h,qAsset,qGraph,true);
-            if(cand->ok()){
-                qnn=std::move(cand);
-                usingQnn=true;
-                isDa2=true;
-            }
-        }
-        if(!usingQnn && (w==384 || w==512 || w==640 || w==768)){
+        require((w==320 && h==192) || (w==384 && h==224) || (w==512 && h==288),
+                "Unsupported ZipDepth resolution");
+        if(w==384 || w==512){
             const std::string qAsset="qnn/zip"+std::to_string(w)+"_w8a16_v2_htp_v69.bin";
             const std::string qGraph="zip"+std::to_string(w)+"_w8a16_v2";
             auto cand=std::make_unique<pilivr_qnn::QnnDepth>(assets,w,h,qAsset,qGraph,false);
@@ -144,9 +148,10 @@ struct Zip {
                                           : pilivr::TemporalDepthConfig::forZipW8A16();
 #endif
         stabilizer = pilivr::TemporalDepthStabilizer(w, h, temporalConfig);
+#ifndef PILI_DA2_VARIANT
         if(!usingQnn){
             net.set_vulkan_device(0);
-            net.opt.pipeline_cache=cache;
+            net.opt.pipeline_cache=static_cast<ncnn::PipelineCache*>(cache);
             net.opt.num_threads=2;
             net.opt.openmp_blocktime=0;
             net.opt.use_vulkan_compute=true;
@@ -157,6 +162,9 @@ struct Zip {
             require(net.load_param(assets,p.c_str())==0,"load "+p);
             require(net.load_model(assets,"zip.bin")==0 && net.opt.use_vulkan_compute,"ZipDepth weights / Vulkan");
         }
+#else
+        (void)cache;
+#endif
         small=makeTexture(w,h);
         depth=makeTexture(w,h,GL_RGBA16F);
         infer();
@@ -257,7 +265,6 @@ struct Zip {
     }
     bool infer(bool useMotionPrior=false,bool externalCut=false,bool skipCpuTemporal=false,
                bool keepMotionHistory=false,bool inspect=false) {
-        ncnn::Mat output;
         const float* raw=nullptr;
         if(usingQnn){
             raw=qnn->infer(rgba.data(),inspect);
@@ -266,7 +273,10 @@ struct Zip {
                 flat();
                 return true;
             }
-        } else {
+        }
+#ifndef PILI_DA2_VARIANT
+        else {
+            ncnn::Mat output;
             auto input=ncnn::Mat::from_pixels(rgba.data(),ncnn::Mat::PIXEL_RGBA2RGB,w,h);
             const float units[]={1.f/255,1.f/255,1.f/255};
             input.substract_mean_normalize(nullptr,units);
@@ -275,6 +285,7 @@ struct Zip {
             require(output.w==w&&output.h==h&&output.c==1&&output.elemsize==4&&output.elempack==1,"bad ZipDepth size");
             raw=static_cast<const float*>(output.data);
         }
+#endif
         return normalize(raw,useMotionPrior,externalCut,skipCpuTemporal,keepMotionHistory);
     }
     bool normalize(const float* raw,bool useMotionPrior,bool externalCut,bool skipCpuTemporal,
@@ -283,6 +294,7 @@ struct Zip {
         // percentile normalization and scene-cut statistics so black bars never crush
         // dark-scene dynamic range or trigger depth breathing.
         const ActiveFrameRect active=detectActiveFrameRGBA(rgba.data(),w,h);
+        lastActiveRect=active;
         const int activeN=active.width()*active.height();
         // Check the entire prediction, including bars. A reduction vectorizes
         // without an early-exit branch at every pixel.
@@ -385,11 +397,13 @@ struct Zip {
         bool finalCut=sceneCut;
         if(!useMotionPrior){
             if(skipCpuTemporal){
-                lastTempParams=stabilizer.estimateParamsRGBA(smooth.data(),rgba.data(),sceneCut);
+                lastTempParams=stabilizer.estimateParamsRGBA(smooth.data(),rgba.data(),sceneCut,
+                    active.x0,active.y0,active.x1,active.y1);
                 finalCut=lastTempParams.sceneCut;
             }else{
                 lastTempParams=pilivr::TemporalFrameParams{};
-                const auto tst=stabilizer.processRGBA(smooth.data(),rgba.data(),sceneCut);
+                const auto tst=stabilizer.processRGBA(smooth.data(),rgba.data(),sceneCut,
+                    active.x0,active.y0,active.x1,active.y1);
                 finalCut=tst.sceneCut;
             }
         }else{
@@ -405,16 +419,15 @@ struct Movie {
     App& app;
     JNIEnv* env;
     GLuint input=0,fbo=0;
-    GLuint reduce=0,reduce2d=0,luma=0,stereo=0,stereo2d=0,intermediate=0,photoTexture=0;
+    GLuint reduce=0,reduce2d=0,luma=0,stereo=0,stereo2d=0,intermediate=0;
     GLuint gray=0;
     GLuint rgb[2]{},lum[2]{},motionMap[2]{};
-    int photoW=0,photoH=0;
-    uint64_t photoUploaded=0;
-    int64_t photoTimestamp=0;
     GLint reduceTransform=-1,reduceMovie=-1,reduce2dSrc=-1,lumaSrc=-1;
     GLint stereoTransform=-1,stereoMovie=-1,stereoDepth=-1,stereoOffset=-1;
     GLint stereo2dMovie=-1,stereo2dDepth=-1,stereo2dOffset=-1,stereo2dConv=-1,stereo2dSbs=-1,stereo2dEye=-1,stereo2dRect=-1,stereo2dEyeOrigin=-1;
+    GLint stereo2dInvMovieSize=-1,stereo2dEdgeMode=-1,stereo2dFadeStrength=-1;
     GLint intermediateMid=-1,intermediateOffset=-1,intermediateConv=-1,intermediateEye=-1,intermediateEyeOrigin=-1;
+    GLint intermediateInvMovieSize=-1,intermediateInvFlowSize=-1,intermediateEdgeMode=-1,intermediateFadeStrength=-1,intermediateRect=-1;
     std::array<GLint,6> intermediateSamplers{};
     GLint grayDepth=-1,grayPx=-1,grayInverse=-1,grayFpsReal=-1,grayFpsInterp=-1,grayInterpOn=-1;
     GLint grayTimings=-1,grayHtp=-1,grayIo=-1;
@@ -433,6 +446,8 @@ struct Movie {
     CaptionFilter captionFilter;
     CaptionLayers captions;
     CaptionBox captionBox;
+    int captionBoxW=0,captionBoxH=0;
+    std::vector<float> cpuDepthRgba;
     // A partially constructed Movie also has to drop the first NDK handle
     // if the activity is destroyed while creating the subtitle texture.
     using SurfaceHandle=std::unique_ptr<ASurfaceTexture,decltype(&ASurfaceTexture_release)>;
@@ -442,10 +457,20 @@ struct Movie {
     int subtitleRetries=0;
     bool hasSubtitle=false;
     float subtitleTransform[16]{};
+    SurfaceHandle danmakuTexture{nullptr,ASurfaceTexture_release};
+    GLuint danmakuInput=0;
+    uint64_t lastDanmaku=0;
+    int danmakuRetries=0;
+    bool hasDanmaku=false;
+    float danmakuTransform[16]{};
     SurfaceHandle texture{nullptr,ASurfaceTexture_release};
     float transform[16]{};
+#ifndef PILI_DA2_VARIANT
     std::unique_ptr<ncnn::PipelineCache> pipelines;
-    std::unique_ptr<Zip> z322,z448,z518,z644;
+#endif
+    std::unique_ptr<Zip> z320,z384,z512,z448,z518;
+    pilivr_qnn::QnnDepth* powerQnn=nullptr;
+    bool powerHigh=false;
     PixelReadback rgbaReadback,motionReadback;
     struct PendingCapture {
         bool valid=false, rgbaReady=false, motionReady=false;
@@ -467,33 +492,53 @@ struct Movie {
         }
     } pending;
 
+    void releasePower(const Zip* z=nullptr){
+        if(powerQnn&&(!z||z->qnn.get()==powerQnn)){
+            if(powerHigh)powerQnn->setPowerMode(false);
+            powerQnn=nullptr;
+            powerHigh=false;
+        }
+    }
+
     // Lazy model loader: loads the active tier immediately and defers unused tiers
-    // until selected, reducing startup latency and Vulkan memory footprint.
+    // until selected. DA2 keeps at most one QNN HTP context resident at a time.
     Zip& getZip(int mode){
+#ifdef PILI_DA2_VARIANT
+        if(mode==448){
+            releasePower(z518.get());
+            z518.reset();
+            if(!z448){ z448=std::make_unique<Zip>(app.assets,448,252,nullptr); }
+            return *z448;
+        }
+        releasePower(z448.get());
+        z448.reset();
+        if(!z518){ z518=std::make_unique<Zip>(app.assets,518,294,nullptr); }
+        return *z518;
+#else
         auto saveCache=[&](){
             std::string temp=app.cachePath+".new";
             if(pipelines->save_cache(temp.c_str())==0) rename(temp.c_str(),app.cachePath.c_str());
         };
-        if(mode==448){
-            if(!z448){ z448=std::make_unique<Zip>(app.assets,448,252,pipelines.get()); saveCache(); }
-            return *z448;
+        const int target=(mode==320||mode==384||mode==512)?mode:384;
+        if(target==320){
+            if(!z320){ z320=std::make_unique<Zip>(app.assets,320,192,pipelines.get()); saveCache(); }
+            return *z320;
         }
-        if(mode==644){
-            if(!z644){ z644=std::make_unique<Zip>(app.assets,644,364,pipelines.get()); saveCache(); }
-            return *z644;
+        if(target==512){
+            if(!z512){ z512=std::make_unique<Zip>(app.assets,512,288,pipelines.get()); saveCache(); }
+            return *z512;
         }
-        if(mode==322){
-            if(!z322){ z322=std::make_unique<Zip>(app.assets,322,182,pipelines.get()); saveCache(); }
-            return *z322;
-        }
-        if(!z518){ z518=std::make_unique<Zip>(app.assets,518,294,pipelines.get()); saveCache(); }
-        return *z518;
+        if(!z384){ z384=std::make_unique<Zip>(app.assets,384,224,pipelines.get()); saveCache(); }
+        return *z384;
+#endif
     }
 
     Movie(App& app,JNIEnv* env):app(app),env(env){
+#ifndef PILI_DA2_VARIANT
         require(ncnn::get_gpu_count()>0,"Vulkan GPU unavailable");
         ncnn::set_omp_num_threads(2);ncnn::set_kmp_blocktime(0);
         LOGI("Vulkan %s",ncnn::get_gpu_info(0).device_name());
+#endif
         glGenFramebuffers(1,&fbo);
         reduce=program(R"glsl(#version 300 es
 #extension GL_OES_EGL_image_external_essl3 : require
@@ -690,7 +735,9 @@ uniform highp sampler2D movie,depthMap;
 uniform float offset,convBase;
 uniform int sbs,eye;
 uniform vec4 sourceRect;
-uniform vec2 eyeOrigin;
+uniform vec2 eyeOrigin,invMovieSize;
+uniform int edgeMode;
+uniform float fadeStrength;
 in vec2 uv;out vec4 color;
 
 // Comfortable C1-continuous nonlinear disparity compression (matches disparity.h).
@@ -713,7 +760,7 @@ float comfortableDisp(float rawOffset,float absOff){
 // Ringing-free noise-gated RCAS (FSR 1 inspired) adaptive sharpening.
 // Zero extra texture taps; suppresses film-grain/dark-scene noise amplification.
 vec3 sampleAdaptive(vec2 q){
-    vec2 px=1.0/vec2(textureSize(movie,0));
+    vec2 px=invMovieSize.x>0.0?invMovieSize:1.0/vec2(textureSize(movie,0));
     vec3 c=texture(movie,q).rgb;
     vec3 l=texture(movie,clamp(q-vec2(px.x,0.),0.,1.)).rgb;
     vec3 r=texture(movie,clamp(q+vec2(px.x,0.),0.,1.)).rgb;
@@ -742,36 +789,60 @@ float ignDither(vec2 fragPos){
     return (fract(52.9829189*fract(dot(fragPos,vec2(0.06711056,0.00583715))))-0.5)*(1.0/255.0);
 }
 
+float edgeFadeAlpha(vec2 p){
+    float k=clamp(fadeStrength/0.16,0.0,8.0);
+    float ax=smoothstep(0.0,max(0.025*k,1e-5),min(p.x,1.0-p.x));
+    float ay=smoothstep(0.0,max(0.03*k,1e-5),min(p.y,1.0-p.y));
+    return ax*ay;
+}
+
 void main(){
     float y=1.-uv.y;
-    if(sbs!=0){
-        float baseX=eye==0?0.:.5;
-        float halfPx=0.5/float(max(1,textureSize(movie,0).x));
-        float minX=sourceRect.x+baseX*sourceRect.z+halfPx;
-        float maxX=sourceRect.x+(baseX+.5)*sourceRect.z-halfPx;
-        vec2 p=vec2(clamp(sourceRect.x+(baseX+uv.x*.5)*sourceRect.z,minX,maxX),
-                    sourceRect.y+y*sourceRect.w);
-        color=vec4(texture(movie,p).rgb,1.);return;
+    if(sbs==1||sbs==2){
+        float baseX = eye == 0 ? 0.0 : 0.5;
+        float halfPx = 0.5 / float(max(1, textureSize(movie, 0).x));
+        float uEye = clamp(sourceRect.x + uv.x * sourceRect.z, 0.0, 1.0);
+        float px = clamp(baseX + uEye * 0.5, baseX + halfPx, baseX + 0.5 - halfPx);
+        float py = clamp(sourceRect.y + y * sourceRect.w, 0.0, 1.0);
+        color=vec4(texture(movie,vec2(px,py)).rgb,1.);
+        if(edgeMode==1){float a=edgeFadeAlpha(uv);color=vec4(color.rgb*a,a);}
+        return;
     }
-    if(offset==0.){color=vec4(texture(movie,vec2(uv.x,y)).rgb,1.);return;}
+    if(sbs==3){
+        float baseY = eye == 0 ? 0.0 : 0.5;
+        float halfPy = 0.5 / float(max(1, textureSize(movie, 0).y));
+        float vEye = clamp(sourceRect.y + y * sourceRect.w, 0.0, 1.0);
+        float px = clamp(sourceRect.x + uv.x * sourceRect.z, 0.0, 1.0);
+        float py = clamp(baseY + vEye * 0.5, baseY + halfPy, baseY + 0.5 - halfPy);
+        color=vec4(texture(movie,vec2(px,py)).rgb,1.);
+        if(edgeMode==1){float a=edgeFadeAlpha(uv);color=vec4(color.rgb*a,a);}
+        return;
+    }
+    vec4 rect = sourceRect.z > 0.0 ? sourceRect : vec4(0., 0., 1., 1.);
+    vec2 p = rect.xy + vec2(uv.x, y) * rect.zw;
+    if(offset==0.){
+        color=vec4(texture(movie,p).rgb,1.);
+        if(edgeMode==1){float a=edgeFadeAlpha(uv);color=vec4(color.rgb*a,a);}
+        return;
+    }
     float s=eye==0?-offset:offset;
     // The bounded surface has one inverse. A horizontal slope <= 0.42
     // leaves 1 - 0.42/(1 - 0.42) > 0 even for the finite iteration.
     // Every interior pixel has a source. Never replace that sample with
     // a distant colour just because a smooth ramp stretches the image.
     float absOff=abs(s);
-    float finalX=uv.x, finalDisp=0.0;
+    float finalX=p.x, finalDisp=0.0;
     for(int it=0;it<5;it++){
-        float d=texture(depthMap,vec2(clamp(finalX,0.,1.),y)).r;
+        float d=texture(depthMap,vec2(clamp(finalX,rect.x,rect.x + rect.z),p.y)).r;
         finalDisp=comfortableDisp(d-.5-convBase,absOff);
-        finalX=uv.x+s*finalDisp;
+        finalX = p.x + s * finalDisp * rect.z;
     }
-    float clampedX=clamp(finalX,0.,1.);
-    vec3 fg=sampleAdaptive(vec2(clampedX,y));
+    float clampedX = clamp(finalX, rect.x, rect.x + rect.z);
+    vec3 fg=sampleAdaptive(vec2(clampedX,p.y));
 
     // Dynamic Cinema Floating Stereo Window: prevent VR Stereo Window Violation
     // on near-protruding foreground touching outer eye borders without rubber squeezing.
-    float outside=abs(finalX-clampedX);
+    float outside = abs(finalX - clampedX) / max(rect.z, 1e-4);
     float fwMargin=absOff*max(0.0,finalDisp);
     float borderDist=(eye==0)?uv.x:(1.0-uv.x);
     float fwExcess=max(0.0,fwMargin-borderDist);
@@ -779,6 +850,7 @@ void main(){
     vec3 outRgb=fg*edgeMask;
     if(edgeMask>0.01) outRgb=clamp(outRgb+ignDither(floor(gl_FragCoord.xy-eyeOrigin))*edgeMask,0.0,1.0);
     color=vec4(outRgb,1.);
+    if(edgeMode==1){float a=edgeFadeAlpha(uv);color=vec4(color.rgb*a,a);}
 }
 )glsl");
         intermediate=program(R"glsl(#version 300 es
@@ -787,7 +859,10 @@ uniform highp sampler2D A,B,DA,DB,F,R;
 uniform int mid;
 uniform float offset,convBase;
 uniform int eye;
-uniform vec2 eyeOrigin;
+uniform vec2 eyeOrigin,invMovieSize,invFlowSize;
+uniform vec4 sourceRect;
+uniform int edgeMode;
+uniform float fadeStrength;
 in vec2 uv;out vec4 color;
 
 // Identical C1-continuous nonlinear disparity compression as stereo2d (prevents 25 Hz flicker).
@@ -849,8 +924,15 @@ float ignDither(vec2 fragPos){
     return (fract(52.9829189*fract(dot(fragPos,vec2(0.06711056,0.00583715))))-0.5)*(1.0/255.0);
 }
 
+float edgeFadeAlpha(vec2 p){
+    float k=clamp(fadeStrength/0.16,0.0,8.0);
+    float ax=smoothstep(0.0,max(0.025*k,1e-5),min(p.x,1.0-p.x));
+    float ay=smoothstep(0.0,max(0.03*k,1e-5),min(p.y,1.0-p.y));
+    return ax*ay;
+}
+
 vec3 midRgbAdaptive(vec2 q,vec2 delta,float wb){
-    vec2 px=1.0/vec2(textureSize(A,0));
+    vec2 px=invMovieSize.x>0.0?invMovieSize:1.0/vec2(textureSize(A,0));
     vec3 c=midRgb(q,delta,wb);
     vec3 l=midRgb(clamp(q-vec2(px.x,0.),0.,1.),delta,wb);
     vec3 r=midRgb(clamp(q+vec2(px.x,0.),0.,1.),delta,wb);
@@ -875,11 +957,13 @@ vec3 midRgbAdaptive(vec2 q,vec2 delta,float wb){
 }
 
 void main(){
-    vec2 p=vec2(uv.x,1.-uv.y);
+    vec4 rect=sourceRect.z>0.0?sourceRect:vec4(0.,0.,1.,1.);
+    vec2 p=rect.xy+vec2(uv.x,1.-uv.y)*rect.zw;
     if(offset==0.){
         vec2 delta=mid==0?vec2(0.):midDelta(p);
         float wb=mid==0?0.0:flowBlendWeight(p,delta);
         color=vec4(midRgb(p,delta,wb),1.);
+        if(edgeMode==1){float a=edgeFadeAlpha(uv);color=vec4(color.rgb*a,a);}
         return;
     }
     float s=eye==0?-offset:offset;
@@ -888,14 +972,14 @@ void main(){
     float absOff=abs(s);
     float finalX=p.x, finalDisp=0.0;
     for(int it=0;it<5;it++){
-        vec2 q=vec2(clamp(finalX,0.,1.),p.y);
+        vec2 q=vec2(clamp(finalX,rect.x,rect.x+rect.z),p.y);
         vec2 delta=mid==0?vec2(0.):midDelta(q);
         float wb=mid==0?0.0:flowBlendWeight(q,delta);
         float d=midDepth(q,delta,wb);
         finalDisp=comfortableDisp(d-.5-convBase,absOff);
-        finalX=p.x+s*finalDisp;
+        finalX = p.x + s * finalDisp * rect.z;
     }
-    float cx=clamp(finalX,0.,1.);
+    float cx = clamp(finalX, rect.x, rect.x + rect.z);
     vec2 q=vec2(cx,p.y);
     vec2 delta=mid==0?vec2(0.):midDelta(q);
     float wb=mid==0?0.0:flowBlendWeight(q,delta);
@@ -908,7 +992,7 @@ void main(){
     }
     vec3 fg=midRgbAdaptive(q,delta,wb);
 
-    float outside=abs(finalX-cx);
+    float outside = abs(finalX - cx) / max(rect.z, 1e-4);
     float fwMargin=absOff*max(0.0,finalDisp);
     float borderDist=(eye==0)?uv.x:(1.0-uv.x);
     float fwExcess=max(0.0,fwMargin-borderDist);
@@ -916,6 +1000,7 @@ void main(){
     vec3 outRgb=fg*edgeMask;
     if(edgeMask>0.01) outRgb=clamp(outRgb+ignDither(floor(gl_FragCoord.xy-eyeOrigin))*edgeMask,0.0,1.0);
     color=vec4(outRgb,1.);
+    if(edgeMode==1){float a=edgeFadeAlpha(uv);color=vec4(color.rgb*a,a);}
 }
 )glsl");
         auto uniform=[](GLuint p,const char* name){return glGetUniformLocation(p,name);};
@@ -928,21 +1013,31 @@ void main(){
         stereo2dSbs=uniform(stereo2d,"sbs");
         stereo2dEye=uniform(stereo2d,"eye");stereo2dRect=uniform(stereo2d,"sourceRect");
         stereo2dEyeOrigin=uniform(stereo2d,"eyeOrigin");
+        stereo2dInvMovieSize=uniform(stereo2d,"invMovieSize");
+        stereo2dEdgeMode=uniform(stereo2d,"edgeMode");
+        stereo2dFadeStrength=uniform(stereo2d,"fadeStrength");
         const char* samplerNames[]={"A","B","DA","DB","F","R"};
         for(int i=0;i<6;i++) intermediateSamplers[i]=uniform(intermediate,samplerNames[i]);
         intermediateMid=uniform(intermediate,"mid");intermediateOffset=uniform(intermediate,"offset");
         intermediateConv=uniform(intermediate,"convBase");
         intermediateEye=uniform(intermediate,"eye");
         intermediateEyeOrigin=uniform(intermediate,"eyeOrigin");
+        intermediateInvMovieSize=uniform(intermediate,"invMovieSize");
+        intermediateInvFlowSize=uniform(intermediate,"invFlowSize");
+        intermediateEdgeMode=uniform(intermediate,"edgeMode");
+        intermediateFadeStrength=uniform(intermediate,"fadeStrength");
+        intermediateRect=uniform(intermediate,"sourceRect");
         grayDepth=uniform(gray,"depthMap");grayPx=uniform(gray,"px");grayInverse=uniform(gray,"invGamma");
         grayFpsReal=uniform(gray,"fpsReal");grayFpsInterp=uniform(gray,"fpsInterp");grayInterpOn=uniform(gray,"interpOn");
         grayTimings=uniform(gray,"timings");
         grayHtp=uniform(gray,"htpTimes");
         grayIo=uniform(gray,"htpIoInfo");
 
+#ifndef PILI_DA2_VARIANT
         pipelines=std::make_unique<ncnn::PipelineCache>(ncnn::get_gpu_device(0));
         const bool cached=access(app.cachePath.c_str(),R_OK)==0&&pipelines->load_cache(app.cachePath.c_str())==0;
         LOGI("Vulkan cache loaded=%d",cached);
+#endif
         // Load active model eagerly; other tiers load lazily on mode switch.
         const int initMode=app.mode.load();
         if(!app.quit) getZip(initMode);
@@ -1001,38 +1096,63 @@ void main(){
             env->DeleteLocalRef(layer);
             require(subtitleTexture!=nullptr,"Subtitle ASurfaceTexture");
         }
+        {
+            auto cls=env->GetObjectClass(app.activity);
+            auto makeDm=env->GetMethodID(cls,"makeDanmakuTexture","(I)Landroid/graphics/SurfaceTexture;");
+            env->DeleteLocalRef(cls);
+            if(!env->ExceptionCheck()&&makeDm!=nullptr){
+                danmakuInput=makeTexture(0,0,0,true);
+                auto layer=env->CallObjectMethod(app.activity,makeDm,jint(danmakuInput));
+                app.checkJNI(env);
+                if(layer){
+                    danmakuTexture.reset(ASurfaceTexture_fromSurfaceTexture(env,layer));
+                    env->DeleteLocalRef(layer);
+                }
+            }else if(env->ExceptionCheck()){
+                env->ExceptionClear();
+            }
+        }
         env->CallVoidMethod(app.activity,app.ready);
         app.checkJNI(env);
     }
     ~Movie(){
+        releasePower();
         subtitleTexture.reset();
         if(subtitleInput)glDeleteTextures(1,&subtitleInput);
+        danmakuTexture.reset();
+        if(danmakuInput)glDeleteTextures(1,&danmakuInput);
         texture.reset();
         glDeleteTextures(1,&input);
         for(int i=0;i<2;i++){glDeleteTextures(1,&rgb[i]);glDeleteTextures(1,&lum[i]);
             glDeleteTextures(1,&motionMap[i]);}
         {
-            std::vector<GLsync> fences;
+            std::vector<GLsync> fences,consumerFences;
             std::vector<GLuint> textures;
             {
                 std::lock_guard lock(app.frameMutex);
+                app.latest=-1;
                 for(auto& frame:app.frames){
                     if(frame.fence){fences.push_back(frame.fence);frame.fence=nullptr;}
-                    if(frame.consumerFence){fences.push_back(frame.consumerFence);frame.consumerFence=nullptr;}
+                    if(frame.consumerFence){consumerFences.push_back(frame.consumerFence);frame.consumerFence=nullptr;}
                     if(frame.tex){textures.push_back(frame.tex);frame.tex=0;}
                     frame.width=0;
                     frame.id=0;
+                    frame.stream=0;
                 }
-                app.latest=-1;
+            }
+            for(auto f:consumerFences)if(f)glClientWaitSync(f,0,50000000ULL);
+            for(int k=0;k<50 && app.reading>=0;k++)std::this_thread::sleep_for(1ms);
+            {
+                std::lock_guard lock(app.frameMutex);
                 app.reading=-1;
                 app.produced=0;
                 app.consumed=0;
             }
             for(auto f:fences)glDeleteSync(f);
+            for(auto f:consumerFences)glDeleteSync(f);
             for(auto t:textures)glDeleteTextures(1,&t);
         }
         glDeleteFramebuffers(1,&fbo);
-        glDeleteTextures(1,&photoTexture);
         glDeleteProgram(reduce);glDeleteProgram(reduce2d);glDeleteProgram(luma);glDeleteProgram(stereo);
         glDeleteProgram(stereo2d);glDeleteProgram(intermediate);glDeleteProgram(gray);
     }
@@ -1054,22 +1174,6 @@ void main(){
         glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,source);
         glUniform1i(reduce2dSrc,0);
         glViewport(0,0,zip.w,zip.h);glDrawArrays(GL_TRIANGLES,0,3);
-    }
-    bool uploadPhoto(uint64_t serial){
-        std::lock_guard lock(app.photoMutex);
-        if(serial==0||app.photoWidth<=0||app.photoHeight<=0||app.photoPixels.empty())return false;
-        if(serial==photoUploaded)return true;
-        const int w=app.photoWidth,h=app.photoHeight;
-        if(photoTexture==0||photoW!=w||photoH!=h){
-            if(photoTexture)glDeleteTextures(1,&photoTexture);
-            photoTexture=makeTexture(w,h);photoW=w;photoH=h;
-        }
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D,photoTexture);
-        glPixelStorei(GL_UNPACK_ALIGNMENT,1);
-        glTexSubImage2D(GL_TEXTURE_2D,0,0,0,w,h,GL_RGBA,GL_UNSIGNED_BYTE,app.photoPixels.data());
-        photoUploaded=serial;
-        return true;
     }
     bool queueCapture(Zip& zip,int sourceIndex,int64_t pts,const Clock::time_point& started,
                       bool temporalCandidate){
@@ -1122,6 +1226,10 @@ void main(){
             pending.clear();
             return false;
         };
+        if(pending.valid&&millis(pending.started)>250.0){
+            LOGE("PBO capture stalled for %.1f ms; cancelling pending readback",millis(pending.started));
+            return failPending();
+        }
         const auto deadline=Clock::now()+1ms;
         if(!pending.rgbaReady){
             const auto st=rgbaReadback.poll(pending.rgbaToken,zip.rgba.data(),zip.rgba.size(),deadline);
@@ -1155,10 +1263,13 @@ void main(){
         cut=pending.temporalCandidate && (!zip.history || motionCut(pending.motionForward,pending.motionReverse));
         if(cut) zip.history=false;
         const bool useMotion=pending.temporalCandidate&&!cut;
-        const bool gpuTemporal=!useMotion && disparityGpu.init();
+        const float preScaleShift=shift*zip.sceneScale;
+        const bool gpuTemporal=!useMotion && preScaleShift>0.f && disparityGpu.init() && disparityGpu.hasImgStore;
         captionBox={};
+        captionBoxW=captionBoxH=0;
         if(app.captionMode==1 && !(app.interpolate && motionReady) && zip.isDa2){
             captionBox=captionFilter.apply(zip.rgba.data(),zip.w,zip.h);
+            if(captionBox){captionBoxW=zip.w;captionBoxH=zip.h;}
             if(captionBox){
                 // QNN, temporal statistics and the GPU guide must all see the
                 // same cleaned input. The full-size movie texture stays intact.
@@ -1181,7 +1292,7 @@ void main(){
         if(useMotion&&!cut) zip.rotateDepthTexture();
         const auto tDisp=Clock::now();
         const float effectiveShift=shift*zip.sceneScale;
-        const bool runGpuTemp=gpuTemporal && zip.lastTempParams.enabled;
+        const bool runGpuTemp=gpuTemporal && effectiveShift>0.f && zip.lastTempParams.enabled;
         if(!runGpuTemp) disparityGpu.resetTemporal();
 #if PILI_TEST
         diag.begin("disp",zip.w);
@@ -1194,22 +1305,23 @@ void main(){
         gpuSurface=gpuOk;
 #endif
         if(!gpuOk){
-            if(runGpuTemp){
-                zip.stabilizer.processRGBA(zip.smooth.data(),zip.rgba.data(),cut);
+            if(gpuTemporal){
+                const auto& active=zip.lastActiveRect;
+                zip.stabilizer.processRGBA(zip.smooth.data(),zip.rgba.data(),cut,
+                    active.x0,active.y0,active.x1,active.y1);
             }
             const float* data=disparity.prepare(zip.smooth.data(),zip.w,zip.h,effectiveShift,aspect,1.f,zip.rgba.data());
             const size_t nPix=size_t(zip.w)*size_t(zip.h);
-            static std::vector<float> depthRgba;
-            depthRgba.resize(nPix*4);
+            cpuDepthRgba.resize(nPix*4);
             for(size_t i=0;i<nPix;++i){
-                depthRgba[i*4]=data[i];
-                depthRgba[i*4+1]=0.f;
-                depthRgba[i*4+2]=0.f;
-                depthRgba[i*4+3]=1.f;
+                cpuDepthRgba[i*4]=data[i];
+                cpuDepthRgba[i*4+1]=0.f;
+                cpuDepthRgba[i*4+2]=0.f;
+                cpuDepthRgba[i*4+3]=1.f;
             }
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D,zip.depth);
-            glTexSubImage2D(GL_TEXTURE_2D,0,0,0,zip.w,zip.h,GL_RGBA,GL_FLOAT,depthRgba.data());
+            glTexSubImage2D(GL_TEXTURE_2D,0,0,0,zip.w,zip.h,GL_RGBA,GL_FLOAT,cpuDepthRgba.data());
         }
         dispHostMs=millis(tDisp);
         aiMs=millis(t);
@@ -1225,45 +1337,61 @@ void main(){
         return eyeShift(strength,baseline)*sceneScale*float(std::clamp(spaceDepth,75,135))/100.f;
     }
     void draw2d(Frame& frame,GLuint source,GLuint depthTex,int W,float aspect,int strength,
-                int baseline,int inspection,int spaceDepth=100,bool sbs=false,float convBase=0.06f,float sceneScale=1.f,
-                const Zip* captured=nullptr){
+                int baseline,int inspection,int spaceDepth=100,int sbs=0,float convBase=0.06f,float sceneScale=1.f,
+                const Zip* captured=nullptr,bool coverFit=false,int edgeMode=0,float fadeStrength=0.16f){
         ensureFrame(frame,W);const int H=videoHeight(W);
         const float shift=effectiveShift(strength,baseline,sceneScale,spaceDepth);
+        sbs=std::clamp(sbs,0,3);
         const int slot=(inspection==1&&!sbs)?W/2:W;
-        int w=std::clamp(int(std::lround(H*aspect)),1,slot),h=std::clamp(int(std::lround(slot/aspect)),1,H);
-        attach(fbo,frame.tex);glClearColor(0,0,0,1);glClear(GL_COLOR_BUFFER_BIT);
+        const bool useCover=coverFit&&inspection!=1;
+        const int effSlot=useCover?W:slot;
+        const int w=useCover?W:std::clamp(int(std::lround(H*aspect)),1,slot);
+        const int h=useCover?H:std::clamp(int(std::lround(slot/aspect)),1,H);
+        attach(fbo,frame.tex);glClearColor(0,0,0,edgeMode==1?0.f:1.f);glClear(GL_COLOR_BUFFER_BIT);
         glUseProgram(stereo2d);
         glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,source);
         glActiveTexture(GL_TEXTURE1);glBindTexture(GL_TEXTURE_2D,depthTex);
+        GLint texW=0,texH=0;
+        glActiveTexture(GL_TEXTURE0);
+        glGetTexLevelParameteriv(GL_TEXTURE_2D,0,GL_TEXTURE_WIDTH,&texW);
+        glGetTexLevelParameteriv(GL_TEXTURE_2D,0,GL_TEXTURE_HEIGHT,&texH);
         glUniform1i(stereo2dMovie,0);
         glUniform1i(stereo2dDepth,1);
+        glUniform2f(stereo2dInvMovieSize,texW>0?1.f/float(texW):0.f,texH>0?1.f/float(texH):0.f);
+        glUniform1i(stereo2dEdgeMode,edgeMode);
+        glUniform1f(stereo2dFadeStrength,fadeStrength);
         float scrW=5.2f, scrD=3.1f;
         {
             std::lock_guard lock(app.uiMutex);
             if(app.screen.width>0) scrW=app.screen.width*0.1f;
             if(app.screen.distance>0) scrD=app.screen.distance*0.1f;
         }
-        const float safeConv=computeSafeConv(convBase,shift,scrW,scrD);
+        const float convAdj=std::clamp(app.convBias.load(),-30,30)*0.001f;
+        const float safeConv=computeSafeConv(convBase+convAdj,shift,scrW,scrD);
         glUniform1f(stereo2dConv,safeConv);
-        glUniform1i(stereo2dSbs,sbs?1:0);
-        const float sourceAspect=sbs?aspect*2.f:aspect;
-        const float canvasAspect=16.f/9.f;
-        const float sourceW=std::min(1.f,sourceAspect/canvasAspect);
-        const float sourceH=std::min(1.f,canvasAspect/sourceAspect);
-        glUniform4f(stereo2dRect,(1.f-sourceW)*.5f,(1.f-sourceH)*.5f,sourceW,sourceH);
+        glUniform1i(stereo2dSbs,sbs);
+        const float dstAspect=float(w)/float(h);
+        const float sa=std::max(aspect,0.01f);
+        if(useCover){
+            const float rw=std::min(1.f,dstAspect/sa),rh=std::min(1.f,sa/dstAspect);
+            glUniform4f(stereo2dRect,(1.f-rw)*.5f,(1.f-rh)*.5f,rw,rh);
+        }else{
+            glUniform4f(stereo2dRect,0.f,0.f,1.f,1.f);
+        }
         for(int i=0;i<2;i++){
-            const int vx=i*W+(slot-w)/2, vy=(H-h)/2;
+            const int vx=i*W+(effSlot-w)/2, vy=(H-h)/2;
             glViewport(vx,vy,w,h);
             glUniform1i(stereo2dEye,i);
             glUniform2f(stereo2dEyeOrigin,float(vx),float(vy));
             glUniform1f(stereo2dOffset,shift);
             glDrawArrays(GL_TRIANGLES,0,3);
         }
-        if(!inspection && !app.photoMode){
+        if(!inspection){
             if(!sbs && depthTex && captionBox && captured){
                 captions.protect(source,captionBox,captured->w,captured->h,shift,W,H,w,h);
             }
-            drawSubtitle(W,H,w,h);
+            drawSubtitle(W,H,w,h,subtitleDisparityShift(strength,spaceDepth));
+            drawDanmaku(W,H,w,h,danmakuDisparityShift(strength,spaceDepth));
         }
         if(inspection&&!sbs&&depthTex!=0){
             const float size=inspection==1?1.f:std::min(.298f*W/w,.342f*H/h);
@@ -1284,7 +1412,12 @@ void main(){
         glActiveTexture(GL_TEXTURE0);
         glcheck("stereo2d frame");
     }
-    void drawSubtitle(int W,int H,int w,int h){
+    float subtitleDisparityShift(int strength,int spaceDepth=100) const {
+        if(strength<=0)return 0.f;
+        // Slight near-plane parallax keeps subtitles readable without clashing with close foregrounds.
+        return std::clamp(effectiveShift(strength,app.baseline.load(),1.f,spaceDepth)*0.10f,0.f,0.006f);
+    }
+    void drawSubtitle(int W,int H,int w,int h,float disparityShift=0.f){
         if(!subtitleTexture||app.captionMode!=2)return;
         const auto version=app.subtitleSerial.load();
         if(version!=lastSubtitle){
@@ -1296,27 +1429,74 @@ void main(){
                 hasSubtitle=true;
                 ASurfaceTexture_getTransformMatrix(subtitleTexture.get(),subtitleTransform);
             }else{
-                hasSubtitle=false;
                 if(++subtitleRetries>=8){
                     LOGE("subtitle updateTexImage failed rc=%d after %d retries",rc,subtitleRetries);
+                    hasSubtitle=false;
                     lastSubtitle=version;
                     subtitleRetries=0;
                 }
             }
         }
-        if(hasSubtitle)captions.overlay(subtitleInput,subtitleTransform,W,H,w,h);
+        if(hasSubtitle)captions.overlay(subtitleInput,subtitleTransform,W,H,w,h,disparityShift);
+    }
+    float danmakuDisparityShift(int strength,int spaceDepth=100) const {
+        if(strength<=0)return 0.f;
+        return std::clamp(effectiveShift(strength,app.baseline.load(),1.f,spaceDepth)*0.14f,0.f,0.008f);
+    }
+    void drawDanmaku(int W,int H,int w,int h,float disparityShift=0.f){
+        if(!danmakuTexture||!app.danmakuEnabled.load())return;
+        const auto version=app.danmakuSerial.load();
+        if(version!=lastDanmaku){
+            glActiveTexture(GL_TEXTURE0);
+            const int rc=ASurfaceTexture_updateTexImage(danmakuTexture.get());
+            if(rc==0){
+                lastDanmaku=version;
+                danmakuRetries=0;
+                hasDanmaku=true;
+                ASurfaceTexture_getTransformMatrix(danmakuTexture.get(),danmakuTransform);
+            }else{
+                if(++danmakuRetries>=8){
+                    LOGE("danmaku updateTexImage failed rc=%d after %d retries",rc,danmakuRetries);
+                    hasDanmaku=false;
+                    lastDanmaku=version;
+                    danmakuRetries=0;
+                }
+            }
+        }
+        if(hasDanmaku)captions.overlay(danmakuInput,danmakuTransform,W,H,w,h,disparityShift);
     }
     void drawMid(Frame& frame,GLuint A,GLuint B,GLuint DA,GLuint DB,GLuint F,GLuint R,
-                 int W,float aspect,int strength,int baseline,int inspection,int spaceDepth=100,float convBase=0.06f,float sceneScale=1.f){
+                 int W,float aspect,int strength,int baseline,int inspection,int spaceDepth=100,float convBase=0.06f,float sceneScale=1.f,
+                 bool coverFit=false,int edgeMode=0,float fadeStrength=0.16f){
         ensureFrame(frame,W);const int H=videoHeight(W);
         const float shift=effectiveShift(strength,baseline,sceneScale,spaceDepth);
         const int slot=inspection==1?W/2:W;
-        int w=std::clamp(int(std::lround(H*aspect)),1,slot),h=std::clamp(int(std::lround(slot/aspect)),1,H);
+        const bool useCover=coverFit&&inspection!=1;
+        const int effSlot=useCover?W:slot;
+        const int w=useCover?W:std::clamp(int(std::lround(H*aspect)),1,slot);
+        const int h=useCover?H:std::clamp(int(std::lround(slot/aspect)),1,H);
         GLuint ids[]={A,B,DA,DB,F,R};
-        attach(fbo,frame.tex);glClearColor(0,0,0,1);glClear(GL_COLOR_BUFFER_BIT);
+        attach(fbo,frame.tex);glClearColor(0,0,0,edgeMode==1?0.f:1.f);glClear(GL_COLOR_BUFFER_BIT);
         glUseProgram(intermediate);
         for(int k=0;k<6;k++){glActiveTexture(GL_TEXTURE0+k);glBindTexture(GL_TEXTURE_2D,ids[k]);
             glUniform1i(intermediateSamplers[k],k);}
+        GLint aW=0,aH=0,fW=0,fH=0;
+        glActiveTexture(GL_TEXTURE0);
+        glGetTexLevelParameteriv(GL_TEXTURE_2D,0,GL_TEXTURE_WIDTH,&aW);
+        glGetTexLevelParameteriv(GL_TEXTURE_2D,0,GL_TEXTURE_HEIGHT,&aH);
+        glActiveTexture(GL_TEXTURE4);
+        glGetTexLevelParameteriv(GL_TEXTURE_2D,0,GL_TEXTURE_WIDTH,&fW);
+        glGetTexLevelParameteriv(GL_TEXTURE_2D,0,GL_TEXTURE_HEIGHT,&fH);
+        glUniform2f(intermediateInvMovieSize,aW>0?1.f/float(aW):0.f,aH>0?1.f/float(aH):0.f);
+        glUniform2f(intermediateInvFlowSize,fW>0?1.f/float(fW):0.f,fH>0?1.f/float(fH):0.f);
+        glUniform1i(intermediateEdgeMode,edgeMode);
+        glUniform1f(intermediateFadeStrength,fadeStrength);
+        if(useCover){
+            const float sa=std::max(aspect,0.01f);
+            const float dstAspect=float(w)/float(h);
+            const float rw=std::min(1.f,dstAspect/sa),rh=std::min(1.f,sa/dstAspect);
+            glUniform4f(intermediateRect,(1.f-rw)*.5f,(1.f-rh)*.5f,rw,rh);
+        }else glUniform4f(intermediateRect,0.f,0.f,1.f,1.f);
         glUniform1i(intermediateMid,1);
         glUniform1f(intermediateOffset,shift);
         float scrW=5.2f, scrD=3.1f;
@@ -1325,14 +1505,20 @@ void main(){
             if(app.screen.width>0) scrW=app.screen.width*0.1f;
             if(app.screen.distance>0) scrD=app.screen.distance*0.1f;
         }
-        const float safeConv=computeSafeConv(convBase,shift,scrW,scrD);
+        const float convAdj=std::clamp(app.convBias.load(),-30,30)*0.001f;
+        const float safeConv=computeSafeConv(convBase+convAdj,shift,scrW,scrD);
         glUniform1f(intermediateConv,safeConv);
         for(int i=0;i<2;i++){
-            const int vx=i*W+(slot-w)/2, vy=(H-h)/2;
+            const int vx=i*W+(effSlot-w)/2, vy=(H-h)/2;
             glViewport(vx,vy,w,h);
             glUniform1i(intermediateEye,i);
             glUniform2f(intermediateEyeOrigin,float(vx),float(vy));
             glDrawArrays(GL_TRIANGLES,0,3);
+        }
+        if(!inspection){
+            if(captionBox&&captionBoxW>0&&captionBoxH>0){
+                captions.protect(B,captionBox,captionBoxW,captionBoxH,shift,W,H,w,h);
+            }
         }
         if(inspection){
             const float size=inspection==1?1.f:std::min(.298f*W/w,.342f*H/h);
@@ -1350,12 +1536,16 @@ void main(){
             glUniform2f(grayIo,htpP95,float(htpIo));
             for(int i=0;i<2;i++){glViewport(i*W+dx,dy,dw,dh);glDrawArrays(GL_TRIANGLES,0,3);}
         }
-        if(!inspection)drawSubtitle(W,H,w,h);
+        if(!inspection){
+            drawSubtitle(W,H,w,h,subtitleDisparityShift(strength,spaceDepth));
+            drawDanmaku(W,H,w,h,danmakuDisparityShift(strength,spaceDepth));
+        }
         glActiveTexture(GL_TEXTURE0);
         glcheck("interpolated midpoint");
     }
     int reserveFrame(){
         if(app.frames.empty())return -1;
+        const int activeStream=app.stream.load();
         for(;;){
             if(app.quit)return -1;
             int found=-1;
@@ -1367,12 +1557,14 @@ void main(){
                 for(int i=0;i<int(app.frames.size());i++){
                     int slot=int((p+i)%app.frames.size());
                     const uint64_t id=app.frames[slot].id;
-                    if((id==0||id<=consumed)&&slot!=app.reading){
+                    if(slot!=app.reading&&(id==0||id<=consumed||app.frames[slot].stream!=activeStream)){
                         oldFence=app.frames[slot].fence;
                         app.frames[slot].fence=nullptr;
                         oldConsumerFence=app.frames[slot].consumerFence;
                         app.frames[slot].consumerFence=nullptr;
                         app.frames[slot].id=0;
+                        app.frames[slot].stream=0;
+                        if(app.latest==slot)app.latest=-1;
                         found=slot;
                         break;
                     }
@@ -1406,26 +1598,36 @@ void main(){
         if(oldFence)glDeleteSync(oldFence);
         return true;
     }
-    uint32_t photoHash(GLuint source){
-        attach(fbo,source);
-        std::array<unsigned char,16*16*4> pixels{};
-        glReadPixels(0,0,16,16,GL_RGBA,GL_UNSIGNED_BYTE,pixels.data());
-        uint32_t hash=2166136261u;
-        for(unsigned char v:pixels){hash^=v;hash*=16777619u;}
-        return hash;
-    }
     void run() {
         int lastStream=-1,lastEpoch=-1,lastStrength=-1,lastMode=-1,lastBaseline=-1,lastSpaceDepth=-1,lastWidth=-1,lastInspect=-1,lastVideoSbs=-1;
+        int lastConvBias=0;
         uint64_t count=0,got=0,serial=0;
         int64_t timestamp=0,previousPts=0,sourcePeriod=0;
         bool latched=false,havePrevious=false,lastInterpolation=false;
         int lastCaptionMode=-1;
+        bool lastDanmakuEnabled=false;
         int previousIndex=-1;
         auto stats=Clock::now(), fpsWin=Clock::now();
         int fpsRealCnt=0, fpsOutCnt=0,graphCount=0;
         uint64_t signalBase=0;
         double graphTotal=0,processTotal=0;
         pilivr_qnn::HtpWindow htp;
+        auto updatePower=[&](){
+            const bool high=app.playing.load()&&app.xrFocused.load()&&app.stream.load()!=0&&
+                !app.videoSbs.load()&&app.videoStereoMode.load()==0&&
+                (app.strength.load()>0||app.inspection.load()!=0);
+            const int m=app.mode.load();
+#ifdef PILI_DA2_VARIANT
+            Zip* active=m==448?z448.get():z518.get();
+#else
+            Zip* active=m==320?z320.get():(m==512?z512.get():z384.get());
+#endif
+            auto* qnn=(active&&active->usingQnn)?active->qnn.get():nullptr;
+            if(powerQnn&&powerQnn!=qnn)releasePower();
+            if(qnn)powerHigh=qnn->setPowerMode(high)?high:powerHigh;
+            else powerHigh=false;
+            powerQnn=qnn;
+        };
         auto flushFps=[&](bool interpOn){
             const double fpsElapsed=millis(fpsWin);
             if(fpsElapsed>=1000.0){
@@ -1467,6 +1669,7 @@ void main(){
             glViewport(0,0,1920,1080);glDrawArrays(GL_TRIANGLES,0,3);
         };
         while(!app.quit){
+            updatePower();
             // While a capture is in flight its fence is the only wait point.
             // A fresh SurfaceTexture signal is consumed after that capture.
             if(!pending.valid){
@@ -1482,13 +1685,16 @@ void main(){
             serial=rev;
             int stream=app.stream,mode=app.mode,strength=app.strength,epoch=app.epoch;
             int baseline=app.baseline,spaceDepth=app.spaceDepth,W=app.renderWidth;
-            bool interpolation=app.interpolate&&motionReady;
-            bool videoSbs=app.videoSbs.load();
+            int convBias=app.convBias.load();
+            int stereoModeNow=std::clamp(app.videoStereoMode.load(),0,3);
+            if(stereoModeNow==0&&app.videoSbs.load())stereoModeNow=1;
+            bool interpolation=app.interpolate&&motionReady&&stereoModeNow==0;
+            bool videoSbs=stereoModeNow!=0;
             bool sourceChanged=stream!=lastStream||epoch!=lastEpoch;
             const int captionsNow=app.captionMode.load();
             bool reset=sourceChanged||captionsNow!=lastCaptionMode||mode!=lastMode||strength!=lastStrength||
-                baseline!=lastBaseline||spaceDepth!=lastSpaceDepth||W!=lastWidth||
-                interpolation!=lastInterpolation||int(videoSbs)!=lastVideoSbs;
+                baseline!=lastBaseline||spaceDepth!=lastSpaceDepth||convBias!=lastConvBias||W!=lastWidth||
+                interpolation!=lastInterpolation||stereoModeNow!=lastVideoSbs;
             if(interpolation!=lastInterpolation)
                 LOGI("INTERPOLATE active=%d requested=%d capability=%d",interpolation?1:0,app.interpolate?1:0,motionReady?1:0);
             int inspect=app.inspection;
@@ -1504,6 +1710,7 @@ void main(){
                     hasSubtitle=false;
                     subtitleRetries=0;
                     if(sourceChanged)lastSubtitle=app.subtitleResetSerial.load();
+                    if(captionsNow!=lastCaptionMode)lastSubtitle=app.subtitleSerial.load();
                 }
                 if(pending.valid){
                     rgbaReadback.cancel(pending.rgbaToken);
@@ -1515,7 +1722,7 @@ void main(){
                 diag.reset();
 #endif
                 auto resetZip=[](std::unique_ptr<Zip>& z){ if(z){ z->history=false; z->stabilizer.reset(); z->lastTempParams=pilivr::TemporalFrameParams{}; } };
-                resetZip(z322); resetZip(z448); resetZip(z518); resetZip(z644);
+                resetZip(z320); resetZip(z384); resetZip(z512); resetZip(z448); resetZip(z518);
                 disparityGpu.resetTemporal();
                 frames=inferred=skips=pboMiss=pboWaits=prefetched=0;inferTotal=ncnnTotal=motionTotal=dispTotal=work=maxMs=0;stats=Clock::now();
                 fpsRealCnt=fpsOutCnt=graphCount=0;fpsWin=Clock::now();
@@ -1525,27 +1732,21 @@ void main(){
                 app.interpActive=false;
                 havePrevious=false;previousIndex=-1;sourcePeriod=0;app.outputPeriodNs=0;
             }
-            lastCaptionMode=captionsNow;
-            lastStream=stream;lastEpoch=epoch;lastMode=mode;lastStrength=strength;
-            lastBaseline=baseline;lastSpaceDepth=spaceDepth;lastWidth=W;lastInterpolation=interpolation;
-            lastVideoSbs=videoSbs;
-            if(stream==0){latched=false;continue;}
-
-            if(app.photoMode.load()){
-                if(signalFresh)got=signal;
-                const uint64_t serial=app.photoSerial.load();
-                if(changed||serial!=photoUploaded){
-                    if(!uploadPhoto(serial))continue;
-                    int slot=reserveFrame();if(slot<0)break;
-                    auto& frame=app.frames[slot];
-                    LOGI("PHOTO_FRAME stream=%d source=bitmap hash=%08x",stream,photoHash(photoTexture));
-                    draw2d(frame,photoTexture,0,W,app.aspect.load(),app.photoSbs.load()?strength:0,
-                        baseline,inspect,spaceDepth,app.photoSbs.load());
-                    if(!publish(frame,slot,stream,mode,strength,++photoTimestamp,count,Clock::now()))break;
-                    frames++;
-                }
-                continue;
+            const bool danmakuNow=app.danmakuEnabled.load();
+            if(sourceChanged||danmakuNow!=lastDanmakuEnabled){
+                hasDanmaku=false;
+                danmakuRetries=0;
+                lastDanmaku=sourceChanged?app.danmakuResetSerial.load():app.danmakuSerial.load();
             }
+            lastCaptionMode=captionsNow;
+            lastDanmakuEnabled=danmakuNow;
+            lastStream=stream;lastEpoch=epoch;lastMode=mode;lastStrength=strength;
+            lastBaseline=baseline;lastSpaceDepth=spaceDepth;lastConvBias=convBias;lastWidth=W;lastInterpolation=interpolation;
+            lastVideoSbs=stereoModeNow;
+            const bool coverFit=app.coverFit.load();
+            const int edgeMode=app.edgeMode.load();
+            const float fadeStrength=app.fadeStrength.load();
+            if(stream==0){latched=false;continue;}
 
             if(pending.valid){
                 double aiMs=0,ncnnMs=0,motionMs=0,dispHostMs=0; bool cut=false;
@@ -1566,11 +1767,12 @@ void main(){
 #endif
                 pending.clear();
                 ++inferred;++fpsRealCnt;inferTotal+=aiMs;ncnnTotal+=ncnnMs;motionTotal+=motionMs;dispTotal+=dispHostMs;
-                if(temporal&&havePrevious&&ppts>previousPts){
+                if(temporal&&havePrevious&&previousIndex>=0&&ppts>previousPts){
                     int slot=reserveFrame();if(slot<0)break;
                     auto& frame=app.frames[slot];
                     drawMid(frame,rgb[previousIndex],rgb[pi],pzip.priorDepthTex,pzip.depth,
-                        motionMap[0],motionMap[1],W,aspect,strength,baseline,inspect,spaceDepth,pzip.convState,pzip.sceneScale);
+                        motionMap[0],motionMap[1],W,aspect,strength,baseline,inspect,spaceDepth,pzip.convState,pzip.sceneScale,
+                        coverFit,edgeMode,fadeStrength);
                     if(!publish(frame,slot,stream,mode,strength,(previousPts+ppts)/2,count,started))break;
                     frames++;fpsOutCnt++;work+=millis(started);maxMs=std::max(maxMs,millis(started));
                 }
@@ -1602,7 +1804,7 @@ void main(){
 #if defined(PILI_DA2_VARIANT) && !defined(PILI_DA2_E8)
                 const auto nextSignal=app.signaled.load();
                 if(!interpolation&&!changed&&nextSignal!=got&&app.playing&&!app.preview&&
-                   !app.quit&&!app.photoMode&&!app.videoSbs&&app.stream==stream&&app.epoch==epoch&&
+                   !app.quit&&!app.videoSbs&&app.stream==stream&&app.epoch==epoch&&
                    app.revision.load()==serial){
                     tookSignal=true;
                     if(latch(nextSignal,false)){
@@ -1617,8 +1819,8 @@ void main(){
 #if PILI_TEST
                 diag.begin("stereo",pzip.w);
 #endif
-                draw2d(frame,rgb[pi],pzip.depth,W,aspect,strength,baseline,inspect,spaceDepth,false,
-                       pzip.convState,pzip.sceneScale,&pzip);
+                draw2d(frame,rgb[pi],pzip.depth,W,aspect,strength,baseline,inspect,spaceDepth,stereoModeNow,
+                       pzip.convState,pzip.sceneScale,&pzip,coverFit,edgeMode,fadeStrength);
 #if PILI_TEST
                 diag.end();
 #endif
@@ -1673,19 +1875,11 @@ void main(){
             const auto started=Clock::now();
             const int cur=previousIndex<0?0:(previousIndex+1)&1;
             copySource(cur);
-            if(app.photoMode.load()){
-                int slot=reserveFrame();if(slot<0)break;
-                auto& frame=app.frames[slot];
-                LOGI("PHOTO_FRAME stream=%d source=%u hash=%08x",stream,cur,photoHash(rgb[cur]));
-                draw2d(frame,rgb[cur],0,W,app.aspect.load(),app.photoSbs.load()?strength:0,baseline,inspect,spaceDepth,app.photoSbs.load());
-                if(!publish(frame,slot,stream,mode,strength,timestamp,count,Clock::now()))break;
-                frames++;
-                continue;
-            }
             if(videoSbs){
                 int slot=reserveFrame();if(slot<0)break;
                 auto& frame=app.frames[slot];
-                draw2d(frame,rgb[cur],0,W,app.aspect.load(),0,baseline,inspect,spaceDepth,true);
+                draw2d(frame,rgb[cur],0,W,app.aspect.load(),0,baseline,inspect,spaceDepth,stereoModeNow,
+                    0.06f,1.f,nullptr,coverFit,edgeMode,fadeStrength);
                 if(!publish(frame,slot,stream,mode,0,timestamp,count,Clock::now()))break;
                 frames++;++fpsRealCnt;++fpsOutCnt;flushFps(false);
                 if(havePrevious&&timestamp>previousPts){
@@ -1700,7 +1894,8 @@ void main(){
             if(strength==0 && inspect==0){
                 int slot=reserveFrame();if(slot<0)break;
                 auto& frame=app.frames[slot];
-                draw2d(frame,rgb[cur],0,W,app.aspect.load(),0,baseline,0,spaceDepth,false);
+                draw2d(frame,rgb[cur],0,W,app.aspect.load(),0,baseline,0,spaceDepth,0,
+                    0.06f,1.f,nullptr,coverFit,edgeMode,fadeStrength);
                 if(!publish(frame,slot,stream,mode,0,timestamp,count,Clock::now()))break;
                 frames++;++fpsRealCnt;++fpsOutCnt;flushFps(false);
                 if(havePrevious&&timestamp>previousPts){
@@ -1736,14 +1931,28 @@ void main(){
                     disparityGpu.resetTemporal();
                 }
                 if(pair){
+                    while(glGetError()!=GL_NO_ERROR){}
                     estimate(lum[previousIndex],lum[cur],motionMap[0]);
                     estimate(lum[cur],lum[previousIndex],motionMap[1]);
+                    const GLenum flowErr=glGetError();
+                    if(flowErr!=GL_NO_ERROR){
+                        LOGE("glTexEstimateMotionQCOM failed (0x%x); disabling motion estimation",(unsigned)flowErr);
+                        motionReady=false;
+                        app.interpolationAvailable=false;
+                        interpolation=false;reproject=false;pair=false;
+                        zip.history=false;zip.stabilizer.reset();
+                        disparityGpu.resetTemporal();
+                    }
                 }
 #if PILI_TEST
                 diag.end();
 #endif
             }
+            const int prevIndexBeforeQueue=previousIndex;
+            const bool havePreviousBeforeQueue=havePrevious;
             if(!queueCapture(zip,cur,timestamp,started,interpolation&&pair)){
+                previousIndex=prevIndexBeforeQueue;
+                havePrevious=havePreviousBeforeQueue;
                 ++pboMiss;
                 continue;
             }

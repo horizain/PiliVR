@@ -22,27 +22,63 @@ open class DeskHost(api: Catalogue, val memory:Memory=Memory()): PortalHost {
     var option=Options()
     val photos=Thumbnails()
     var locals=listOf(Video("demo","1080P 测试片","PiliVR",duration=12))
+    var folders=listOf<LocalFolder>()
     var last:Video?=null
     var stereo=false
     var start=0L
+    var lastTracks:Tracks?=null
     var action:Action?=null
     override fun files()=locals
+    override fun localFolders()=folders
     override fun options()=option
     override fun redraw() {}
+    private val delayed=java.util.ArrayDeque<()->Unit>()
     override fun background(task:()->Unit)=task()
-    override fun later(ms:Long,task:()->Unit){if(ms==0L) task()}
+    override fun later(ms:Long,task:()->Unit){if(ms==0L) task() else delayed.addLast(task)}
+    fun flushDelayed() {
+        val pending=delayed.toList()
+        delayed.clear()
+        pending.forEach { it() }
+    }
     override fun act(action: Action,value: Int) {
         this.action=action
         when(action){
             Action.QUALITY -> option=option.copy(depth=value,level=option.level.coerceAtLeast(1))
             Action.LEVEL -> option=option.copy(level=value)
             Action.SPACE_DEPTH -> option=option.copy(spaceDepth=value)
+            Action.INTERPOLATE -> option=option.copy(interpolate=!option.interpolate)
+            Action.EDGE_MODE -> option=option.copy(edgeMode=EdgeMode.fromCode(value))
+            Action.FADE_STRENGTH -> option=option.copy(fadeStrength=value/100f)
+            Action.PLAYBACK_RATE -> option=option.copy(playbackRate=value/100f)
+            Action.AUTO_NEXT -> option=option.copy(autoNext=value!=0)
+            Action.DANMAKU_CONFIG -> option=option.copy(danmakuEnabled=ui.shelf.danmakuEnabled,
+                danmakuArea=ui.shelf.danmakuArea,danmakuFontScale=ui.shelf.danmakuFontScale,
+                danmakuAlpha=ui.shelf.danmakuAlpha,danmakuSpeed=ui.shelf.danmakuSpeed)
+            Action.STEREO_FORMAT -> option=option.copy(stereoFormat=value)
+            Action.AUDIO_OFFSET -> option=option.copy(audioOffsetMs=value)
+            Action.IPD_PRESET -> {
+                val sys=if(option.systemIpdTenths>0) option.systemIpdTenths else 640
+                when(value){
+                    0 -> option=option.copy(baseline=(Math.round(sys*0.85f/5f)*5).coerceIn(580,720),convBias=-2)
+                    2 -> option=option.copy(baseline=(Math.round(sys*1.10f/5f)*5).coerceIn(580,720),convBias=1)
+                    else -> option=option.copy(baseline=0,convBias=0)
+                }
+            }
+            Action.CONV_BIAS -> option=option.copy(convBias=value.coerceIn(-3,3))
+            Action.IPD_SYSTEM -> Unit
+            Action.TOGGLE_DUAL -> option=option.copy(dualPane=value!=0,playlistOpen=value!=0,dockVisible=true,
+                settingsOpen=if(value==0) false else option.settingsOpen)
+            Action.TOGGLE_PLAYLIST -> option=option.copy(playlistOpen=value!=0)
+            Action.TOGGLE_DOCK -> option=option.copy(dockVisible=value!=0)
+            Action.TOGGLE_SETTINGS -> option=option.copy(settingsOpen=value!=0)
+            Action.FOCUS_MODE -> option=option.copy(dockVisible=value==0)
+            Action.RESCAN_FOLDERS,Action.REMOVE_FOLDER -> {}
             else -> {}
         }
         redraw()
     }
     override fun start(item:Video,tracks:Tracks?,stereo:Boolean,startMs:Long) {
-        last=item;this.stereo=stereo;start=startMs
+        last=item;lastTracks=tracks;this.stereo=stereo;start=startMs
         redraw()
     }
     fun paint(width:Int=1536,source:(String)->BufferedImage?=photos::get):BufferedImage {
@@ -50,19 +86,38 @@ open class DeskHost(api: Catalogue, val memory:Memory=Memory()): PortalHost {
         try {ui.draw(a)} finally {a.close()}
         return a.image
     }
+    fun paintPlaylist(width:Int=420,source:(String)->BufferedImage?=photos::get):Pair<BufferedImage,IntArray> {
+        val a=AwtSurface(source,width,420,820,width*820/420)
+        val hits=try {
+            val t=ui.theater
+            Cinema.drawPlaylist(a,t.queue,t.currentId,t.playlistScrollY,ui.shelf.edgeMode)
+        } finally {a.close()}
+        return a.image to hits
+    }
+    fun paintSideSettings(state:NowPlaying,width:Int=420,source:(String)->BufferedImage?=photos::get):Pair<BufferedImage,IntArray> {
+        val a=AwtSurface(source,width,420,820,width*820/420)
+        val hits=try { Cinema.drawSideSettings(a,state,ui.shelf.edgeMode) } finally {a.close()}
+        return a.image to hits
+    }
+    fun paintDock(state:NowPlaying,width:Int=1536,source:(String)->BufferedImage?=photos::get):Pair<BufferedImage,IntArray> {
+        val a=AwtSurface(source,width,1536,640,width*640/1536)
+        val hits=try { Cinema.drawDock(a,state) } finally {a.close()}
+        return a.image to hits
+    }
 }
 
 private class Preview:DeskHost(Bili()) {
     private val pool=Executors.newFixedThreadPool(5)
     private var hover:Hit?=null
+    private var dragId:Int?=null
     private val view=object:JPanel(){
         override fun paintComponent(graphics:Graphics) {
             super.paintComponent(graphics)
             val g=graphics.create() as Graphics2D
             g.setRenderingHint(RenderingHints.KEY_INTERPOLATION,RenderingHints.VALUE_INTERPOLATION_BILINEAR)
             g.setRenderingHint(RenderingHints.KEY_ANTIALIASING,RenderingHints.VALUE_ANTIALIAS_ON)
-            val scale=minOf(width/1536.0,height/1152.0)
-            g.translate((width-1536*scale)/2,(height-1152*scale)/2)
+            val scale=minOf(width/1536.0,height/1344.0)
+            g.translate((width-1536*scale)/2,(height-1344*scale)/2)
             g.scale(scale,scale)
             val image=this@Preview.paint { photos.load(it,this@Preview) }
             g.drawImage(image,0,0,null)
@@ -78,10 +133,14 @@ private class Preview:DeskHost(Bili()) {
         }
     }
     private val frame=JFrame("PiliVR    ·    桌面布局预览    /    游客浏览    ·    Esc 返回")
+    private fun logicalX(e:MouseEvent):Int {
+        val size=minOf(view.width/1536.0,view.height/1344.0)
+        return Math.round(((e.x-view.width/2)/size+768).toFloat())
+    }
     private fun hit(e:MouseEvent):Hit? {
-        val size=minOf(view.width/1536.0,view.height/1152.0)
+        val size=minOf(view.width/1536.0,view.height/1344.0)
         val x=(e.x-view.width/2)/size+768
-        val y=(e.y-view.height/2)/size+576
+        val y=(e.y-view.height/2)/size+672
         return ui.targets.firstOrNull {x>=it.box.x && x<it.box.r && y>=it.box.y && y<it.box.b}
     }
     override fun redraw(){ view.repaint() }
@@ -100,30 +159,51 @@ private class Preview:DeskHost(Bili()) {
         when(action) {
             Action.KEYBOARD -> JOptionPane.showInputDialog(frame,"输入关键词或 BV 号",ui.page.query)?.let {ui.type(it)}
             Action.EXIT -> frame.dispose()
-            Action.QUALITY,Action.LEVEL -> {}
+            Action.QUALITY,Action.LEVEL,Action.SPACE_DEPTH,Action.INTERPOLATE,Action.EDGE_MODE,Action.FADE_STRENGTH,
+            Action.STEREO_FORMAT,Action.AUDIO_OFFSET,Action.TOGGLE_DUAL,Action.TOGGLE_PLAYLIST,
+            Action.TOGGLE_DOCK,Action.TOGGLE_SETTINGS,Action.RESCAN_FOLDERS,Action.REMOVE_FOLDER,
+            Action.FOCUS_MODE,Action.PLAYBACK_RATE,Action.AUTO_NEXT,Action.DANMAKU_CONFIG,
+            Action.IPD_PRESET,Action.CONV_BIAS,Action.IPD_SYSTEM -> {}
             else -> ui.hint("请在 PICO 上使用这项功能")
         }
     }
     fun run() {
-        view.preferredSize=Dimension(1280,720)
+        view.preferredSize=Dimension(1280,1200)
         view.background=Color(6,15,25)
         view.isFocusable=true
-        view.addMouseWheelListener {e -> ui.scroll((e.preciseWheelRotation*94).toInt())}
+        view.addMouseWheelListener {e ->
+            if (ui.theater.active && ui.theater.playlistOpen && !ui.active)
+                ui.scrollPlaylist((e.preciseWheelRotation * 84).toInt())
+            else ui.scroll((e.preciseWheelRotation * 94).toInt())
+        }
         view.addMouseListener(object:MouseAdapter() {
             override fun mousePressed(e:MouseEvent) {
                 if (SwingUtilities.isRightMouseButton(e)) ui.back()
-                else hit(e)?.let {
-                    if (it.key=="createQR") ui.hint("桌面预览仅限游客，登录请在 PICO 上进行")
-                    else ui.click(it.id)
+                else {
+                    val target=hit(e)
+                    if (target!=null && (target.key=="spaceDepth" || target.key=="fadeStrength")) {
+                        dragId=target.id
+                        ui.drag(target.id,logicalX(e),0)
+                    } else target?.let {
+                        if (it.key=="createQR") ui.hint("桌面预览仅限游客，登录请在 PICO 上进行")
+                        else ui.click(it.id)
+                    }
                 }
                 view.requestFocusInWindow()
             }
-            override fun mouseExited(e:MouseEvent) {hover=null;redraw()}
+            override fun mouseReleased(e:MouseEvent) {
+                dragId?.let { ui.drag(it,logicalX(e),2) }
+                dragId=null
+            }
+            override fun mouseExited(e:MouseEvent) {if(dragId==null){hover=null;redraw()}}
         })
         view.addMouseMotionListener(object:MouseMotionAdapter() {
             override fun mouseMoved(e:MouseEvent) {
                 val next=hit(e)
                 if (hover?.id!=next?.id){hover=next;redraw()}
+            }
+            override fun mouseDragged(e:MouseEvent) {
+                dragId?.let { ui.drag(it,logicalX(e),1) }
             }
         })
         view.addKeyListener(object:KeyAdapter(){
@@ -139,7 +219,10 @@ private class Preview:DeskHost(Bili()) {
                         Route.ACCOUNT -> ui.hint("登录请在 PICO 上进行")
                         else -> ui.key(5)
                     }
-                    KeyEvent.VK_BACK_SPACE -> if (ui.page.route==Route.SEARCH) ui.type(ui.page.query.dropLast(1)) else ui.back()
+                    KeyEvent.VK_BACK_SPACE -> if (ui.page.route==Route.SEARCH) {
+                        val q=ui.page.query
+                        if (q.isNotEmpty()) ui.type(q.substring(0,q.offsetByCodePoints(q.length,-1)))
+                    } else ui.back()
                     KeyEvent.VK_PAGE_DOWN -> ui.more(1)
                     KeyEvent.VK_PAGE_UP -> ui.more(-1)
                 }
@@ -167,6 +250,7 @@ private class Preview:DeskHost(Bili()) {
 
 object Desktop {
     @JvmStatic fun main(args:Array<String>) {
+        Cinema.configureDepths(true)
         SwingUtilities.invokeLater { Preview().run() }
     }
 }

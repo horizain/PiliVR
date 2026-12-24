@@ -91,12 +91,45 @@ class AndroidPortal(private val app:MainActivity): PortalHost {
         surface.scaleLenses(scale,768f,320f)
         return surface.finish(out)
     }
+    fun beginFrame() { covers.begin() }
+    fun dock(c:Canvas,view:NowPlaying):IntArray {
+        surface.frame(c, resetCovers = false)
+        val out=Cinema.drawDock(surface,view)
+        return surface.finish(out)
+    }
+    fun playlist(c:Canvas):IntArray {
+        surface.frame(c, resetCovers = false)
+        val t=ui.theater
+        val out=Cinema.drawPlaylist(surface,t.queue,t.currentId,t.playlistScrollY,ui.shelf.edgeMode)
+        return surface.finish(out)
+    }
+    fun sideSettings(c:Canvas,view:NowPlaying):IntArray {
+        surface.frame(c, resetCovers = false)
+        val out=Cinema.drawSideSettings(surface,view,ui.shelf.edgeMode)
+        return surface.finish(out)
+    }
     fun draw(c:Canvas):IntArray {
         if (ui.page.qr==null) surface.clearCode()
         surface.frame(c)
         ui.draw(surface)
         return surface.finish(ui.rects())
     }
+    fun snapshot():SceneSnapshot = ui.snapshot()
+    fun theaterActive():Boolean = ui.theater.active
+    fun settingsVisible():Boolean = ui.snapshot().settingsVisible
+    fun edgeModeCode():Int = ui.shelf.edgeMode.code
+    fun fadeStrength():Float = ui.shelf.fadeStrength
+    fun stereoFormatCode():Int = ui.shelf.stereoFormat
+    fun audioOffsetMs():Int = ui.shelf.audioOffsetMs
+    fun api(): Catalogue = ui.api
+    fun playbackRate(): Float = ui.shelf.playbackRate
+    fun autoNext(): Boolean = ui.shelf.autoNext
+    fun danmakuEnabled(): Boolean = ui.shelf.danmakuEnabled
+    fun danmakuArea(): Float = ui.shelf.danmakuArea
+    fun danmakuConfig(): DanmakuConfig = ui.danmakuConfig()
+    fun reportCloudHistory(item: Video?, elapsedMs: Long) = ui.reportCloudHistory(item, elapsedMs)
+    fun scrollPlaylist(delta:Int) = ui.scrollPlaylist(delta)
+    fun selectTheaterItem(index:Int,stereo:Boolean) = ui.selectTheaterItem(index,stereo)
     fun open() = ui.show(prefs.contains("pilivr.account.v1"))
     fun settings() {if(!ui.resolving&&ui.page.dialog.isEmpty())ui.go(Route.SETTINGS)}
     fun hide() {surface.clearCode();covers.begin();ui.hide()}
@@ -131,19 +164,30 @@ class AndroidPortal(private val app:MainActivity): PortalHost {
         val old=shelf.history.firstOrNull { it.id==key }
         return Video(key,app.library.title(key),if(demo) "PiliVR" else "本地片库",
             duration=if(demo) 12 else old?.duration ?: 0,
-            position=if(demo) 0 else prefs.getLong("time.$key",0)/1000)
+            position=if(demo) 0 else prefs.getLong("time.$key",0)/1000,
+            folderId=app.library.folderIdOf(key),folderName=app.library.folderNameOf(key))
     }
-    override fun files():List<Video> = (app.library.files + Library.SAMPLE_KEYS.asList() + Library.DEMO).map(::local)
+    override fun files():List<Video> = (app.library.snapshotFiles() + Library.DEMO).map(::local)
+    override fun localFolders():List<LocalFolder> =
+        app.library.snapshotFolders().map { f -> LocalFolder(f.id,f.name,f.videoIds.size,f.videoIds) }
     override fun options():Options {
         val d=app.display
         val player=app.video
         val current=if (player!=null && player.started && !player.ended && app.failure.isEmpty())
             player.item?.label ?: app.library.title(app.playingKey.orEmpty()) else ""
+        val snap=ui.snapshot()
         return Options(app.mode,app.strength,d.eye,d.width,d.distance,(app.rateTenths+5)/10,
-            app.virtualTenths,current,player?.network==null && current.isNotEmpty(),app.interpolationEnabled,app.spaceDepth)
+            app.virtualTenths,current,player?.network==null && current.isNotEmpty(),app.interpolationEnabled,app.spaceDepth,
+            snap.edgeMode,snap.fadeStrength,ui.shelf.stereoFormat,ui.shelf.audioOffsetMs,
+            snap.mode==AppMode.THEATER_DUAL,snap.playlistVisible,snap.dockVisible,snap.settingsVisible,
+            playbackRate = ui.shelf.playbackRate, autoNext = ui.shelf.autoNext,
+            danmakuEnabled = ui.shelf.danmakuEnabled, danmakuArea = ui.shelf.danmakuArea,
+            danmakuFontScale = ui.shelf.danmakuFontScale, danmakuAlpha = ui.shelf.danmakuAlpha,
+            danmakuSpeed = ui.shelf.danmakuSpeed,
+            systemIpdTenths = app.systemTenths, convBias = app.convBiasSteps)
     }
     override fun redraw() {
-        if (app.browsing() && !app.dead && app.resumed) app.repaint()
+        if ((app.browsing() || app.theaterActive()) && !app.dead && app.resumed) app.repaint()
     }
     override fun background(task:()->Unit) {
         if(pool.isShutdown)return

@@ -33,7 +33,12 @@ struct Swap {
         XR(xrAcquireSwapchainImage(handle,&ai,&idx));
         XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
         wi.timeout=XR_INFINITE_DURATION;
-        XR(xrWaitSwapchainImage(handle,&wi));
+        XrResult r=xrWaitSwapchainImage(handle,&wi);
+        if(r!=XR_SUCCESS){
+            XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+            xrReleaseSwapchainImage(handle,&ri);
+            throw std::runtime_error("xrWaitSwapchainImage failed "+std::to_string(r));
+        }
         GLuint tex=images.at(idx).image;
         attach(fbo,tex);
         glViewport(0,0,w,h);
@@ -58,13 +63,13 @@ struct RenderSet {
     // Browse and playback controls have different logical heights. Keeping
     // separate swapchains prevents the 640px transport HUD from being
     // stretched into the taller browse layer.
-    Swap eye[2],film[2],ui[2],browse[2];
-    GLuint high=0,highFbo=0,hud=0;
-    int size=0,projection=0,hudWidth=0,hudHeight=0;
+    Swap eye[2],film[2],ui[2],browse[2],playlist,settings;
+    GLuint high=0,highFbo=0,hud=0,playlistTex=0,settingsTex=0;
+    int size=0,projection=0,hudWidth=0,hudHeight=0,playlistTexW=0,playlistTexH=0,settingsTexW=0,settingsTexH=0;
     bool hadPointer=false;
-    uint64_t filmId=0,hudVersion=0,drawnVersion=0;
-    int drawnPanel=HIDDEN;
-    int lastHover=-1;
+    uint64_t filmId=0,hudVersion=0,drawnVersion=0,playlistVersion=0,drawnPlaylistVersion=0,settingsVersion=0,drawnSettingsVersion=0;
+    int filmStream=0;
+    int drawnPanel=HIDDEN,lastHover=-1,lastPlaylistHover=-1,lastSettingsHover=-1;
     void init(XrSession session,int width,int maxEye,int64_t format){
         size=width;
         projection=std::min(width,maxEye);
@@ -74,6 +79,10 @@ struct RenderSet {
             ui[i].init(session,width,panelPixels(width,BAR),format);
             browse[i].init(session,width,panelPixels(width,BROWSE),format);
         }
+        const int pw=std::max(64,(width*PLAYLIST_W/PW)&~3);
+        const int ph=std::max(64,(width*PLAYLIST_H/PW)&~3);
+        playlist.init(session,pw,ph,format);
+        settings.init(session,pw,ph,format);
         if(width>projection){
             high=makeTexture(width,width,format);
             glGenFramebuffers(1,&highFbo);
@@ -96,9 +105,37 @@ struct RenderSet {
         glcheck("UI upload");
         hudVersion=app.uiVersion;
     }
-    // Browse has its own UI swapchain. The movie quads remain available beside it.
+    void uploadPlaylist(const App& app){
+        if(app.playlistUiW<=0||app.playlistUiH<=0||app.playlistUi.empty())return;
+        glActiveTexture(GL_TEXTURE0);
+        if(playlistTexW!=app.playlistUiW||playlistTexH!=app.playlistUiH||!playlistTex){
+            if(playlistTex)glDeleteTextures(1,&playlistTex);
+            playlistTexW=app.playlistUiW;
+            playlistTexH=app.playlistUiH;
+            playlistTex=makeTexture(playlistTexW,playlistTexH);
+        }
+        glBindTexture(GL_TEXTURE_2D,playlistTex);
+        glTexSubImage2D(GL_TEXTURE_2D,0,0,0,playlistTexW,playlistTexH,GL_RGBA,GL_UNSIGNED_BYTE,app.playlistUi.data());
+        glcheck("playlist upload");
+        playlistVersion=app.playlistVersion;
+    }
+    void uploadSettings(const App& app){
+        if(app.settingsUiW<=0||app.settingsUiH<=0||app.settingsUi.empty())return;
+        glActiveTexture(GL_TEXTURE0);
+        if(settingsTexW!=app.settingsUiW||settingsTexH!=app.settingsUiH||!settingsTex){
+            if(settingsTex)glDeleteTextures(1,&settingsTex);
+            settingsTexW=app.settingsUiW;
+            settingsTexH=app.settingsUiH;
+            settingsTex=makeTexture(settingsTexW,settingsTexH);
+        }
+        glBindTexture(GL_TEXTURE_2D,settingsTex);
+        glTexSubImage2D(GL_TEXTURE_2D,0,0,0,settingsTexW,settingsTexH,GL_RGBA,GL_UNSIGNED_BYTE,app.settingsUi.data());
+        glcheck("settings upload");
+        settingsVersion=app.settingsVersion;
+    }
+    // Browse uses the tall 4:3 UI swapchain. The movie quads remain available beside it.
     Swap& panelSwap(int kind,int i){
-        return isBrowseKind(kind)?browse[i]:ui[i];
+        return isTallPanel(kind)?browse[i]:ui[i];
     }
     void beginEye(int i){
         eye[i].begin();
@@ -122,6 +159,8 @@ struct RenderSet {
         if(highFbo)glDeleteFramebuffers(1,&highFbo);
         if(high)glDeleteTextures(1,&high);
         if(hud)glDeleteTextures(1,&hud);
+        if(playlistTex)glDeleteTextures(1,&playlistTex);
+        if(settingsTex)glDeleteTextures(1,&settingsTex);
     }
 };
 

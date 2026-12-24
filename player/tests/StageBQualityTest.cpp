@@ -152,7 +152,9 @@ int main() {
         assert(std::abs(stepConvergence(0.080f, 0.200f, true, true) - 0.200f) < 1e-6f);
         // Cold start snaps immediately
         assert(std::abs(stepConvergence(0.080f, 0.165f, false, false) - 0.165f) < 1e-6f);
-        std::cout << "PASS [3] stepConvergence: deadband, slew-rate cap, scene-cut snap\n";
+        static_assert(kDefaultViewDistM == 3.1f, "cinema default view distance must be 3.1m");
+        assert(std::abs(computeSafeConv(0.10f, 0.03f) - computeSafeConv(0.10f, 0.03f, 5.2f, 3.1f)) < 1e-7f);
+        std::cout << "PASS [3] stepConvergence: deadband, slew-rate cap, scene-cut snap, default viewDist=3.1m\n";
     }
 
     // -------------------------------------------------------------------------
@@ -274,6 +276,10 @@ int main() {
             assert(src.find("bgDonor")==std::string::npos);
         }
         assert(sInter.find("wb*=1.0-smoothstep(0.015,0.045,abs(da-db))")!=std::string::npos);
+        assert(sStereo.find("finalX = p.x + s * finalDisp * rect.z;") != std::string::npos);
+        assert(sInter.find("finalX = p.x + s * finalDisp * rect.z;") != std::string::npos);
+        assert(sStereo.find("float uEye = clamp(sourceRect.x + uv.x * sourceRect.z, 0.0, 1.0);") != std::string::npos);
+        assert(sStereo.find("float vEye = clamp(sourceRect.y + y * sourceRect.w, 0.0, 1.0);") != std::string::npos);
         std::cout << "PASS [6] regular and interpolated shader invariants\n";
     }
     // [7] Envelope blend must preserve flat layers and both slope bounds.

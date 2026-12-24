@@ -14,10 +14,10 @@ static long long rays=0;
 static void simulate(int kind,const vector<Target>& targets,WindowPlacement win={}){
     const bool browse=isBrowseKind(kind);
     const float w=browse?win.width:panelWidth(kind);
-    const float h=w*(browse?3.f/4.f:5.f/12.f);
+    const float h=w*(browse?BROWSE_ASPECT:5.f/12.f);
     const int rows=browse?BROWSE_ROWS:640;
     for(int eye:{1920,2400,2880}){
-        assert(panelPixels(eye,kind)==(browse?eye*3/4:eye*5/12));
+        assert(panelPixels(eye,kind)==(browse?eye*7/8:eye*5/12));
         for(float yaw:{-1.1f,0.f,.78f}){
             XrPosef eyePose{{0,std::sin(yaw*.5f),0,std::cos(yaw*.5f)},{.12f,1.45f,-.53f}};
             auto plane=panelPose(eyePose,kind,win);
@@ -71,7 +71,7 @@ static void manipulate(){
             assert(g.begin(w,view,hand,film,sx,sy));
             auto h=hand;h.position.x+=sx*.4f;h.position.y+=sy*.3f;
             assert(g.update(w,view,h,0,.01f));
-            const float aspect=film?9.f/16.f:3.f/4.f;
+            const float aspect=film?9.f/16.f:float(BROWSE_ROWS)/float(PW);
             const float expected=(.4f+.3f*aspect)/(1.f+aspect*aspect);
             assert(std::abs(w.width-base.width-expected)<.03f&&w.distance==base.distance);
             assert(std::abs((w.x-.5f*sx*w.width)-(base.x-.5f*sx*base.width))<.0001f);
@@ -153,10 +153,99 @@ static void warp(){
     assert(folded==0&&old>0);
     std::cout<<"PASS 27 depth/strength/baseline cases, synthetic inversions (same shift): "<<old<<" raw, "<<folded<<" bounded\n";
 }
+static void multiQuadGeometry(){
+    assert(HIDDEN==0&&BAR==1&&BROWSE==6&&BROWSE_HOME==8);
+    assert(THEATER_DUAL==9&&THEATER_SINGLE==10);
+    assert(BROWSE_ROWS==1344&&BROWSE_ASPECT==float(BROWSE_ROWS)/float(PW));
+    assert(BROWSE_ASPECT==7.f/8.f);
+    assert(PLAYLIST_W==420&&PLAYLIST_H==820&&SETTINGS_W==420&&SETTINGS_H==820);
+    assert(IPD_TRACK==197&&EDGE_FADE_TRACK==198&&SPACE_DEPTH_TRACK==199&&PLAYLIST_SCROLL_EVENT==193);
+    assert(isTheaterKind(THEATER_DUAL)&&isTheaterKind(THEATER_SINGLE)&&!isTheaterKind(BAR));
+    assert(isDualPaneKind(THEATER_DUAL)&&!isDualPaneKind(THEATER_SINGLE));
+    assert(!isTallPanel(LIST)&&isTallPanel(BROWSE)&&isTallPanel(BROWSE_HOME));
+    assert(panelRows(THEATER_DUAL)==PH&&panelRows(THEATER_SINGLE)==PH);
+    assert(panelPixels(2400,THEATER_DUAL)==1000&&panelPixels(2400,BROWSE)==2100&&panelRows(BROWSE_HOME)==BROWSE_ROWS);
+    assert(panelPixels(1920,BROWSE)==1680&&panelPixels(2880,BROWSE)==2520);
+    for(int k:{BAR,TOOLS,DISPLAY,HIDDEN,THEATER_DUAL,THEATER_SINGLE})
+        assert(windowSpec(k).filmVisible);
+    for(int k:{BROWSE_HOME,BROWSE,LIST,CALIBRATION,LOADING})
+        assert(!windowSpec(k).filmVisible);
+    assert(windowSpec(THEATER_DUAL).hasSettings&&windowSpec(THEATER_SINGLE).hasSettings);
+    for(int k:{BAR,TOOLS,DISPLAY,HIDDEN,BROWSE,BROWSE_HOME,LIST})
+        assert(!windowSpec(k).hasSettings);
+
+    const XrPosef origin{{0,.173648f,0,.984808f},{.35f,1.4f,-.2f}};
+    const WindowPlacement film{.42f,-.18f,3.4f,5.6f};
+    float plW=0,plH=0;playlistDimensions(film.width,plW,plH);
+    assert(plH==film.width*(9.f/16.f));
+    assert(std::abs(plW*(float(PLAYLIST_H)/float(PLAYLIST_W))-plH)<1e-4f);
+    auto plPlane=playlistPose(origin,film),setPlane=settingsPose(origin,film),dPlane=dockPose(origin,film);
+    auto localOf=[&](const XrPosef& pose){
+        return rotate(inverse(origin.orientation),add(pose.position,mul(origin.position,-1)));
+    };
+    const float gap=.04f*plH;
+    auto plLocal=localOf(plPlane);
+    const float expectedX=film.x-.5f*film.width-gap-.5f*plW;
+    assert(std::abs(plLocal.x-expectedX)<1e-4f&&std::abs(plLocal.y-film.y)<1e-4f);
+    assert(std::abs(plLocal.z+film.distance)<1e-4f);
+    assert(std::abs(plH-film.width*9.f/16.f)<1e-5f); // exact equal height with film pane
+    auto setLocal=localOf(setPlane);
+    const float expectedSetX=film.x+.5f*film.width+gap+.5f*plW;
+    assert(std::abs(setLocal.x-expectedSetX)<1e-4f&&std::abs(setLocal.y-film.y)<1e-4f);
+    assert(std::abs(setLocal.z+film.distance)<1e-4f);
+    assert(std::abs((plLocal.x-film.x)+(setLocal.x-film.x))<1e-4f); // mirror symmetry around film.x
+    auto dLocal=localOf(dPlane);
+    const float filmH=film.width*(9.f/16.f);
+    assert(std::abs(dLocal.x-film.x)<1e-4f); // dock centered with film
+    assert(std::abs(dLocal.y-(film.y-.5f*filmH-.14f*filmH))<1e-4f);
+    assert(std::abs(dLocal.z+(film.distance-.06f))<1e-4f);
+
+    const vector<Target> plTargets{{11,20,30,200,210},{12,20,260,200,440}};
+    const vector<Target> setTargets{{31,20,30,200,210},{32,20,260,200,440}};
+    const vector<Target> dTargets{{21,50,40,700,600},{22,800,60,1480,580}};
+    for(float yaw:{-.9f,0.f,1.05f}){
+        XrPosef head{{0,std::sin(yaw*.5f),0,std::cos(yaw*.5f)},{.1f,1.6f,.3f}};
+        auto start=add(head.position,rotate(head.orientation,{-.2f,-.25f,-.3f}));
+        auto castRect=[&](const XrPosef& plane,float lw,float lh,float pw,float x,float y,int expected,
+                          const vector<Target>& targets){
+            const float s=lw/pw;
+            auto world=add(plane.position,rotate(plane.orientation,{(x-lw*.5f)/s,(lh*.5f-y)/s,0.f}));
+            auto d=add(world,mul(start,-1));
+            Ray r;r.projectRect(plane,start,mul(d,1.f/std::sqrt(d.x*d.x+d.y*d.y+d.z*d.z)),targets,lw,lh,pw);
+            assert(r.visible&&r.inside&&std::abs(r.x-x)<.02f&&std::abs(r.y-y)<.02f&&r.hit.id==expected);
+            ++rays;
+        };
+        for(auto& b:plTargets){
+            castRect(plPlane,PLAYLIST_W,PLAYLIST_H,plW,(b.left+b.right)*.5f,(b.top+b.bottom)*.5f,b.id,plTargets);
+            castRect(plPlane,PLAYLIST_W,PLAYLIST_H,plW,b.left+1,b.top+1,b.id,plTargets);
+            castRect(plPlane,PLAYLIST_W,PLAYLIST_H,plW,b.right-1,b.bottom-1,b.id,plTargets);
+        }
+        for(auto& b:setTargets){
+            castRect(setPlane,SETTINGS_W,SETTINGS_H,plW,(b.left+b.right)*.5f,(b.top+b.bottom)*.5f,b.id,setTargets);
+            castRect(setPlane,SETTINGS_W,SETTINGS_H,plW,b.left+1,b.top+1,b.id,setTargets);
+            castRect(setPlane,SETTINGS_W,SETTINGS_H,plW,b.right-1,b.bottom-1,b.id,setTargets);
+        }
+        for(auto& b:dTargets){
+            castRect(dPlane,PW,PH,film.width,(b.left+b.right)*.5f,(b.top+b.bottom)*.5f,b.id,dTargets);
+            castRect(dPlane,PW,PH,film.width,b.left+1,b.top+1,b.id,dTargets);
+            castRect(dPlane,PW,PH,film.width,b.right-1,b.bottom-1,b.id,dTargets);
+        }
+        // Just outside the physical playlist and dock quads.
+        for(auto xy:vector<std::pair<float,float>>{{-2,410},{float(PLAYLIST_W+2),410},{210,-2},{210,float(PLAYLIST_H+2)}}){
+            const float s=PLAYLIST_W/plW;
+            auto world=add(plPlane.position,rotate(plPlane.orientation,{(xy.first-210.f)/s,(410.f-xy.second)/s,0.f}));
+            auto d=add(world,mul(start,-1));
+            Ray r;r.projectRect(plPlane,start,mul(d,1.f/std::sqrt(d.x*d.x+d.y*d.y+d.z*d.z)),plTargets,PLAYLIST_W,PLAYLIST_H,plW);
+            assert(!r.inside);
+        }
+    }
+    std::cout<<"PASS multi-quad WindowSpec, equal-height playlist/dock placement, arbitrary-aspect ray projection\n";
+}
 int main(int argc,char** argv){
-    manipulate();warp();stereoSurface();replay();
-    assert(argc==2);
-    std::ifstream input(argv[1]);
+    manipulate();warp();stereoSurface();replay();multiQuadGeometry();
+    std::ifstream input(argc>1?argv[1]:"build/targets-v050.txt");
+    if(!input&&argc==1)input.open("player/build/targets-v050.txt");
+    assert(input.good());
     std::string line;
     int sets=0;
     while(std::getline(input,line)){
@@ -173,6 +262,8 @@ int main(int argc,char** argv){
     }
     assert(sets>=22);
     std::ifstream cinema("build/cinema-targets-v050.txt");
+    if(!cinema)cinema.open("player/build/cinema-targets-v050.txt");
+    assert(cinema.good());
     for(int kind:{BAR,TOOLS}){
         assert(std::getline(cinema,line));
         std::istringstream ss(line);

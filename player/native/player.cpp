@@ -84,6 +84,7 @@ JNI_FN(boot)(JNIEnv* env,jobject activity,jobject assets,jstring path,jint eye,j
     current->windowMm=std::clamp(int(windowMm),1550,3650);
     current->windowWidthMm=std::clamp(int(windowWidthMm),1650,4850);
     current->cachePath=std::move(cachePath);
+    pilivr_qnn::QnnDepth::initAdspLibraryPath();
     try{
         std::thread(runSession,current).detach();
     }catch(const std::exception& e){
@@ -124,7 +125,22 @@ JNI_FN(subtitles)(JNIEnv* env,jobject self,jint mode){
     }
 }
 JNI_FN(newSubtitle)(JNIEnv* env,jobject self){
-    if(auto app=get(env,self))app->subtitleSerial++;
+    if(auto app=get(env,self)){
+        app->subtitleSerial++;
+        if(!app->playing.load()&&app->captionMode.load()==2){std::lock_guard lock(app->workMutex);app->revision++;}
+        app->cv.notify_one();
+    }
+}
+JNI_FN(danmakuMode)(JNIEnv* env,jobject self,jboolean enabled){
+    if(auto app=get(env,self)){
+        app->danmakuEnabled=enabled;
+        app->refresh();
+    }
+}
+JNI_FN(newDanmaku)(JNIEnv* env,jobject self){
+    if(auto app=get(env,self)){
+        app->danmakuSerial++;
+    }
 }
 JNI_FN(activeVideo)(JNIEnv* env,jobject self,jboolean active){
     if(auto app=get(env,self)) app->playing=active;
@@ -152,16 +168,17 @@ JNI_FN(proof)(JNIEnv* env,jobject self,jstring directory){
     }
 }
 #endif
-JNI_FN(config)(JNIEnv* env,jobject self,jint mode,jint strength,jint baseline,jint spaceDepth){
+JNI_FN(config)(JNIEnv* env,jobject self,jint mode,jint strength,jint baseline,jint spaceDepth,jint convBias){
     if(auto app=get(env,self)){
 #ifdef PILI_DA2_VARIANT
-        app->mode=mode==448?448:518;
+        app->mode=(mode==448||mode==518)?mode:518;
 #else
-        app->mode=(mode==644||mode==322)?mode:518;
+        app->mode=(mode==320||mode==384||mode==512)?mode:384;
 #endif
         app->strength=std::clamp(int(strength),0,3);
         app->baseline=std::clamp(int(baseline),8000,12500);
         app->spaceDepth=std::clamp(int(spaceDepth),75,135);
+        app->convBias=std::clamp(int(convBias),-30,30);
         LOGI("CONFIG mode=%d level=%d baseline=%.4f space=%d",int(app->mode),int(app->strength),app->baseline/10000.f,int(app->spaceDepth));
         app->refresh();
     }
@@ -186,9 +203,11 @@ JNI_FN(inspectDepth)(JNIEnv* env,jobject self,jint presentation){
 JNI_FN(movie)(JNIEnv* env,jobject self,jint stream,jfloat aspect,jboolean reset){
     if(auto app=get(env,self)){
         if(stream!=app->stream.load())app->trackFps=0.f;
-        app->photoMode=false;app->photoSbs=false;
         app->aspect=(aspect>.05f&&aspect<20.f?aspect:16.f/9);
-        if(reset||stream!=app->stream.load())app->subtitleResetSerial=app->subtitleSerial.load();
+        if(reset||stream!=app->stream.load()){
+            app->subtitleResetSerial=app->subtitleSerial.load();
+            app->danmakuResetSerial=app->danmakuSerial.load();
+        }
         app->stream=stream;
         if(reset){app->epoch++;app->preview=stream!=0;}
         app->refresh();
@@ -205,45 +224,14 @@ JNI_FN(stereoVideo)(JNIEnv* env,jobject self,jboolean enabled){
         LOGI("VIDEO_SBS enabled=%d",enabled?1:0);
     }
 }
-JNI_FN(photo)(JNIEnv* env,jobject self,jobject bitmap,jint stream,jfloat aspect,jboolean sbs){
-    if(auto app=get(env,self)){
-        AndroidBitmapInfo info{};
-        if(!bitmap||AndroidBitmap_getInfo(env,bitmap,&info)!=ANDROID_BITMAP_RESULT_SUCCESS||
-           info.format!=ANDROID_BITMAP_FORMAT_RGBA_8888||info.width==0||info.height==0||
-           info.width>16384||info.height>16384||size_t(info.stride)<size_t(info.width)*4){
-            LOGE("PHOTO bitmap rejected");return;
-        }
-        void* ptr=nullptr;
-        if(AndroidBitmap_lockPixels(env,bitmap,&ptr)!=ANDROID_BITMAP_RESULT_SUCCESS||!ptr){
-            LOGE("PHOTO bitmap lock failed");return;
-        }
-        bool ok=false;
-        try{
-            std::lock_guard photoLock(app->photoMutex);
-            app->photoPixels.resize(size_t(info.width)*info.height*4);
-            for(uint32_t row=0;row<info.height;row++)
-                std::memcpy(app->photoPixels.data()+size_t(row)*info.width*4,
-                    static_cast<unsigned char*>(ptr)+size_t(row)*info.stride,info.width*4);
-            app->photoWidth=int(info.width);app->photoHeight=int(info.height);
-            app->photoSerial++;
-            ok=true;
-        }catch(const std::exception& e){
-            LOGE("PHOTO alloc failed: %s",e.what());
-        }
-        AndroidBitmap_unlockPixels(env,bitmap);
-        if(!ok)return;
-        app->photoMode=true;app->photoSbs=sbs;app->videoSbs=false;
-        app->aspect=(aspect>.05f&&aspect<20.f?aspect:16.f/9);
-        app->stream=stream;
-        app->epoch++;app->preview=true;app->refresh();
-        LOGI("PHOTO stream=%d aspect=%.4f sbs=%d",int(stream),float(app->aspect.load()),sbs?1:0);
-    }
-}
-JNI_FN(panel)(JNIEnv* env,jobject self,jobject bitmap,jint kind,jintArray targets,jfloat previewShift) {
+JNI_FN(panel)(JNIEnv* env,jobject self,jobject bitmap,jint kind,jintArray targets,jfloat previewShift,jfloat previewConv) {
     auto app=get(env,self);if(!app)return;
-    std::lock_guard lock(app->uiMutex);
-    app->panel=HIDDEN;app->targets.clear();app->lenses.clear();
-    if(!bitmap||kind==HIDDEN)return;
+    if(!bitmap||kind==HIDDEN){
+        std::lock_guard lock(app->uiMutex);
+        app->panel=HIDDEN;app->targets.clear();app->lenses.clear();app->menuActive=false;
+        app->uiVersion++;
+        return;
+    }
     AndroidBitmapInfo info{};
     if(AndroidBitmap_getInfo(env,bitmap,&info)!=ANDROID_BITMAP_RESULT_SUCCESS){LOGI("PANEL reject bitmap info");return;}
     if(!eyeSize(info.width)||int(info.height)!=panelPixels(info.width,kind)||info.format!=ANDROID_BITMAP_FORMAT_RGBA_8888){LOGI("PANEL reject kind=%d size=%ux%u expected=%d format=%d",kind,info.width,info.height,panelPixels(info.width,kind),info.format);return;}
@@ -251,18 +239,17 @@ JNI_FN(panel)(JNIEnv* env,jobject self,jobject bitmap,jint kind,jintArray target
     if(AndroidBitmap_lockPixels(env,bitmap,&ptr)!=ANDROID_BITMAP_RESULT_SUCCESS||!ptr)return;
     const size_t rowBytes=size_t(info.width)*4;
     if(size_t(info.stride)<rowBytes){AndroidBitmap_unlockPixels(env,bitmap);LOGI("PANEL reject stride");return;}
+    std::vector<uint8_t> pixels;
+    std::vector<Target> nextTargets,nextLenses;
     bool ok=false;
     try{
-        app->ui.resize(rowBytes*size_t(info.height));
-        if(size_t(info.stride)==rowBytes)std::memcpy(app->ui.data(),ptr,app->ui.size());
+        pixels.resize(rowBytes*size_t(info.height));
+        if(size_t(info.stride)==rowBytes)std::memcpy(pixels.data(),ptr,pixels.size());
         else for(uint32_t row=0;row<info.height;row++)
-            std::memcpy(app->ui.data()+size_t(row)*rowBytes,static_cast<unsigned char*>(ptr)+size_t(row)*size_t(info.stride),rowBytes);
-        app->uiWidth=info.width;
+            std::memcpy(pixels.data()+size_t(row)*rowBytes,static_cast<unsigned char*>(ptr)+size_t(row)*size_t(info.stride),rowBytes);
         ok=true;
     }catch(const std::exception& e){
         LOGE("PANEL alloc failed: %s",e.what());
-        app->ui.clear();
-        app->uiWidth=0;
     }
     AndroidBitmap_unlockPixels(env,bitmap);
     if(!ok)return;
@@ -275,21 +262,120 @@ JNI_FN(panel)(JNIEnv* env,jobject self,jobject bitmap,jint kind,jintArray target
                 env->GetIntArrayRegion(targets,0,n,v.data());
                 if(env->ExceptionCheck()){
                     env->ExceptionDescribe();env->ExceptionClear();
-                    app->targets.clear();app->lenses.clear();
                     return;
                 }
             }
             for(int i=0;i+4<n;i+=5){
-                auto& out=v[i]<0?app->lenses:app->targets;
+                auto& out=v[i]<0?nextLenses:nextTargets;
                 out.push_back({v[i],v[i+1],v[i+2],v[i+3],v[i+4]});
             }
         }catch(const std::exception& e){
             LOGE("PANEL targets alloc failed: %s",e.what());
-            app->targets.clear();app->lenses.clear();
             return;
         }
     }
+    std::lock_guard lock(app->uiMutex);
+    app->ui=std::move(pixels);
+    app->uiWidth=int(info.width);
+    app->targets=std::move(nextTargets);
+    app->lenses=std::move(nextLenses);
     app->previewShift=previewShift;
+    app->previewConv=std::isfinite(previewConv)?previewConv:0.f;
     app->panel=kind;
+    if(kind==BROWSE||kind==BROWSE_HOME||kind==LIST){
+        app->menuActive=true;app->playlistVisible=false;app->settingsVisible=false;app->dockVisible=false;
+    }else if(kind==BAR||kind==TOOLS||kind==THEATER_DUAL||kind==THEATER_SINGLE||kind==DISPLAY||kind==HIDDEN){
+        app->menuActive=false;
+    }
     app->uiVersion++;
+}
+JNI_FN(edgeStyle)(JNIEnv* env,jobject self,jint mode,jfloat strength){
+    if(auto app=get(env,self)){
+        app->edgeMode=mode==0?0:1;
+        app->fadeStrength=std::isfinite(strength)?std::clamp(strength,0.f,1.f):.16f;
+        app->refresh();
+    }
+}
+JNI_FN(stereoMode)(JNIEnv* env,jobject self,jint mode){
+    if(auto app=get(env,self)){
+        app->videoStereoMode=std::clamp(int(mode),0,3);
+        app->refresh();
+    }
+}
+JNI_FN(theaterLayout)(JNIEnv* env,jobject self,jboolean dualPane,jboolean playlistOpen,jboolean settingsOpen,jboolean dockOpen,jboolean coverFit){
+    if(auto app=get(env,self)){
+        {
+            std::lock_guard lock(app->uiMutex);
+            app->playlistVisible=playlistOpen;
+            app->settingsVisible=settingsOpen;
+            app->dockVisible=dockOpen;
+            app->coverFit=coverFit;
+            if(isTheaterKind(app->panel))app->panel=dualPane?THEATER_DUAL:THEATER_SINGLE;
+            if(dualPane||playlistOpen||settingsOpen||dockOpen)app->menuActive=false;
+        }
+        app->refresh();
+    }
+}
+static bool readPanelBitmap(JNIEnv* env,jobject bitmap,jintArray targets,const char* tag,
+                            std::vector<uint8_t>& pixels,AndroidBitmapInfo& info,std::vector<Target>& parsed){
+    if(!bitmap||AndroidBitmap_getInfo(env,bitmap,&info)!=ANDROID_BITMAP_RESULT_SUCCESS||
+       info.format!=ANDROID_BITMAP_FORMAT_RGBA_8888||info.width==0||info.height==0||
+       info.width>8192||info.height>8192||size_t(info.stride)<size_t(info.width)*4){
+        LOGE("%s bitmap rejected",tag);return false;
+    }
+    void* ptr=nullptr;
+    if(AndroidBitmap_lockPixels(env,bitmap,&ptr)!=ANDROID_BITMAP_RESULT_SUCCESS||!ptr)return false;
+    bool ok=true;
+    try{
+        pixels.resize(size_t(info.width)*info.height*4);
+        const size_t rowBytes=size_t(info.width)*4;
+        for(uint32_t row=0;row<info.height;row++)
+            std::memcpy(pixels.data()+size_t(row)*rowBytes,static_cast<unsigned char*>(ptr)+size_t(row)*info.stride,rowBytes);
+        if(targets){
+            jsize n=env->GetArrayLength(targets);
+            if(n<0||n>4096)ok=false;
+            else{
+                std::vector<jint> v(n);
+                if(n){
+                    env->GetIntArrayRegion(targets,0,n,v.data());
+                    if(env->ExceptionCheck()){env->ExceptionDescribe();env->ExceptionClear();ok=false;}
+                }
+                if(ok)for(int i=0;i+4<n;i+=5)if(v[i]>0)parsed.push_back({v[i],v[i+1],v[i+2],v[i+3],v[i+4]});
+            }
+        }
+    }catch(const std::exception& e){
+        LOGE("%s alloc failed: %s",tag,e.what());ok=false;
+    }
+    AndroidBitmap_unlockPixels(env,bitmap);
+    return ok;
+}
+JNI_FN(playlistPanel)(JNIEnv* env,jobject self,jobject bitmap,jintArray targets){
+    auto app=get(env,self);if(!app||!bitmap)return;
+    AndroidBitmapInfo info{};
+    std::vector<uint8_t> pixels;
+    std::vector<Target> parsed;
+    if(!readPanelBitmap(env,bitmap,targets,"PLAYLIST",pixels,info,parsed))return;
+    {
+        std::lock_guard lock(app->uiMutex);
+        app->playlistUi=std::move(pixels);
+        app->playlistUiW=int(info.width);app->playlistUiH=int(info.height);
+        app->playlistTargets=std::move(parsed);
+        app->playlistVersion++;
+    }
+    app->refresh();
+}
+JNI_FN(settingsPanel)(JNIEnv* env,jobject self,jobject bitmap,jintArray targets){
+    auto app=get(env,self);if(!app||!bitmap)return;
+    AndroidBitmapInfo info{};
+    std::vector<uint8_t> pixels;
+    std::vector<Target> parsed;
+    if(!readPanelBitmap(env,bitmap,targets,"SETTINGS",pixels,info,parsed))return;
+    {
+        std::lock_guard lock(app->uiMutex);
+        app->settingsUi=std::move(pixels);
+        app->settingsUiW=int(info.width);app->settingsUiH=int(info.height);
+        app->settingsTargets=std::move(parsed);
+        app->settingsVersion++;
+    }
+    app->refresh();
 }

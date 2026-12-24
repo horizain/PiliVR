@@ -8,7 +8,11 @@ constexpr int PW=1536,PH=640;
 // Browse uses the tall 4:3 canvas used by the page composition.
 // Keeping this in one native constant makes the texture, ray projection and
 // corner resize math agree on the visible window height.
-constexpr int BROWSE_ROWS=1152;
+constexpr int BROWSE_ROWS=1344;
+constexpr float BROWSE_ASPECT=float(BROWSE_ROWS)/float(PW);
+constexpr int PLAYLIST_W=420,PLAYLIST_H=820;
+constexpr int SETTINGS_W=420,SETTINGS_H=820;
+constexpr int PLAYLIST_SCROLL_EVENT=193;
 inline int videoHeight(int eye){return eye*9/16;}
 inline int uiHeight(int eye){return eye*BROWSE_ROWS/PW;}
 inline bool eyeSize(int width){return width==1920||width==2400||width==2880;}
@@ -16,11 +20,26 @@ struct Screen {
     int eye=2400, width=52, distance=31; // decimetres, except eye (pixels)
 };
 enum Command { MENU=2, OK=5, LEFT, RIGHT, UP, DOWN, TOOLBAR, CONFIRM=13, APP_MENU=14 };
-enum PanelKind { HIDDEN=0, BAR, LIST, CALIBRATION, LOADING, DISPLAY, BROWSE, TOOLS, BROWSE_HOME };
+enum PanelKind { HIDDEN=0, BAR, LIST, CALIBRATION, LOADING, DISPLAY, BROWSE, TOOLS, BROWSE_HOME, THEATER_DUAL, THEATER_SINGLE };
 inline bool isBrowseKind(int kind){return kind==BROWSE||kind==BROWSE_HOME;}
-inline int panelRows(int kind){return isBrowseKind(kind)?BROWSE_ROWS:PH;}
+inline bool isTallPanel(int kind){return isBrowseKind(kind);}
+inline bool isTheaterKind(int kind){return kind==THEATER_DUAL||kind==THEATER_SINGLE;}
+inline bool isDualPaneKind(int kind){return kind==THEATER_DUAL;}
+inline int panelRows(int kind){return isTallPanel(kind)?BROWSE_ROWS:PH;}
 inline int panelPixels(int w,int kind){return w*panelRows(kind)/PW;}
-constexpr int SEEK_BAR=100,WIDTH_TRACK=116,DIST_TRACK=117,SPACE_DEPTH_TRACK=199;
+constexpr int SEEK_BAR=100,WIDTH_TRACK=116,DIST_TRACK=117,IPD_TRACK=197,EDGE_FADE_TRACK=198,SPACE_DEPTH_TRACK=199;
+struct WindowSpec{
+    int logicalW,logicalH;
+    float aspect;
+    bool hasPlaylist,filmVisible,dockBelowFilm,hasSettings;
+};
+inline WindowSpec windowSpec(int kind){
+    if(isBrowseKind(kind))return {PW,BROWSE_ROWS,float(PW)/float(BROWSE_ROWS),false,false,false,false};
+    if(kind==THEATER_DUAL)return {PW,PH,float(PW)/float(PH),true,true,true,true};
+    if(kind==THEATER_SINGLE)return {PW,PH,float(PW)/float(PH),false,true,true,true};
+    if(kind==CALIBRATION||kind==LOADING||kind==LIST)return {PW,PH,float(PW)/float(PH),false,false,false,false};
+    return {PW,PH,float(PW)/float(PH),false,true,false,false};
+}
 struct Target { int id,left,top,right,bottom; };
 
 inline XrVector3f add(XrVector3f a,XrVector3f b){return {a.x+b.x,a.y+b.y,a.z+b.z};}
@@ -40,7 +59,7 @@ inline XrPosef offsetPose(const XrPosef& base,float y,float z){
 // The menu texture, hit boxes and both eyes use this same physical plane.
 constexpr float PANEL_DISTANCE=2.05f;
 constexpr float PANEL_WIDTH=3.72f*PANEL_DISTANCE/2.95f;
-inline float panelWidth(int kind){return PANEL_WIDTH*(isBrowseKind(kind)?1.12f:1.f);}
+inline float panelWidth(int kind){return PANEL_WIDTH*(isTallPanel(kind)?1.12f:1.f);}
 struct WindowPlacement{
     float x=0,y=0,distance=PANEL_DISTANCE,width=panelWidth(BROWSE);
     void move(float dx,float dy,float dz,bool film=false){
@@ -91,7 +110,7 @@ struct WindowDrag {
         w=original;
         if(sx&&sy){
             // Project the diagonal drag onto the active window aspect and hold the opposite corner.
-            const float a=film?9.f/16.f:3.f/4.f;
+            const float a=film?9.f/16.f:BROWSE_ASPECT;
             float delta=(dx*sx+dy*sy*a)/(1.f+a*a);
             w.width=std::clamp(w.width+delta,film?3.2f:1.65f,film?7.2f:4.85f);
             float change=(w.width-original.width)*.5f;
@@ -105,17 +124,39 @@ struct WindowDrag {
     }
 };
 inline XrPosef panelPose(const XrPosef& origin,int kind,WindowPlacement win={},Screen screen={}){
-    if(isBrowseKind(kind))return {origin.orientation,add(origin.position,rotate(origin.orientation,{win.x,win.y,-win.distance}))};
+    if(isTallPanel(kind))return {origin.orientation,add(origin.position,rotate(origin.orientation,{win.x,win.y,-win.distance}))};
     float slope=kind==BAR?-std::clamp(.28125f*screen.width/screen.distance+.128f,.31f,.61f):
         kind==DISPLAY?-.21f:kind==TOOLS?-.08f:0.f;
     return offsetPose(origin,slope*PANEL_DISTANCE,-PANEL_DISTANCE);
+}
+inline void playlistDimensions(float filmWidth,float& outW,float& outH){
+    outH=filmWidth*(9.f/16.f);
+    outW=outH*(float(PLAYLIST_W)/float(PLAYLIST_H));
+}
+inline XrPosef playlistPose(const XrPosef& origin,const WindowPlacement& film){
+    float plW,plH;playlistDimensions(film.width,plW,plH);
+    const float gap=.04f*plH;
+    const float x=film.x-.5f*film.width-gap-.5f*plW;
+    return {origin.orientation,add(origin.position,rotate(origin.orientation,{x,film.y,-film.distance}))};
+}
+inline XrPosef settingsPose(const XrPosef& origin,const WindowPlacement& film){
+    float sideW,sideH;playlistDimensions(film.width,sideW,sideH);
+    const float gap=.04f*sideH;
+    const float x=film.x+.5f*film.width+gap+.5f*sideW;
+    return {origin.orientation,add(origin.position,rotate(origin.orientation,{x,film.y,-film.distance}))};
+}
+inline XrPosef dockPose(const XrPosef& origin,const WindowPlacement& film){
+    const float filmH=film.width*(9.f/16.f);
+    const float y=film.y-.5f*filmH-.14f*filmH;
+    return {origin.orientation,add(origin.position,rotate(origin.orientation,{film.x,y,-(film.distance-.06f)}))};
 }
 struct Ray {
     XrVector3f start{},end{};
     bool visible=false,inside=false,press=false,held=false;
     float x=-1,y=-1;
     Target hit{};
-    void project(const XrPosef& plane,XrVector3f from,XrVector3f dir,const std::vector<Target>& targets,int kind,float width=0){
+    void projectRect(const XrPosef& plane,XrVector3f from,XrVector3f dir,const std::vector<Target>& targets,
+                     float logicalW,float logicalH,float physicalWidth){
         auto inv=inverse(plane.orientation);
         auto p=rotate(inv,add(from,mul(plane.position,-1)));
         auto d=rotate(inv,dir);
@@ -124,17 +165,20 @@ struct Ray {
         if(t<=.02f)return;
         start=from;end=add(from,mul(dir,std::min(t,8.f)));
         visible=true;
-        const float scale=PW/(width>0?width:panelWidth(kind));
-        x=PW*.5f+(p.x+t*d.x)*scale;
-        y=panelRows(kind)*.5f-(p.y+t*d.y)*scale;
-        inside=t<=8.f&&x>=0&&x<PW&&y>=0&&y<panelRows(kind);
+        const float scale=logicalW/(physicalWidth>0?physicalWidth:1.f);
+        x=logicalW*.5f+(p.x+t*d.x)*scale;
+        y=logicalH*.5f-(p.y+t*d.y)*scale;
+        inside=t<=8.f&&x>=0&&x<logicalW&&y>=0&&y<logicalH;
         if(!inside)return;
         for(auto& r:targets){
             if(x>=r.left && x<r.right && y>=r.top && y<r.bottom){hit=r;return;}
         }
     }
-    bool corner(int rows=BROWSE_ROWS) const {
-        return visible && !hit.id && std::abs(std::abs(x-768.f)-768.f)<51.f
+    void project(const XrPosef& plane,XrVector3f from,XrVector3f dir,const std::vector<Target>& targets,int kind,float width=0){
+        projectRect(plane,from,dir,targets,PW,float(panelRows(kind)),width>0?width:panelWidth(kind));
+    }
+    bool corner(int rows=BROWSE_ROWS,int cols=PW) const {
+        return visible && !hit.id && std::abs(std::abs(x-cols*.5f)-cols*.5f)<51.f
             && std::abs(std::abs(y-rows*.5f)-rows*.5f)<48.f;
     }
 };

@@ -15,19 +15,31 @@ struct Lake {
     }
     void init(App& app,JNIEnv* env,XrSession session,int mode,bool srgb,uint32_t limit){
         auto cls=env->GetObjectClass(app.activity);
+        require(cls!=nullptr,"lake class");
         auto method=env->GetMethodID(cls,"lakeTexture","()Landroid/graphics/Bitmap;");
+        app.checkJNI(env);
+        env->DeleteLocalRef(cls);
         auto image=env->CallObjectMethod(app.activity,method);
-        env->DeleteLocalRef(cls);app.checkJNI(env);
+        app.checkJNI(env);
+        struct Guard{
+            JNIEnv* env;jobject image=nullptr;void* data=nullptr;bool locked=false;GLuint tex=0;GLuint shader=0;
+            ~Guard(){
+                if(tex)glDeleteTextures(1,&tex);
+                if(shader)glDeleteProgram(shader);
+                if(locked&&image)AndroidBitmap_unlockPixels(env,image);
+                if(image)env->DeleteLocalRef(image);
+            }
+        } guard{env,image};
         AndroidBitmapInfo info{};
-        void* data=nullptr;
         require(image&&AndroidBitmap_getInfo(env,image,&info)==0&&info.format==ANDROID_BITMAP_FORMAT_RGBA_8888&&
-            AndroidBitmap_lockPixels(env,image,&data)==0,"lake asset");
+            AndroidBitmap_lockPixels(env,image,&guard.data)==ANDROID_BITMAP_RESULT_SUCCESS,"lake asset");
+        guard.locked=true;
         glActiveTexture(GL_TEXTURE0);
-        auto tex=makeTexture(info.width,info.height);
+        guard.tex=makeTexture(info.width,info.height);
         glPixelStorei(GL_UNPACK_ROW_LENGTH,info.stride/4);
-        glTexSubImage2D(GL_TEXTURE_2D,0,0,0,info.width,info.height,GL_RGBA,GL_UNSIGNED_BYTE,data);
+        glTexSubImage2D(GL_TEXTURE_2D,0,0,0,info.width,info.height,GL_RGBA,GL_UNSIGNED_BYTE,guard.data);
         glPixelStorei(GL_UNPACK_ROW_LENGTH,0);
-        AndroidBitmap_unlockPixels(env,image);env->DeleteLocalRef(image);
+        AndroidBitmap_unlockPixels(env,image);guard.locked=false;env->DeleteLocalRef(image);guard.image=nullptr;
         auto shader=program(R"glsl(#version 300 es
 precision highp float;
 in vec2 uv;
@@ -54,13 +66,14 @@ void main(){
     color=vec4(rgb,1.);
 }
 )glsl");
+        guard.shader=shader;
         layout=mode;
-        faces=mode?1:limit>=11?6:1;
+        faces=mode ? 1 : limit >= 12 ? 6 : 1;
         for(int i=0;i<faces;i++){
             auto& sw=sky[i];
             sw.init(session,mode?int(info.width):768,mode?int(info.height):768,srgb?GL_SRGB8_ALPHA8:GL_RGBA8);
             sw.begin();
-            glUseProgram(shader);glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,tex);
+            glUseProgram(shader);glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,guard.tex);
             glUniform1i(glGetUniformLocation(shader,"lake"),0);
             glUniform1i(glGetUniformLocation(shader,"cube"),!mode);
             glUniform1i(glGetUniformLocation(shader,"srgb"),srgb);
@@ -69,7 +82,8 @@ void main(){
             glDrawArrays(GL_TRIANGLES,0,3);
             sw.end();
         }
-        glDeleteTextures(1,&tex);glDeleteProgram(shader);
+        glDeleteProgram(shader);guard.shader=0;
+        glDeleteTextures(1,&guard.tex);guard.tex=0;
         glcheck("sky texture");
         LOGI("LAKE format=%d faces=%d source=%ux%u",layout,faces,info.width,info.height);
     }

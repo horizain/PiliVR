@@ -13,16 +13,22 @@ data class Video(
     val cid: Long = 0,
     val part: Int = 1,
     val position: Long = 0,
-    val subtitle: String = ""
+    val subtitle: String = "",
+    val folderId: String = "",
+    val folderName: String = "",
+    val isLive: Boolean = false,
+    val roomId: Long = 0L,
+    val aid: Long = 0L
 ) {
-    val local: Boolean get() = id == "demo" || id.startsWith("content://") || id.startsWith("sample:")
-    val key: String get() = if (local) id else "web.$id.$cid"
+    val local: Boolean get() = id == "demo" || id.startsWith("content://")
+    val key: String get() = if (local) id else if (isLive) "live.$roomId" else "web.$id.$cid"
     val label: String get() = if (part > 1) "P$part  ·  $title" else title
 }
 
 data class Part(val cid: Long, val index: Int, val label: String, val seconds: Long)
 data class Info(val video: Video, val parts: List<Part>, val intro: String = "", val danmaku: Long = 0,
                 val published: String = "", val aid: Long = 0, val avatar: String = "")
+data class LocalFolder(val id: String, val name: String, val count: Int, val videoIds: List<String> = emptyList())
 data class Group(val id: Long, val title: String, val size: Int)
 data class Member(val id: Long, val name: String, val avatar: String)
 data class Reply(val author: String, val text: String, val likes: Long)
@@ -31,15 +37,37 @@ enum class Route(val title: String) {
     SEARCH("搜索"), RESULTS("搜索结果"), DETAIL("视频详情"), PROFILE("我的"), SETTINGS("播放设置"),
     HISTORY("观看历史"), SAVED("我的收藏"), ACCOUNT("扫码登录"), PARTS("分集"), INTRO("简介"),
     RELATED("相关推荐"), COMMENTS("热门评论"), FOLDERS("收藏夹"), FAVORITES("收藏夹"),
-    CLOUD_LATER("稍后看"), CLOUD_HISTORY("观看历史"), ABOUT("关于 PiliVR")
+    CLOUD_LATER("稍后看"), CLOUD_HISTORY("观看历史"), ABOUT("关于 PiliVR"),
+    LIVE("直播"), PARTITION("分区")
 }
-data class Request(val route: Route, val page: Int = 1, val query: String = "", val cursor: String = "")
+data class Request(val route: Route, val page: Int = 1, val query: String = "", val cursor: String = "",
+                   val refreshIdx: Int = 0)
 data class Feed(val videos: List<Video>, val more: Boolean = false, val cursor: String = "",
                 val source: String = "")
 
+data class Region(val rid: Int, val name: String)
+data class LiveArea(val id: Int, val name: String)
+data class LiveDanmuInfo(val token: String, val host: String, val port: Int, val uid: Long)
+
+object BiliCatalog {
+    val regions = listOf(
+        Region(0, "全站"), Region(1, "动画"), Region(3, "音乐"), Region(129, "舞蹈"),
+        Region(4, "游戏"), Region(36, "知识"), Region(188, "科技"), Region(234, "运动"),
+        Region(223, "汽车"), Region(160, "生活"), Region(211, "美食"), Region(217, "动物圈"),
+        Region(119, "鬼畜"), Region(155, "时尚"), Region(5, "娱乐"), Region(181, "影视"),
+        Region(177, "纪录片")
+    )
+    val liveAreas = listOf(
+        LiveArea(0, "全部"), LiveArea(2, "网游"), LiveArea(6, "单机"), LiveArea(3, "手游"),
+        LiveArea(9, "虚拟主播"), LiveArea(1, "娱乐"), LiveArea(5, "电台"), LiveArea(10, "生活"),
+        LiveArea(11, "知识"), LiveArea(13, "赛事")
+    )
+}
+
 // Ephemeral addresses must never be logged, cached in preferences or exported to previews.
 class Tracks(val video: String, val audio: String, val quality: Int, val width: Int, val height: Int,
-             val codec: String, val backupVideo: String = "", val backupAudio: String = "")
+             val codec: String, val backupVideo: String = "", val backupAudio: String = "",
+             val isLive: Boolean = false)
 class QR(val link: String, val ticket: String, val attempt: Int = 0)
 enum class LoginStatus { WAITING, SCANNED, EXPIRED, SUCCESS }
 // Diagnostics are deliberately finite. Never pass a server message, a URL or
@@ -63,6 +91,16 @@ interface Catalogue {
     fun cancelLogin() {}
     fun member(): Member?
     fun signOut()
+    fun regionFeed(rid: Int, page: Int, ranking: Boolean = false): Feed = feed(Request(Route.POPULAR, page))
+    fun popularFeed(mode: Int, page: Int): Feed = feed(Request(Route.POPULAR, page))
+    fun liveFeed(areaId: Int, page: Int, following: Boolean = false): Feed = Feed(emptyList())
+    fun liveStream(roomId: Long, quality: Int): Tracks = throw Problem("当前环境不支持直播")
+    fun liveDanmuInfo(roomId: Long): LiveDanmuInfo? = null
+    fun danmakuSegment(cid: Long, segmentIndex: Int): ByteArray = ByteArray(0)
+    fun danmakuListXml(cid: Long): ByteArray = ByteArray(0)
+    fun reportHistory(aid: Long, cid: Long, progressSec: Long) {}
+    fun toggleLike(aid: Long, like: Boolean): Boolean = false
+    fun addCloudLater(bvid: String): Boolean = false
 }
 
 fun duration(seconds: Long): String {

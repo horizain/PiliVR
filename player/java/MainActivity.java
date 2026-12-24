@@ -24,15 +24,18 @@ public final class MainActivity extends Activity {
     static final String TAG="PiliPlayer";
     static final int QUALITY=1,MENU=2,FLAT=3,CENTER=4,OK=5,LEFT=6,RIGHT=7,UP=8,DOWN=9,TOOLBAR=10;
     static final int CONFIRM=13,APP_MENU=14;
-    static final int BAR=1,LIST=2,CALIBRATION=3,LOADING=4,DISPLAY=5,BROWSE=6,TOOLS=7,BROWSE_HOME=8;
+    static final int BAR=1,LIST=2,CALIBRATION=3,LOADING=4,DISPLAY=5,BROWSE=6,TOOLS=7,BROWSE_HOME=8,
+        THEATER_DUAL=9,THEATER_SINGLE=10;
     static final int SEEK_BAR=100,OPTICS=101,IPD_SETTINGS=102,LESS=103,MORE=104,AUTO=105,SAVE=106,
         CANCEL=107,PREV=108,NEXT=109,SCREEN=110,NARROW=111,WIDE=112,NEAR=113,FAR=114,
-        DEFAULTS=115,WIDTH_TRACK=116,DIST_TRACK=117,SPACE_DEPTH_TRACK=199,ROW=1000;
-    static final int[] CAL_ACTIONS={IPD_SETTINGS,LESS,MORE,AUTO,SAVE,CANCEL};
+        DEFAULTS=115,WIDTH_TRACK=116,DIST_TRACK=117,PLAYLIST_SCROLL=193,
+        EDGE_FADE_TRACK=198,SPACE_DEPTH_TRACK=199,ROW=1000;
+    static final int IPD_TRACK = 197, CAL_PRESET_SOFT = 121, CAL_PRESET_AUTO = 122, CAL_PRESET_CINEMA = 123, CONV_LESS = 125, CONV_MORE = 126;
+    static final int[] CAL_ACTIONS = {CAL_PRESET_SOFT, CAL_PRESET_AUTO, CAL_PRESET_CINEMA, IPD_SETTINGS, LESS, MORE, CONV_LESS, CONV_MORE, SAVE, CANCEL};
     static final int PICK_FILE=71, PICK_FOLDER=72;
     static {
         System.loadLibrary("openxr_loader");
-        System.loadLibrary("ncnn");
+        if(!Flags.STAGE_A)System.loadLibrary("ncnn");
         System.loadLibrary("pilivr");
     }
     private native void boot(AssetManager am,String cachePath,int eye,int width,int distance,int windowMm,int windowWidthMm);
@@ -43,15 +46,21 @@ public final class MainActivity extends Activity {
     private native void recenter();
     native void newFrame();
     private native void newSubtitle();
-    private native void config(int width,int strength,int baseline,int spaceDepth);
+    private native void danmakuMode(boolean enabled);
+    native void newDanmaku();
+    private native void config(int width,int strength,int baseline,int spaceDepth,int convBias);
     private native void inspectDepth(int presentation);
     private native void interpolation(boolean enabled);
     private native boolean interpolationCapability();
     native void movie(int sequence,float aspect,boolean reset);
     native void trackRate(int sequence,float fps);
     native void stereoVideo(boolean enabled);
-    native void photo(Bitmap bitmap,int sequence,float aspect,boolean sbs);
-    private native void panel(Bitmap b,int kind,int[] targets,float previewShift);
+    native void stereoMode(int mode);
+    private native void edgeStyle(int mode,float strength);
+    private native void theaterLayout(boolean dualPane,boolean playlistOpen,boolean settingsOpen,boolean dockOpen,boolean coverFit);
+    private native void playlistPanel(Bitmap bitmap,int[] targets);
+    private native void settingsPanel(Bitmap bitmap,int[] targets);
+    private native void panel(Bitmap b,int kind,int[] targets,float previewShift,float previewConv);
     private native void proof(String directory);
     private native void testAim(int x,int y,int click);
     final Handler ui=new Handler(Looper.getMainLooper());
@@ -63,6 +72,9 @@ public final class MainActivity extends Activity {
     Hud hud;
     Surface surface;
     volatile SurfaceTexture texture,subtitleTexture;
+    private SurfaceTexture danmakuTexture;
+    private Surface danmakuSurface;
+    private DanmakuOverlay danmakuOverlay;
     // Guard creation and both sides of teardown with the activity monitor.
     private boolean nativeUsesTextures, releaseRequested;
     Surface subtitleSurface;
@@ -76,8 +88,9 @@ public final class MainActivity extends Activity {
     ScreenSettings display=new ScreenSettings(),beforeScreen;
     int screenIndex,rateTenths,actualEye,projection;
     int systemTenths,virtualTenths,draftTenths,calIndex;
+    int convBiasSteps=0,draftConvSteps=0;
     long seekPreview=-1;
-    int mode=320,strength=2,savedStrength=2,spaceDepth=100,selected=0;
+    int mode=Flags.STAGE_A?518:384,strength=2,savedStrength=2,spaceDepth=100,selected=0;
     long until=0,noteUntil=0,saveAt=0,statsAt=0;
     int testStream=-1;
     int previousCommand=-1;
@@ -122,14 +135,17 @@ public final class MainActivity extends Activity {
         }
         library=new Library(this);
         browser=new AndroidPortal(this);
+        danmakuOverlay=new DanmakuOverlay(()->video!=null?video.time():0L);
+        danmakuOverlay.setConfig(browser.danmakuConfig());
         display=new ScreenSettings(library.prefs.getInt("eye",2400),library.prefs.getInt("screenWidth",52),
             library.prefs.getInt("screenDistance",31));
         hud=new Hud();
         Cinema.configureDepths(Flags.STAGE_A);
-        mode=library.prefs.getInt("mode",518);
-        if(!Cinema.supportsDepth(mode))mode=518;
+        mode=library.prefs.getInt("mode",Flags.STAGE_A?518:384);
+        if(!Cinema.supportsDepth(mode))mode=Flags.STAGE_A?518:384;
         strength=savedStrength=Math.min(3,Math.max(1,library.prefs.getInt("level",2)));
         virtualTenths=library.prefs.getInt("virtualTenths",0);
+        convBiasSteps=Math.max(-3,Math.min(3,library.prefs.getInt("convBias",0)));
         // Default motion interpolation OFF so 384/512 depth budgets go to real
         // inference frames instead of heavy optical-flow overhead.
         if(!library.prefs.getBoolean("interpolationDefaultV3",false)){
@@ -150,7 +166,7 @@ public final class MainActivity extends Activity {
         if(virtualTenths<580||virtualTenths>720)virtualTenths=0;
         readIntent(getIntent());
         if(Flags.TEST&&muted){
-            if(!getIntent().hasExtra("testWidth"))mode=518;
+            if(!getIntent().hasExtra("testWidth"))mode=Flags.STAGE_A?518:384;
             strength=savedStrength=2;virtualTenths=0;
         }
         SurfaceView view=new SurfaceView(this);
@@ -167,6 +183,8 @@ public final class MainActivity extends Activity {
                     subtitles(captionMode);
                     applyConfig();
                     applyInterpolation();
+                    syncEdgeNative();
+                    syncTheaterNative();
                     reveal(8500);
                 }
             }
@@ -177,6 +195,7 @@ public final class MainActivity extends Activity {
         ui.post(ticker);
     }
     private void readIntent(Intent intent){
+        quickSettings=false;
         muted=Flags.TEST&&intent.getBooleanExtra("testMuted",false);
         if(beforeScreen!=null)endScreen(false);
         if(video!=null)video.muted=muted;
@@ -189,7 +208,8 @@ public final class MainActivity extends Activity {
             display=new ScreenSettings(intent.getIntExtra("testEye",2400),52,31);
             if(booted)applyScreen();
             int slot=intent.getIntExtra("testSlot",-1);
-            if(slot>=0&&slot<library.files.size())key=library.files.get(slot);
+            String slotKey=library.fileAt(slot);
+            if(slotKey!=null)key=slotKey;
             int width=intent.getIntExtra("testWidth",0);
             if(Cinema.supportsDepth(width)){
                 mode=width;strength=savedStrength=2;virtualTenths=0;
@@ -219,20 +239,25 @@ public final class MainActivity extends Activity {
         Log.i(TAG,"RESUME");sync();reveal(6500);
     }
     @Override protected void onPause(){
+        if(searchInput!=null)searchInput.hide();
         resumed=false;seekPreview=-1;if(video!=null)video.save();
+        if(browser!=null&&video!=null&&!video.isLive&&video.started)browser.reportCloudHistory(video.item,video.time());
         sync();Log.i(TAG,"PAUSE");super.onPause();
     }
     @Override protected void onDestroy(){
         if(searchInput!=null)searchInput.hide();
         dead=true;ui.removeCallbacksAndMessages(null);
         if(video!=null)video.release();
+        if(danmakuOverlay!=null){danmakuOverlay.detachSurface();danmakuOverlay.close();danmakuOverlay.shutdown();}
         browser.close();
         shutdown();
         if(surface!=null)surface.release();
         if(subtitleSurface!=null)subtitleSurface.release();
+        if(danmakuSurface!=null){danmakuSurface.release();danmakuSurface=null;}
         synchronized(this){
             if(texture!=null)texture.setOnFrameAvailableListener(null);
             if(subtitleTexture!=null)subtitleTexture.setOnFrameAvailableListener(null);
+            if(danmakuTexture!=null)danmakuTexture.setOnFrameAvailableListener(null);
             frames.quitSafely();
             releaseRequested=true;
             releaseTexturesIfIdle();
@@ -246,6 +271,12 @@ public final class MainActivity extends Activity {
     }
     private void releaseTexturesIfIdle(){
         if(nativeUsesTextures||!releaseRequested)return;
+        releaseTextures();
+    }
+    private void releaseTextures(){
+        if(danmakuOverlay!=null)danmakuOverlay.detachSurface();
+        if(danmakuSurface!=null){danmakuSurface.release();danmakuSurface=null;}
+        if(danmakuTexture!=null){danmakuTexture.release();danmakuTexture=null;}
         if(texture!=null){texture.release();texture=null;}
         if(subtitleTexture!=null){subtitleTexture.release();subtitleTexture=null;}
     }
@@ -268,6 +299,17 @@ public final class MainActivity extends Activity {
         subtitleTexture=st;
         return st;
     }
+    @SuppressWarnings("unused") private synchronized SurfaceTexture makeDanmakuTexture(int tex){
+        if(dead)return null;
+        if(danmakuSurface!=null){danmakuSurface.release();danmakuSurface=null;}
+        SurfaceTexture st=new SurfaceTexture(tex);
+        st.setDefaultBufferSize(1280,720);
+        st.setOnFrameAvailableListener(s->{if(booted&&!dead)newDanmaku();},new Handler(frames.getLooper()));
+        danmakuTexture=st;
+        danmakuSurface=new Surface(st);
+        if(danmakuOverlay!=null)danmakuOverlay.attachSurface(danmakuSurface);
+        return st;
+    }
     @SuppressWarnings("unused") private Bitmap lakeTexture(){
         try(java.io.InputStream stream=getAssets().open("dusk-lake.png")){
             android.graphics.BitmapFactory.Options opts=new android.graphics.BitmapFactory.Options();
@@ -288,7 +330,9 @@ public final class MainActivity extends Activity {
             try{
                 video=new Playback(this,surface,library);
                 video.muted=muted;
-                ready=true;Log.i(TAG,"READY focused="+focused);sync();reveal(8500);
+                video.setStereoOverride(browser.stereoFormatCode());
+                syncAudioSync();
+                ready=true;Log.i(TAG,"READY focused="+focused);sync();syncDanmakuNative();reveal(8500);
             }catch(RuntimeException e){Log.e(TAG,"VLC init",e);error("播放器加载失败");}
         });
     }
@@ -332,11 +376,67 @@ public final class MainActivity extends Activity {
         });
     }
     boolean browsing(){return menu&&beforeScreen==null&&!calibration&&browser!=null&&browser.active();}
-    private int panelKind(){return beforeScreen!=null?DISPLAY:calibration?CALIBRATION:browsing()?(browser.getUi().getPage().getRoute()==Route.HOME?BROWSE_HOME:BROWSE):menu?LIST:!ready?LOADING:quickSettings?TOOLS:BAR;}
+    boolean theaterActive(){return ready&&video!=null&&!muted&&!menu&&beforeScreen==null&&!calibration&&browser!=null&&browser.theaterActive();}
+    private int panelKind(){
+        if(beforeScreen!=null)return DISPLAY;
+        if(calibration)return CALIBRATION;
+        if(browsing())return browser.getUi().getPage().getRoute()==Route.HOME?BROWSE_HOME:BROWSE;
+        if(menu)return LIST;
+        if(!ready)return LOADING;
+        if(quickSettings)return TOOLS;
+        if(theaterActive()){
+            SceneSnapshot snap=browser.snapshot();
+            return snap.getMode()==AppMode.THEATER_DUAL?THEATER_DUAL:THEATER_SINGLE;
+        }
+        return BAR;
+    }
+    private void syncEdgeNative(){
+        if(booted&&!dead&&browser!=null)edgeStyle(browser.edgeModeCode(),browser.fadeStrength());
+    }
+    private void syncTheaterNative(){
+        if(!booted||dead||browser==null)return;
+        if(theaterActive()){
+            SceneSnapshot snap=browser.snapshot();
+            theaterLayout(snap.getMode()==AppMode.THEATER_DUAL,snap.getPlaylistVisible(),snap.getSettingsVisible(),snap.getDockVisible(),snap.getCoverFit());
+        }else{
+            theaterLayout(false,false,false,false,true);
+        }
+    }
+    private void syncAudioSync(){
+        if(video==null||browser==null)return;
+        boolean active3d=strength>0&&video.resolvedStereoMode()==0&&video.stereoOverride!=Playback.STEREO_2D;
+        video.setAudioSync(active3d,65,browser.audioOffsetMs());
+    }
+    private void syncDanmakuNative(){
+        if(booted&&!dead&&browser!=null){
+            boolean on=browser.danmakuEnabled()&&video!=null&&video.item!=null&&(!video.item.getLocal());
+            danmakuMode(on);
+            if(danmakuOverlay!=null)danmakuOverlay.setConfig(browser.danmakuConfig());
+        }
+    }
+    private void exitTheaterToHome(){
+        if(video!=null)video.save();
+        if(browser!=null&&video!=null&&!video.isLive&&video.started)browser.reportCloudHistory(video.item,video.time());
+        quickSettings=false;seekPreview=-1;playFocus=0;
+        browser.getUi().closeTheater();
+        activeVideo(false);
+        theaterLayout(false,false,false,false,true);
+        menu=true;
+        browser.open();
+        browser.getUi().go(Route.HOME);
+        sync();
+        syncTheaterNative();
+        repaint();
+        reveal(4800);
+    }
+    private void exitTheaterToRoute(Route route){
+        exitTheaterToHome();
+        browser.getUi().go(route);
+    }
     private void hidePlayback(){
         quickSettings=false;playFocus=0;
         if(!ready || video==null || !video.started || !failure.isEmpty() || ended || seekPreview>=0)return;
-        hidden=true;until=0;panel(null,0,null,0);
+        hidden=true;until=0;panel(null,0,null,0,0f);
         Log.i(TAG,"HUD hidden paused="+paused);
     }
     private void setInspection(int next){
@@ -356,15 +456,120 @@ public final class MainActivity extends Activity {
                 if(!hidden)message(String.format(java.util.Locale.ROOT,"银幕宽 %.1f m    ·    距离 %.1f m",x*.1f,phase*.1f));
                 return;
             }
-            if(dead||hidden||!resumed||(!focused&&!muted)||picking||kind!=panelKind())return;
+            if(dead||!resumed||(!focused&&!muted)||picking||kind!=panelKind())return;
+            if(hidden&&kind!=THEATER_DUAL&&kind!=THEATER_SINGLE)return;
+            if(kind==THEATER_DUAL||kind==THEATER_SINGLE){
+                if(action==PLAYLIST_SCROLL){browser.scrollPlaylist(x);return;}
+                if(action==SEEK_BAR){
+                    if(phase==3){seekPreview=-1;reveal(3000);return;}
+                    if(video==null||video.duration()<=0)return;
+                    seekPreview=Math.round(video.duration()*Hud.seekRatio(x,true));
+                    if(phase==2)commitSeek();
+                    reveal(4500);return;
+                }
+                if(phase!=0)return;
+                if(action==Cinema.REWIND||action==Cinema.FORWARD){
+                    if(video!=null){video.seek(action==Cinema.FORWARD?10000:-10000);}
+                    reveal(4500);return;
+                }
+                if(action>=5000){browser.selectTheaterItem(action-5000,strength>0);return;}
+                if(action==Cinema.DOCK_HOME){exitTheaterToHome();return;}
+                if(action==Cinema.DOCK_TOGGLE_LIST){browser.getUi().togglePlaylist();syncTheaterNative();reveal(6500);return;}
+                if(action==Cinema.DOCK_EDGE_GLASS){browser.getUi().setEdgeMode(EdgeMode.GLASS);syncEdgeNative();message("全局玻璃框模式");return;}
+                if(action==Cinema.DOCK_EDGE_FADE){browser.getUi().setEdgeMode(EdgeMode.FADE);syncEdgeNative();message("全局渐隐模式");return;}
+                if(action==Cinema.DOCK_LOCAL){exitTheaterToRoute(Route.LOCAL);return;}
+                if(action==Cinema.DOCK_FOCUS){browser.getUi().setFocusMode(true);syncTheaterNative();hidePlayback();return;}
+                if(action==Cinema.DOCK_DANMAKU){
+                    boolean next=!browser.danmakuEnabled();
+                    browser.getUi().setDanmakuEnabled(next);
+                    syncDanmakuNative();
+                    message(next?"弹幕已开启":"弹幕已关闭");
+                    repaint();return;
+                }
+                if(action>=Cinema.PLAYBACK_RATE_BASE&&action<Cinema.PLAYBACK_RATE_BASE+5){
+                    if(video!=null&&video.isLive)message("直播不支持倍速");
+                    else{
+                        float r=Cinema.playbackRates[action-Cinema.PLAYBACK_RATE_BASE];
+                        browser.getUi().setPlaybackRate(r);
+                        if(video!=null)video.setPlaybackRate(r);
+                        message("倍速 "+r+"x");
+                    }
+                    repaint();return;
+                }
+                if(action>=Cinema.DANMAKU_AREA_BASE&&action<Cinema.DANMAKU_AREA_BASE+4){
+                    int idx=action-Cinema.DANMAKU_AREA_BASE;
+                    if(idx==0){browser.getUi().setDanmakuEnabled(false);message("弹幕已关闭");}
+                    else{
+                        browser.getUi().setDanmakuEnabled(true);
+                        browser.getUi().setDanmakuArea(Cinema.danmakuAreas[idx]);
+                        message("弹幕区域已切换");
+                    }
+                    syncDanmakuNative();repaint();return;
+                }
+                if(action==Cinema.OPTIONS){playFocus=0;browser.getUi().toggleSettings(null);syncTheaterNative();reveal(6500);return;}
+                if(action>=Cinema.STRENGTH&&action<Cinema.STRENGTH+4){
+                    strength=action-Cinema.STRENGTH;
+                    if(strength>0){
+                        savedStrength=strength;
+                        if(!muted)library.prefs.edit().putInt("level",strength).apply();
+                    }
+                    applyConfig();syncAudioSync();repaint();return;
+                }
+                if(Cinema.supportsDepth(action)){setQuality(action);repaint();return;}
+                if(action>=Cinema.STEREO_FORMAT_BASE&&action<Cinema.STEREO_FORMAT_BASE+5){
+                    int fmt=action-Cinema.STEREO_FORMAT_BASE;
+                    browser.getUi().setStereoFormat(fmt);
+                    return;
+                }
+                if(action>=Cinema.INSPECT&&action<Cinema.INSPECT+3){setInspection(action-Cinema.INSPECT);return;}
+                if(action==Cinema.INTERPOLATE||action==Cinema.INTERPOLATE+1){
+                    if(!interpolationAvailable){message("当前设备不支持插帧");repaint();return;}
+                    interpolationEnabled=(action==Cinema.INTERPOLATE+1);
+                    if(!muted)library.prefs.edit().putBoolean("interpolation",interpolationEnabled).apply();
+                    applyInterpolation();
+                    repaint();return;
+                }
+                if(action>=Cinema.CAPTIONS&&action<Cinema.CAPTIONS+3){
+                    int next=action-Cinema.CAPTIONS;
+                    if(next==1&&interpolationEnabled){message("硬字幕保护需要关闭插帧");return;}
+                    if(next!=captionMode){
+                        boolean reopen=next==2||captionMode==2;
+                        captionMode=next;
+                        subtitles(next);
+                        if(reopen&&video!=null&&video.player!=null&&!ended){
+                            long at=video.started?video.time():video.startAt;
+                            video.open(video.key,false,video.item,video.network,at);
+                        }
+                        Log.i(TAG,"SUBTITLE mode="+next);
+                    }
+                    repaint();return;
+                }
+                if(action==Cinema.AUDIO_OFFSET_LESS||action==Cinema.AUDIO_OFFSET_MORE){
+                    int next=Math.max(-100,Math.min(100,browser.audioOffsetMs()+(action==Cinema.AUDIO_OFFSET_MORE?10:-10)));
+                    browser.getUi().setAudioOffsetMs(next);
+                    syncAudioSync();repaint();return;
+                }
+                if(action==Cinema.SCREEN){startScreen();return;}
+                if(action==Cinema.CALIBRATE){startCalibration();return;}
+                if(action==Cinema.FLAT){
+                    strength=strength==0?savedStrength:0;
+                    applyConfig();syncAudioSync();
+                    message(strength==0?"2D 原画":"实时 3D 已开启");
+                    repaint();return;
+                }
+                if(action==Cinema.MAP){setInspection((inspection+1)%3);return;}
+                if(action==Cinema.HIDE){browser.getUi().toggleDock(false);syncTheaterNative();repaint();return;}
+                command(action);
+                return;
+            }
             if(action==Cinema.HIDE && phase==0){
                 if(kind==BROWSE||kind==BROWSE_HOME){
                     if(!browser.getUi().getPage().getDialog().isEmpty()){browser.getUi().back();return;}
                     if(browser.getUi().getPage().getRoute()!=Route.SETTINGS || playingKey==null)return;
-                    portalAction(Action.RESUME,0);
+                    portalAction(Action.RESUME,0);return;
                 }
-                if(kind==DISPLAY)endScreen(false);
-                if(kind==CALIBRATION)endCalibration(false);
+                if(kind==DISPLAY){endScreen(false);return;}
+                if(kind==CALIBRATION){endCalibration(false);return;}
                 if(!menu)hidePlayback();
                 return;
             }
@@ -376,7 +581,7 @@ public final class MainActivity extends Activity {
                 // ignored while the quick-settings panel is being rebuilt.
                 if(action==Cinema.FLAT){
                     strength=strength==0?savedStrength:0;
-                    applyConfig();
+                    applyConfig();syncAudioSync();
                     message(strength==0?"2D 原画":"实时 3D 已开启");
                     repaint();
                     return;
@@ -413,7 +618,7 @@ public final class MainActivity extends Activity {
                     spaceDepth=values[action-Cinema.SPACE_DEPTH];
                     if(strength==0)strength=savedStrength;
                     if(!muted)library.prefs.edit().putInt("spaceDepth",spaceDepth).apply();
-                    applyConfig();
+                    applyConfig();syncAudioSync();
                     Log.i(TAG,"SPACE_DEPTH value="+spaceDepth+" action="+action);
                     message("视差深度 "+spaceDepth+"%");
                     repaint();return;
@@ -424,7 +629,7 @@ public final class MainActivity extends Activity {
                         savedStrength=strength;
                         if(!muted)library.prefs.edit().putInt("level",strength).apply();
                     }
-                    applyConfig();repaint();return;
+                    applyConfig();syncAudioSync();repaint();return;
                 }
                 if(action==Cinema.FORWARD || action==Cinema.REWIND){
                     if(video!=null)video.seek(action==Cinema.FORWARD?10000:-10000);
@@ -451,13 +656,22 @@ public final class MainActivity extends Activity {
                 }else if(phase==0)screenAction(action);
                 return;
             }
+            if(kind==CALIBRATION&&action==IPD_TRACK){
+                if(phase!=0&&phase!=1&&phase!=2)return;
+                float f=(Math.max(Hud.IPD_TRACK_L,Math.min(Hud.IPD_TRACK_R,x))-Hud.IPD_TRACK_L)/
+                    (float)(Hud.IPD_TRACK_R-Hud.IPD_TRACK_L);
+                draftTenths=Math.max(580,Math.min(720,580+Math.round(f*140f/5f)*5));
+                noteUntil=0;repaint();
+                return;
+            }
             if(action==SEEK_BAR&&kind==BAR){
                 if(phase==3){seekPreview=-1;reveal(3000);return;}
                 if(video==null||video.duration()<=0)return;
-                seekPreview=Math.round(video.duration()*Hud.seekRatio(x));
-                if(phase==2){
-                    video.seekTo(seekPreview);seekPreview=-1;
-                }
+                float scale=(float)Math.sqrt((display.width/52f)*(31f/display.distance));
+                scale=Math.max(.72f,Math.min(1.18f,scale));
+                int unscaledX=Math.round(768f+(x-768f)/scale);
+                seekPreview=Math.round(video.duration()*Hud.seekRatio(unscaledX));
+                if(phase==2)commitSeek();
                 reveal(4500);return;
             }
             if(phase!=0)return;
@@ -477,7 +691,18 @@ public final class MainActivity extends Activity {
     }
     int firstRow(){
         int nf=libraryEntryCount()+2;
-        return selected<nf?selected/5*5:Math.max(0,libraryEntryIndex(playingKey))/5*5;
+        int row=selected<nf?selected:Math.max(0,libraryEntryIndex(playingKey));
+        return Math.max(0,Math.min(row/5*5,Math.max(0,(nf-1)/5*5)));
+    }
+    private void commitSeek(){
+        if(video==null){seekPreview=-1;return;}
+        long target=seekPreview;seekPreview=-1;
+        if(danmakuOverlay!=null)danmakuOverlay.onSeek(target);
+        if(ended||video.ended){
+            ended=false;
+            video.open(video.key,false,video.item,video.network,target);
+            sync();
+        }else video.seekTo(target);
     }
     private int baseline(int tenths){
         // The runtime controls the projection cameras and physical lenses. This ratio
@@ -485,16 +710,26 @@ public final class MainActivity extends Activity {
         if(tenths==0||systemTenths==0)return 10000;
         return Math.max(8000,Math.min(12500,Math.round(tenths*10000f/systemTenths)));
     }
-    private void applyConfig(){config(mode,strength,baseline(virtualTenths),spaceDepth);}
+    private void applyConfig(){config(mode,strength,baseline(virtualTenths),spaceDepth,convBiasSteps*6);}
+    float comfortDisparityDeg(int virtTenths,int convSteps){
+        float screenWidthM=display.width/10f,viewDistM=Math.max(0.5f,display.distance/10f);
+        float[] ranges={0f,.020f,.030f,.040f};
+        float shift=ranges[Math.max(0,Math.min(3,strength))]*(baseline(virtTenths)/10000f)*
+            (Math.max(75,Math.min(135,spaceDepth))/100f);
+        float convFraction=Math.max(0.01f,0.10f+convSteps*0.006f);
+        double separationM=2.0*shift*convFraction*screenWidthM;
+        return (float)Math.toDegrees(2.0*Math.atan(separationM/(2.0*viewDistM)));
+    }
     private void applyInterpolation(){
         if(interpolationEnabled&&captionMode==1){captionMode=0;subtitles(0);}
         interpolation(interpolationEnabled&&(!ready||interpolationAvailable));
     }
     private void setQuality(int next){
+        if(!Cinema.supportsDepth(next))return;
         mode=next;
         if(strength==0)strength=savedStrength;
         if(!muted)library.prefs.edit().putInt("mode",mode).apply();
-        applyConfig();message("实时 3D  ·  "+Hud.resolution(mode));
+        applyConfig();syncAudioSync();message("实时 3D  ·  "+Hud.resolution(mode));
     }
     private void applyScreen(){
         screen(display.eye,display.width,display.distance);
@@ -539,7 +774,7 @@ public final class MainActivity extends Activity {
     }
     private void startCalibration(){
         returnToList=menu;
-        menu=calibration=true;seekPreview=-1;draftTenths=virtualTenths;calIndex=0;
+        menu=calibration=true;seekPreview=-1;draftTenths=virtualTenths;draftConvSteps=convBiasSteps;calIndex=0;
         note="";noteUntil=0;
         sync();reveal(5000);
         Log.i(TAG,"CALIBRATION open");
@@ -547,31 +782,56 @@ public final class MainActivity extends Activity {
     private void endCalibration(boolean save){
         if(save){
             virtualTenths=draftTenths;
-            if(!muted)library.prefs.edit().putInt("virtualTenths",virtualTenths).apply();
+            convBiasSteps=Math.max(-3,Math.min(3,draftConvSteps));
+            if(!muted)library.prefs.edit().putInt("virtualTenths",virtualTenths)
+                .putInt("convBias",convBiasSteps).apply();
             applyConfig();
         }
         calibration=false;menu=returnToList&&(!save||browser.active());
-        Log.i(TAG,"CALIBRATION "+(save?"saved":"cancelled")+" scale="+baseline(virtualTenths));
-        sync();message(save?"已保存影片眼距":"已取消标定");
+        Log.i(TAG,"CALIBRATION "+(save?"saved":"cancelled")+" scale="+baseline(virtualTenths)+" conv="+convBiasSteps);
+        sync();message(save?"已保存瞳距与立体舒适度设置":"已取消标定");
+    }
+    private void applyIpdPreset(int preset,boolean commit){
+        int sys=systemTenths>0?systemTenths:640,vt,cb;
+        if(preset==0){
+            vt=Math.max(580,Math.min(720,Math.round(sys*0.85f/5f)*5));cb=-2;
+        }else if(preset==2){
+            vt=Math.max(580,Math.min(720,Math.round(sys*1.10f/5f)*5));cb=1;
+        }else{
+            vt=0;cb=0;
+        }
+        if(commit){
+            virtualTenths=vt;convBiasSteps=cb;
+            if(!muted)library.prefs.edit().putInt("virtualTenths",virtualTenths)
+                .putInt("convBias",convBiasSteps).apply();
+            applyConfig();
+        }else{
+            draftTenths=vt;draftConvSteps=cb;
+        }
+    }
+    private void openIpdSettings(){
+        Intent settings=new Intent("pui.settings.action.IPD_SETTINGS").setPackage("com.picovr.settings");
+        try{
+            if(settings.resolveActivity(getPackageManager())!=null){
+                if(video!=null)video.save();
+                startActivity(settings);
+                Log.i(TAG,"IPD_SETTINGS launched");
+                return;
+            }
+        }catch(RuntimeException e){Log.w(TAG,"IPD settings unavailable "+e.getClass().getSimpleName());}
+        message("请在 PICO 快捷设置中打开瞳距调节");
     }
     private void calAction(int action){
         for(int i=0;i<CAL_ACTIONS.length;i++)if(CAL_ACTIONS[i]==action)calIndex=i;
-        if(action==IPD_SETTINGS){
-            Intent settings=new Intent("pui.settings.action.IPD_SETTINGS").setPackage("com.picovr.settings");
-            try{
-                if(settings.resolveActivity(getPackageManager())!=null){
-                    if(video!=null)video.save();
-                    startActivity(settings);
-                    Log.i(TAG,"IPD_SETTINGS launched");
-                    return;
-                }
-            }catch(RuntimeException e){Log.w(TAG,"IPD settings unavailable "+e.getClass().getSimpleName());}
-            message("请在 PICO 快捷设置中打开瞳距调节");
-            return;
-        }
+        if(action==IPD_SETTINGS){openIpdSettings();return;}
         if(action==SAVE||action==CANCEL){endCalibration(action==SAVE);return;}
-        if(action==AUTO)draftTenths=0;
-        if(action==LESS||action==MORE){
+        if(action==CAL_PRESET_SOFT)applyIpdPreset(0,false);
+        else if(action==CAL_PRESET_AUTO)applyIpdPreset(1,false);
+        else if(action==CAL_PRESET_CINEMA)applyIpdPreset(2,false);
+        else if(action==AUTO){draftTenths=0;draftConvSteps=0;}
+        else if(action==CONV_LESS)draftConvSteps=Math.max(-3,draftConvSteps-1);
+        else if(action==CONV_MORE)draftConvSteps=Math.min(3,draftConvSteps+1);
+        else if(action==LESS||action==MORE){
             if(draftTenths==0)draftTenths=systemTenths==0?640:systemTenths;
             draftTenths=Math.max(580,Math.min(720,draftTenths+(action==MORE?5:-5)));
         }
@@ -580,7 +840,7 @@ public final class MainActivity extends Activity {
 
     boolean allowed(){return ready&&resumed&&(focused||muted)&&playingKey!=null&&!paused&&!menu&&!picking&&!ended&&failure.isEmpty();}
     void sync(){
-        if(video==null||dead)return;
+        if(video==null||dead){if(danmakuOverlay!=null)danmakuOverlay.setPlaying(false);return;}
         if(ready&&resumed&&pending!=null&&!picking&&!menu){
             String key=pending;
             pending=null;playingKey=key;ended=false;
@@ -592,14 +852,12 @@ public final class MainActivity extends Activity {
             activeVideo(allowed());
             video.open(key,resume,info,tracks,start);
         }
-        activeVideo(allowed());
-        video.active(allowed());
+        boolean run=allowed();
+        activeVideo(run);
+        video.active(run);
+        if(danmakuOverlay!=null)danmakuOverlay.setPlaying(run&&!paused&&!ended);
     }
     void open(String key,boolean resume){
-        if(Library.isSample(key)||library.isPhoto(key)){
-            openPhoto(key);
-            return;
-        }
         if(video!=null&&video.network!=null&&key.equals(video.key)&&video.item!=null){
             menu=true;sync();browser.restart(video.item,strength!=0);reveal(4500);return;
         }
@@ -608,33 +866,15 @@ public final class MainActivity extends Activity {
         failure="";calibration=menu=paused=ended=false;seekPreview=-1;pending=key;resumeFile=resume;
         sync();reveal(5000);
     }
-    private void openPhoto(String key){
-        if(video==null)return;
-        Bitmap bitmap=null;
-        try {
-            bitmap=library.image(key);
-            boolean sbs=bitmap.getWidth()>bitmap.getHeight()*2.2f;
-            browser.hide();
-            pending=null;pendingItem=null;pendingTracks=null;pendingTime=-1;
-            failure="";calibration=menu=paused=ended=false;seekPreview=-1;
-            playingKey=key;resumeFile=false;
-            video.openPhoto(key,bitmap,sbs);
-            activeVideo(allowed());
-            sync();reveal(5000);
-        } catch(Exception ex){
-            Log.e(TAG,"Cannot open image "+ex.getClass().getSimpleName());
-            error("图片读取失败，请重新选择");
-        }
-    }
     void startFromPage(Video item,Tracks tracks,boolean stereo,long ms){
-        if(dead||!browsing())return;
+        if(dead||(!browsing()&&!theaterActive()))return;
         if(!item.getLocal()&&tracks==null)return;
-        if(item.getLocal()&&!Library.DEMO.equals(item.getId())&&!library.files.contains(item.getId())
-                &&!Library.isSample(item.getId())){
+        if(item.getLocal()&&!Library.DEMO.equals(item.getId())&&!library.containsFile(item.getId())){
             browser.getUi().hint("请从本地片库重新选择该文件");return;
         }
-        if(Library.isSample(item.getId())||library.isPhoto(item.getId())){
-            openPhoto(item.getId());return;
+        if(!muted){
+            boolean keepList=browser.theaterActive()&&browser.getUi().getTheater().getPlaylistOpen();
+            browser.getUi().ensureTheater(item,keepList);
         }
         browser.hide();
         pendingItem=item;pendingTracks=tracks;pendingTime=ms;
@@ -642,12 +882,22 @@ public final class MainActivity extends Activity {
         strength=stereo?savedStrength:0;
         failure="";note="";noteUntil=0;seekPreview=-1;
         calibration=menu=paused=ended=false;
-        applyConfig();sync();reveal(5200);
+        if(video!=null)video.setPlaybackRate(browser.playbackRate());
+        if(danmakuOverlay!=null){
+            if(item.isLive())danmakuOverlay.openLive(item,browser.api());
+            else if(!item.getLocal()&&item.getCid()>0)danmakuOverlay.openVod(item,browser.api());
+            else danmakuOverlay.close();
+        }
+        applyConfig();syncAudioSync();syncTheaterNative();sync();syncDanmakuNative();reveal(5200);
     }
     void ended(){
+        if(browser!=null&&video!=null&&!video.isLive&&video.started)browser.reportCloudHistory(video.item,video.time());
+        if(video!=null&&!video.isLive&&browser!=null&&browser.autoNext()&&browser.getUi().playNextInTheater()){
+            message("自动连播下一集");return;
+        }
         if(Library.DEMO.equals(playingKey)){
             ui.post(()->{if(!dead&&Library.DEMO.equals(playingKey)&&pending==null)open(Library.DEMO,false);});
-        }else{ended=true;reveal(5000);}
+        }else{ended=true;activeVideo(false);if(video!=null)video.active(false);reveal(5000);}
     }
     void playing(){
         if(dead)return;
@@ -663,8 +913,8 @@ public final class MainActivity extends Activity {
                 testPoint(stream,1600,1200,160,0);
                 testStep(stream,1860,0);
                 testPoint(stream,2120,1200,160,1);
-                testPoint(stream,2370,1340,352,0);
-                testPoint(stream,2580,1340,352,1);
+                testPoint(stream,2370,1340,303,0);
+                testPoint(stream,2580,1340,303,1);
                 testPoint(stream,2780,1410,371,0);
                 testStep(stream,3000,0);
                 testPoint(stream,3280,1290,567,1);
@@ -732,7 +982,7 @@ public final class MainActivity extends Activity {
             }else if("picker".equals(plan)){
                 testStep(stream,1400,-2);
                 testStep(stream,3700,-3);
-            }else if("files".equals(plan)&&library.files.size()>=2){
+            }else if("files".equals(plan)&&library.fileCount()>=2){
                 if(stream==1){
                     testStep(stream,1800,MENU);
                     testStep(stream,2150,DOWN);
@@ -784,21 +1034,40 @@ public final class MainActivity extends Activity {
     void repaint(){
         if(!booted||dead)return;
         if(searchInput!=null)searchInput.sync();
-        if(!menu&&!quickSettings&&ready&&video.started&&video.buffering>=100&&(focused||muted)&&failure.isEmpty()&&!ended&&seekPreview<0&&SystemClock.uptimeMillis()>until){
-            if(!hidden)panel(null,0,null,0);
-            hidden=true;return;
+        if(theaterActive()&&!quickSettings){
+            browser.beginFrame();
+            SceneSnapshot snap=browser.snapshot();
+            theaterLayout(snap.getMode()==AppMode.THEATER_DUAL,snap.getPlaylistVisible(),snap.getSettingsVisible(),snap.getDockVisible(),snap.getCoverFit());
+            if(snap.getPlaylistVisible()){
+                playlistPanel(hud.drawPlaylist(this),hud.playlistTargets());
+            }
+            if(snap.getSettingsVisible()){
+                settingsPanel(hud.drawSideSettings(this),hud.sideSettingsTargets());
+            }
+            if(snap.getMode()==AppMode.FOCUS||!snap.getDockVisible()){
+                if(!hidden)panel(null,0,null,0,0f);
+                hidden=true;return;
+            }
+        }else{
+            syncTheaterNative();
+            if(!menu&&!quickSettings&&ready&&video.started&&video.buffering>=100&&(focused||muted)&&failure.isEmpty()&&!ended&&seekPreview<0&&SystemClock.uptimeMillis()>until){
+                if(!hidden)panel(null,0,null,0,0f);
+                hidden=true;return;
+            }
         }
         // Same near/far displacement as a film at the current strength, projected onto the guide.
         int level=strength==0?savedStrength:strength;
         float shift=(display.width/(float)display.distance)*(2.95f/3.72f)*1536*.5f*
-            (level==3?.044f:level==2?.035f:.022f)*baseline(draftTenths)/10000f;
-        panel(hud.draw(this),panelKind(),hud.targets(),shift);
+            (level==3?.044f:level==2?.035f:.022f)*baseline(calibration?draftTenths:virtualTenths)/10000f;
+        float previewConv=calibration?(draftConvSteps*0.006f*1536f*0.5f):0f;
+        panel(hud.draw(this),panelKind(),hud.targets(),shift,previewConv);
         hidden=false;
     }
     private void choose(){
         Intent intent=new Intent(Intent.ACTION_OPEN_DOCUMENT)
-            .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
-            .putExtra(Intent.EXTRA_MIME_TYPES,new String[]{"video/*","image/*"})
+            .addCategory(Intent.CATEGORY_OPENABLE).setType("video/*")
+            .putExtra(Intent.EXTRA_MIME_TYPES,new String[]{"video/*"})
+            .putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true)
             .putExtra(Intent.EXTRA_LOCAL_ONLY,true)
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
         externalRequest=PICK_FILE;picking=true;sync();
@@ -831,8 +1100,9 @@ public final class MainActivity extends Activity {
                     int count=library.scanTree(selected);
                     ui.post(()->{
                         if(dead)return;
-                        browser.getUi().refresh();
-                        browser.getUi().hint(count>0?"已加入 "+count+" 个媒体":"文件夹中没有可播放的图片或视频");
+                        if(browser.getUi().getPage().getRoute()==Route.LOCAL)browser.getUi().refresh();
+                        browser.getUi().hint(count>0?"已加入 "+count+" 个视频（可继续添加多个文件夹）":"文件夹中没有可播放的视频");
+                        Toast.makeText(this,"可继续添加多个文件夹，在本地片库按文件夹浏览",Toast.LENGTH_LONG).show();
                         sync();reveal(5000);
                     });
                 },"PiliMediaScan").start();
@@ -843,6 +1113,20 @@ public final class MainActivity extends Activity {
         picking=false;
         Log.i(TAG,"PICKER returned result="+result);
         if(result==RESULT_OK&&data!=null){
+            if(data.getClipData()!=null&&data.getClipData().getItemCount()>1){
+                final Intent selected=data;
+                new Thread(()->{
+                    int count=library.addMultiple(selected);
+                    ui.post(()->{
+                        if(dead)return;
+                        if(browser.getUi().getPage().getRoute()==Route.LOCAL)browser.getUi().refresh();
+                        if(browsing())browser.getUi().hint("已添加 "+count+" 个视频");
+                        else Toast.makeText(this,"已添加 "+count+" 个媒体文件",Toast.LENGTH_LONG).show();
+                        sync();reveal(5000);
+                    });
+                },"PiliMultiAdd").start();
+                return;
+            }
             String key=library.add(data);
             if(key!=null){open(key,true);return;}
             if(browsing()){message("无法读取该文件，请重新选择");return;}
@@ -851,18 +1135,28 @@ public final class MainActivity extends Activity {
         sync();reveal(5000);
     }
     void portalAction(Action action,int value){
-        if(dead||!browsing()||picking)return;
+        if(dead||(!browsing()&&!theaterActive())||picking)return;
         switch(action){
             case PICK:choose();return;
             case PICK_FOLDER:chooseFolder();return;
             case CLEAR_HISTORY:
                 android.content.SharedPreferences.Editor clear=library.prefs.edit();
-                for(String key:library.files)clear.remove("time."+key);
+                for(String key:library.snapshotFiles())clear.remove("time."+key);
                 clear.apply();return;
             case KEYBOARD:
                 searchInput.show();return;
             case DISPLAY:startScreen();return;
             case IPD:startCalibration();return;
+            case IPD_PRESET:
+                applyIpdPreset(value,true);
+                message(value==0?"已应用护眼柔和预设":value==2?"已应用影院立体预设":"已跟随系统瞳距");
+                repaint();return;
+            case CONV_BIAS:
+                convBiasSteps=Math.max(-3,Math.min(3,value));
+                if(!muted)library.prefs.edit().putInt("convBias",convBiasSteps).apply();
+                applyConfig();repaint();return;
+            case IPD_SYSTEM:
+                openIpdSettings();return;
             case QUALITY:if(Cinema.supportsDepth(value))setQuality(value);return;
             case LEVEL:
                 strength=Math.min(3,Math.max(0,value));
@@ -870,12 +1164,12 @@ public final class MainActivity extends Activity {
                     savedStrength=strength;
                     library.prefs.edit().putInt("level",strength).apply();
                 }
-                applyConfig();repaint();return;
+                applyConfig();syncAudioSync();repaint();return;
             case SPACE_DEPTH:
                 spaceDepth=Math.max(75,Math.min(135,value));
                 if(strength==0)strength=savedStrength;
                 if(!muted)library.prefs.edit().putInt("spaceDepth",spaceDepth).apply();
-                applyConfig();repaint();return;
+                applyConfig();syncAudioSync();repaint();return;
             case INTERPOLATE:
                 if(!interpolationAvailable){message("当前设备不支持插帧");return;}
                 interpolationEnabled=!interpolationEnabled;
@@ -883,13 +1177,79 @@ public final class MainActivity extends Activity {
                 applyInterpolation();
                 message(interpolationEnabled?"插帧已开启":"插帧已关闭");
                 repaint();return;
+            case EDGE_MODE:
+            case FADE_STRENGTH:
+                syncEdgeNative();repaint();return;
+            case STEREO_FORMAT:
+                if(video!=null){
+                    video.setStereoOverride(value);
+                    if(value==Playback.STEREO_2D){strength=0;applyConfig();}
+                    else if(value==Playback.STEREO_AUTO&&strength==0){strength=savedStrength;applyConfig();}
+                }
+                syncAudioSync();repaint();return;
+            case AUDIO_OFFSET:
+                syncAudioSync();repaint();return;
+            case PLAYBACK_RATE:
+                if(video!=null)video.setPlaybackRate(value/100f);
+                repaint();return;
+            case AUTO_NEXT:
+                repaint();return;
+            case DANMAKU_CONFIG:
+                syncDanmakuNative();repaint();return;
+            case TOGGLE_DUAL:
+                if(value==0&&!menu){menu=true;browser.open();sync();}
+                syncTheaterNative();repaint();return;
+            case TOGGLE_PLAYLIST:
+            case TOGGLE_DOCK:
+            case FOCUS_MODE:
+            case TOGGLE_SETTINGS:
+                syncTheaterNative();repaint();return;
+            case RESCAN_FOLDERS:
+                new Thread(()->{
+                    final int found=library.rescanAllFolders();
+                    ui.post(()->{
+                        if(dead)return;
+                        if(browser.getUi().getPage().getRoute()==Route.LOCAL){
+                            browser.getUi().refresh();
+                            browser.getUi().hint("已重新扫描全部文件夹，发现 "+found+" 个视频");
+                        }
+                        repaint();
+                    });
+                },"PiliFolderRescan").start();
+                return;
+            case REMOVE_FOLDER:
+                final java.util.List<Library.FolderInfo> folderSnap=library.snapshotFolders();
+                if(value>=0&&value<folderSnap.size()){
+                    final String folderId=folderSnap.get(value).id;
+                    if(!folderId.isEmpty()&&!folderId.equals("ungrouped")){
+                        new Thread(()->{
+                            library.removeFolder(folderId);
+                            ui.post(()->{
+                                if(dead)return;
+                                if(browser.getUi().getPage().getRoute()==Route.LOCAL){
+                                    browser.getUi().refresh();
+                                    browser.getUi().hint("已移除文件夹");
+                                }
+                                repaint();
+                            });
+                        },"PiliFolderRemove").start();
+                    }
+                }
+                return;
             case CENTER:recenter();message("银幕已居中");return;
             case RESUME:
                 // The browse window can be left while VLC is still opening a
                 // file. Always dismiss the browse layer in that state too.
+                boolean wasTheater=browser.theaterActive();
+                if(wasTheater)browser.getUi().closeTheater();
                 browser.hide();
                 quickSettings=false;
                 menu=false;
+                if(video!=null&&video.started)failure="";
+                if(wasTheater&&video!=null&&video.item!=null){
+                    browser.getUi().ensureTheater(video.item,null);
+                }
+                syncTheaterNative();
                 sync();
                 reveal(4500);
                 return;
@@ -904,16 +1264,32 @@ public final class MainActivity extends Activity {
         if(quickSettings){playFocus=0;quickSettings=false;reveal(4500);return;}
         seekPreview=-1;
         if(browsing()){browser.getUi().back();return;}
+        if(theaterActive()){
+            if(browser.snapshot().getMode()==AppMode.FOCUS){
+                browser.getUi().setFocusMode(false);
+                syncTheaterNative();
+                reveal(6500);
+                return;
+            }
+            exitTheaterToHome();
+            return;
+        }
         playFocus=0;
         if(!muted&&!menu){
             if(video!=null)video.save();
-            menu=true;sync();browser.open();reveal(4800);return;
+            activeVideo(false);
+            theaterLayout(false,false,false,false,true);
+            menu=true;
+            browser.open();
+            sync();
+            repaint();
+            reveal(4800);
+            return;
         }
         menu=!menu;
         if(menu){
             rows.clear();
-            for(String key:library.files)rows.add(library.title(key));
-            for(String key:Library.SAMPLE_KEYS)rows.add(library.title(key));
+            for(String key:library.snapshotFiles())rows.add(library.title(key));
             rows.add("1080P 测试片");rows.add("打开其他视频");rows.add("瞳距与标定");rows.add("银幕设置");rows.add("切换音轨");
             rows.add(strength==0?"恢复 3D":"对比 2D 原画");rows.add("从头播放");rows.add("退出播放器");
             selected=Library.DEMO.equals(playingKey)?libraryEntryCount():Math.max(0,libraryEntryIndex(playingKey));
@@ -936,15 +1312,13 @@ public final class MainActivity extends Activity {
             default:break;
         }
     }
-    private int libraryEntryCount(){return library.files.size()+Library.SAMPLE_KEYS.length;}
+    private int libraryEntryCount(){return library.fileCount();}
     private String libraryEntry(int index){
-        return index<library.files.size()?library.files.get(index):Library.SAMPLE_KEYS[index-library.files.size()];
+        String file=library.fileAt(index);
+        return file!=null?file:Library.DEMO;
     }
     private int libraryEntryIndex(String key){
-        int i=library.files.indexOf(key);
-        if(i>=0)return i;
-        for(int j=0;j<Library.SAMPLE_KEYS.length;j++)if(Library.SAMPLE_KEYS[j].equals(key))return library.files.size()+j;
-        return 0;
+        return Math.max(0,library.indexOfFile(key));
     }
     void command(int key){
         if(key==MENU && searchInput!=null && searchInput.hide())return;
@@ -962,6 +1336,8 @@ public final class MainActivity extends Activity {
             if(browsing()){
                 if(browser.getUi().getPage().getRoute()==Route.SETTINGS)browser.getUi().back();
                 else browser.settings();
+            }else if(theaterActive()){
+                browser.getUi().toggleSettings(null);syncTheaterNative();reveal(6500);
             }else if(!menu&&ready){
                 playFocus=0;quickSettings=!quickSettings;reveal(6000);
             }
@@ -970,7 +1346,9 @@ public final class MainActivity extends Activity {
         if(key==CONFIRM){
             if(!menu&&ready){
                 if(hidden){playFocus=0;reveal(6000);return;}
-                int action=Cinema.navigate(quickSettings,playFocus,0,strength);
+                int action=theaterActive()
+                    ?Cinema.navigate(browser.snapshot().getSettingsVisible(),playFocus,0,strength,true)
+                    :Cinema.navigate(quickSettings,playFocus,0,strength);
                 onPointer(panelKind(),action,0,0);
                 return;
             }
@@ -987,6 +1365,18 @@ public final class MainActivity extends Activity {
         }
         if(key==TOOLBAR){
             if(menu)return;
+            if(theaterActive()){
+                if(browser.snapshot().getMode()==AppMode.FOCUS){
+                    browser.getUi().setFocusMode(false);
+                    syncTheaterNative();
+                    reveal(6500);
+                }else{
+                    browser.getUi().toggleDock(null);
+                    syncTheaterNative();
+                    reveal(6500);
+                }
+                return;
+            }
             if(hidden)reveal(6500);
             else hidePlayback();
             return;
@@ -1011,10 +1401,11 @@ public final class MainActivity extends Activity {
         if(key==QUALITY){
             setQuality(Cinema.nextDepth(mode));
         }else if(key==FLAT){
-            strength=strength==0?savedStrength:0;applyConfig();
+            strength=strength==0?savedStrength:0;applyConfig();syncAudioSync();
             message(strength==0?"2D 原画":"实时 3D 已开启");
         }else if(key>=LEFT&&key<=DOWN){
-            playFocus=Cinema.navigate(quickSettings,hidden?0:playFocus,key,strength);
+            if(theaterActive())playFocus=Cinema.navigate(browser.snapshot().getSettingsVisible(),hidden?0:playFocus,key,strength,true);
+            else playFocus=Cinema.navigate(quickSettings,hidden?0:playFocus,key,strength);
             reveal(6500);
         }else if(key==OK){
             if(!failure.isEmpty()){toggleMenu();return;}
@@ -1028,13 +1419,14 @@ public final class MainActivity extends Activity {
     }
     // Keyboard and media remotes use exactly the same commands as OpenXR controllers.
     @Override public boolean dispatchKeyEvent(KeyEvent event){
-        if(searchInput!=null && searchInput.shown()){
+        if(searchInput!=null && searchInput.isEditing()){
             int code=event.getKeyCode();
+            if(code==KeyEvent.KEYCODE_ENTER)return super.dispatchKeyEvent(event);
             if(code==KeyEvent.KEYCODE_BACK||code==KeyEvent.KEYCODE_ESCAPE||code==KeyEvent.KEYCODE_BUTTON_B||code==KeyEvent.KEYCODE_BUTTON_Y){
                 if(event.getAction()==KeyEvent.ACTION_UP)searchInput.hide();
                 return true;
             }
-            if(code==KeyEvent.KEYCODE_ENTER||code==KeyEvent.KEYCODE_BUTTON_A||code==KeyEvent.KEYCODE_BUTTON_X){
+            if(code==KeyEvent.KEYCODE_BUTTON_A||code==KeyEvent.KEYCODE_BUTTON_X){
                 if(event.getAction()==KeyEvent.ACTION_UP)searchInput.submit();
                 return true;
             }

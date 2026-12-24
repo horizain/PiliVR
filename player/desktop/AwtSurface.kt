@@ -11,31 +11,58 @@ import java.util.concurrent.ConcurrentHashMap
 import javax.imageio.ImageIO
 
 /** Geometry, typography, button bounds and routes are supplied by the real shared Kotlin pages. */
-class AwtSurface(private val images:(String)->BufferedImage?,val width:Int=1536):Surface2D {
-    val image=BufferedImage(width,width*3/4,BufferedImage.TYPE_INT_ARGB)
+class AwtSurface(
+    private val images:(String)->BufferedImage?,
+    val width:Int=1536,
+    val logicalW:Int=1536,
+    val logicalH:Int=1344,
+    val height:Int=width*logicalH/logicalW
+):Surface2D {
+    val image=BufferedImage(width,height,BufferedImage.TYPE_INT_ARGB)
     private val g=image.createGraphics()
     private val fonts=hashMapOf<Pair<Int,Boolean>,Font>()
-    private val base=Font("Microsoft YaHei",Font.PLAIN,24)
+    private val base=resolveCjkFont()
     init {
         g.setRenderingHint(RenderingHints.KEY_ANTIALIASING,RenderingHints.VALUE_ANTIALIAS_ON)
         g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING,RenderingHints.VALUE_TEXT_ANTIALIAS_ON)
         g.setRenderingHint(RenderingHints.KEY_FRACTIONALMETRICS,RenderingHints.VALUE_FRACTIONALMETRICS_ON)
         g.setRenderingHint(RenderingHints.KEY_INTERPOLATION,RenderingHints.VALUE_INTERPOLATION_BICUBIC)
-        g.scale(width/1536.0,width/1536.0)
+        g.scale(width.toDouble()/logicalW,height.toDouble()/logicalH)
     }
     fun close(){g.dispose()}
-    private var previousClip:Shape?=null
-    private var offset=0
+    private val clipStack=ArrayDeque<Pair<Shape?,Int>>()
     override fun beginList(top:Int,bottom:Int,offset:Int){
-        previousClip=g.clip
-        this.offset=offset
-        g.clipRect(22,top,1492,bottom-top)
+        clipStack.addLast(g.clip to offset)
+        g.clipRect(22,top,logicalW-44,bottom-top)
         g.translate(0,-offset)
     }
     override fun endList(){
-        g.translate(0,offset)
-        g.clip=previousClip
-        offset=0
+        val (prev,off)=clipStack.removeLastOrNull() ?: return
+        g.translate(0,off)
+        g.clip=prev
+    }
+    override fun beginClip(b:Box,offsetY:Int){
+        clipStack.addLast(g.clip to offsetY)
+        g.clipRect(b.x,b.y,b.w,b.h)
+        if(offsetY!=0)g.translate(0,-offsetY)
+    }
+    override fun endClip(){
+        val (prev,off)=clipStack.removeLastOrNull() ?: return
+        if(off!=0)g.translate(0,off)
+        g.clip=prev
+    }
+    companion object {
+        private fun resolveCjkFont():Font {
+            val env=GraphicsEnvironment.getLocalGraphicsEnvironment().availableFontFamilyNames.toSet()
+            val preferred=listOf("Microsoft YaHei","Noto Sans CJK SC","WenQuanYi Micro Hei","PingFang SC",Font.SANS_SERIF)
+            for (name in preferred) {
+                if (name == Font.SANS_SERIF || name in env) {
+                    val f=Font(name,Font.PLAIN,24)
+                    if (f.canDisplay('A') && f.canDisplay('0') && f.canDisplay('中')) return f
+                }
+            }
+            return Font(Font.SANS_SERIF,Font.PLAIN,24)
+        }
     }
     private fun shape(b:Box,r:Int) = RoundRectangle2D.Double(b.x.toDouble(),b.y.toDouble(),
         b.w.toDouble(),b.h.toDouble(),2.0*r,2.0*r)

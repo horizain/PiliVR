@@ -10,6 +10,8 @@ import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.zip.GZIPInputStream
+import java.util.zip.Inflater
+import java.util.zip.InflaterInputStream
 import javax.net.ssl.HttpsURLConnection
 import org.json.JSONArray
 import org.json.JSONObject
@@ -24,8 +26,9 @@ object Web {
     const val USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     const val REFERRER = "https://www.bilibili.com/"
     const val API = "https://api.bilibili.com"
+    const val LIVE_API = "https://api.live.bilibili.com"
     const val PASSPORT = "https://passport.bilibili.com/x/passport-login/web/qrcode/"
-    private fun allowed(raw: String, vararg domains: String): String {
+    private fun allowed(raw: String, ports: List<Int>, vararg domains: String): String {
         val url = when {
             raw.startsWith("//") -> "https:$raw"
             raw.startsWith("http://") -> "https:" + raw.drop(5)
@@ -33,11 +36,13 @@ object Web {
         }
         val uri = try { URI(url) } catch (_: Exception) { return "" }
         val host = uri.host?.lowercase(Locale.ROOT) ?: return ""
-        if (uri.scheme != "https" || uri.userInfo != null || uri.port !in listOf(-1, 443)) return ""
+        if (uri.scheme != "https" || uri.userInfo != null || uri.port !in ports) return ""
         return if (domains.any { host == it || host.endsWith(".$it") }) url else ""
     }
-    fun poster(raw: String) = allowed(raw, "hdslb.com", "biliimg.com", "bilibili.com")
-    fun media(raw: String) = allowed(raw, "bilivideo.com", "bilivideo.cn", "biliapi.net", "bilibili.com", "akamaized.net")
+    fun poster(raw: String) = allowed(raw, listOf(-1, 443), "hdslb.com", "biliimg.com", "bilibili.com")
+    fun media(raw: String) = allowed(raw, listOf(-1, 443, 8443, 8080, 1935),
+        "bilivideo.com", "bilivideo.cn", "biliapi.net", "bilibili.com", "akamaized.net",
+        "hdslb.com", "mcdn.bilivideo.cn", "ov-gotcha05.bilivideo.com", "bilicdn1.com", "bilivideo.net")
     // Only accept an HTTPS sign-in address returned by the official QR endpoint.
     // Today's web flow uses account.bilibili.com, older ones used passport.
     fun scan(raw: String): String {
@@ -92,6 +97,7 @@ object Web {
 internal object FirstParty {
     val origin=URI(Web.PASSPORT+"poll")
     val profile=URI(Web.API+"/x/web-interface/nav")
+    val live=URI(Web.LIVE_API+"/")
     fun jar()=CookieManager(null,CookiePolicy.ACCEPT_ORIGINAL_SERVER)
     private val parent=Regex("""(?i)^domain[ \t]*=[ \t]*bilibili\.com$""")
     fun normalize(line:String):String? {
@@ -104,12 +110,13 @@ internal object FirstParty {
         val position=fields.single()
         val value=attrs[position].substringAfter('=',"").trim().lowercase(Locale.ROOT)
         if(value !in setOf("bilibili.com",".bilibili.com","passport.bilibili.com",".passport.bilibili.com",
-                "api.bilibili.com",".api.bilibili.com"))return null
+                "api.bilibili.com",".api.bilibili.com",
+                "live.bilibili.com",".live.bilibili.com","api.live.bilibili.com",".api.live.bilibili.com"))return null
         if(!parent.matches(attrs[position].trim()))return line
         return attrs.mapIndexed{i,v->if(i==position)" Domain=.bilibili.com" else v}.joinToString(";")
     }
     fun receive(manager:CookieManager,uri:URI,headers:List<String>) {
-        require(uri.scheme=="https" && uri.host in setOf(origin.host,profile.host) &&
+        require(uri.scheme=="https" && uri.host in setOf(origin.host,profile.host,live.host) &&
             uri.userInfo==null && (uri.port==-1 || uri.port==443))
         val safe=headers.mapNotNull(::normalize)
         if(safe.isNotEmpty())manager.put(uri,mapOf("Set-Cookie" to safe))
@@ -131,8 +138,7 @@ class BiliHttp(private val vault: SessionVault? = null) {
     private val filtered = Regex("[!'()*]")
     private val configurationLock=Any()
     private val cookieLock=Any()
-    private var day = -1L
-    private var mixKey = ""
+    @Volatile private var wbiState: Pair<Long, String> = -1L to ""
     private var generation = 0
     @Volatile private var cookies = FirstParty.jar()
 
@@ -151,8 +157,7 @@ class BiliHttp(private val vault: SessionVault? = null) {
     @Synchronized fun clear() {
         generation++
         cookies = FirstParty.jar()
-        day = -1L
-        mixKey = ""
+        wbiState = -1L to ""
         vault?.write("")
     }
     @Synchronized fun cancelLogin() { generation++ }
@@ -169,12 +174,13 @@ class BiliHttp(private val vault: SessionVault? = null) {
         } else vault?.write("")
     }
 
-    private fun call(url: String, login: Int = -1): JSONObject {
-        require(url.startsWith(Web.API + "/") || url.startsWith(Web.PASSPORT))
+    private fun call(url: String, login: Int = -1, form: Map<String, Any>? = null): JSONObject {
+        require(url.startsWith(Web.API + "/") || url.startsWith(Web.LIVE_API + "/") || url.startsWith(Web.PASSPORT))
         val c = Web.connect(url)
         val uri = URI(url)
         val session = cookies
-        if (url.startsWith(Web.API + "/")) {
+        val firstPartyApi = url.startsWith(Web.API + "/") || url.startsWith(Web.LIVE_API + "/")
+        if (firstPartyApi) {
             val requestCookies=synchronized(cookieLock){session.get(uri, emptyMap())}
             for ((k, values) in requestCookies) {
                 if (values.isNotEmpty()) c.setRequestProperty(k, values.joinToString("; "))
@@ -182,7 +188,17 @@ class BiliHttp(private val vault: SessionVault? = null) {
         }
         c.setRequestProperty("Accept", "application/json")
         c.setRequestProperty("Accept-Encoding", "gzip")
+        val formBody = form?.let { Web.query(it).toByteArray(Charsets.UTF_8) }
+        if (formBody != null) {
+            c.requestMethod = "POST"
+            c.doOutput = true
+            c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+            c.setFixedLengthStreamingMode(formBody.size)
+        }
         try {
+            if (formBody != null) {
+                c.outputStream.use { it.write(formBody) }
+            }
             val status = c.responseCode
             if (status != 200) throw Problem("服务暂时不可用  ·  HTTP $status", status)
             val input = if (c.contentEncoding.equals("gzip",true)) GZIPInputStream(c.inputStream) else c.inputStream
@@ -190,7 +206,7 @@ class BiliHttp(private val vault: SessionVault? = null) {
             val h = c.headerFields.entries.filter { it.key.equals("Set-Cookie", true) }.flatMap { it.value }
             if (login >= 0 && result.optInt("code",-1) == 0 && result.optJSONObject("data")?.optInt("code",-1) == 0) {
                 accept(h, login)
-            } else if (url.startsWith(Web.API + "/") && h.isNotEmpty()) {
+            } else if (firstPartyApi && h.isNotEmpty()) {
                 synchronized(cookieLock){FirstParty.receive(session,uri,h)}
             }
             return result
@@ -203,15 +219,21 @@ class BiliHttp(private val vault: SessionVault? = null) {
 
     // Configuration fetches may block on the network, but cancelling login and
     // clearing an account must never wait for a feed request on the UI thread.
-    private fun key(now: Long): String = synchronized(configurationLock) {
-        if (day == now / 86400 && mixKey.isNotEmpty()) return mixKey
-        val img = nav().optJSONObject("data")?.optJSONObject("wbi_img") ?: throw Problem("无法取得视频服务配置")
-        fun file(k: String) = img.optString(k).substringAfterLast('/').substringBefore('.')
-        val src = file("img_url") + file("sub_url")
-        if (src.length < 64) throw Problem("请稍后刷新视频服务")
-        mixKey = mix.map { src[it] }.joinToString("")
-        day = now / 86400
-        mixKey
+    private fun key(now: Long): String {
+        val day = (now + 28800) / 86400
+        val cached = wbiState
+        if (cached.first == day && cached.second.isNotEmpty()) return cached.second
+        return synchronized(configurationLock) {
+            val current = wbiState
+            if (current.first == day && current.second.isNotEmpty()) return@synchronized current.second
+            val img = nav().optJSONObject("data")?.optJSONObject("wbi_img") ?: throw Problem("无法取得视频服务配置")
+            fun file(k: String) = img.optString(k).substringAfterLast('/').substringBefore('.')
+            val src = file("img_url") + file("sub_url")
+            if (src.length < 64) throw Problem("请稍后刷新视频服务")
+            val mixKey = mix.map { src[it] }.joinToString("")
+            wbiState = day to mixKey
+            mixKey
+        }
     }
     // Use the standard WBI web request format already used by PiliVR.Core.
     private fun signed(params: Map<String,Any>): String {
@@ -234,7 +256,75 @@ class BiliHttp(private val vault: SessionVault? = null) {
         throw Problem("$text  ·  $code", code)
     }
     fun get(path: String, params: Map<String,Any> = emptyMap(), wbi: Boolean = false): JSONObject {
-        val query = if (wbi) signed(params) else Web.query(params)
-        return checked(call(Web.API + path + (if (query.isEmpty()) "" else "?$query")))
+        fun raw(): JSONObject {
+            val query = if (wbi) signed(params) else Web.query(params)
+            return call(Web.API + path + (if (query.isEmpty()) "" else "?$query"))
+        }
+        val first = raw()
+        val code = first.optInt("code", -1)
+        if (wbi && (code == -403 || code == -352)) {
+            wbiState = -1L to ""
+            return checked(raw())
+        }
+        return checked(first)
+    }
+    fun getLive(path: String, params: Map<String,Any>, signed: Boolean = false): JSONObject {
+        fun raw(): JSONObject {
+            val query = if (signed) signed(params) else Web.query(params)
+            return call(Web.LIVE_API + path + (if (query.isEmpty()) "" else "?$query"))
+        }
+        val first = raw()
+        val code = first.optInt("code", -1)
+        if (signed && (code == -403 || code == -352)) {
+            wbiState = -1L to ""
+            return checked(raw())
+        }
+        return checked(first)
+    }
+    fun getBytes(path: String, params: Map<String,Any>, signed: Boolean = false,
+                 maxBytes: Int = 4_000_000): ByteArray {
+        val query = if (signed) signed(params) else Web.query(params)
+        val url = Web.API + path + (if (query.isEmpty()) "" else "?$query")
+        val c = Web.connect(url)
+        val uri = URI(url)
+        val session = cookies
+        try {
+            val requestCookies = synchronized(cookieLock) { session.get(uri, emptyMap()) }
+            for ((k, values) in requestCookies) {
+                if (values.isNotEmpty()) c.setRequestProperty(k, values.joinToString("; "))
+            }
+            c.setRequestProperty("Accept-Encoding", "gzip, deflate")
+            val status = c.responseCode
+            val h = c.headerFields.entries.filter { it.key.equals("Set-Cookie", true) }.flatMap { it.value }
+            if (h.isNotEmpty()) synchronized(cookieLock) { FirstParty.receive(session, uri, h) }
+            if (status != 200) throw Problem("弹幕服务暂时不可用  ·  HTTP $status", status)
+            val rawBody = Web.read(c.inputStream, maxBytes)
+            val encoding = c.contentEncoding.orEmpty()
+            val body = when {
+                encoding.equals("gzip", true) || (rawBody.size > 2 &&
+                    rawBody[0] == 0x1f.toByte() && rawBody[1] == 0x8b.toByte()) ->
+                    GZIPInputStream(rawBody.inputStream()).use { Web.read(it, maxBytes) }
+                encoding.equals("deflate", true) ->
+                    runCatching { InflaterInputStream(rawBody.inputStream()).use { Web.read(it, maxBytes) } }
+                        .getOrElse { InflaterInputStream(rawBody.inputStream(), Inflater(true)).use { Web.read(it, maxBytes) } }
+                else -> rawBody
+            }
+            if (body.firstOrNull() == '{'.code.toByte()) {
+                val json = runCatching { JSONObject(String(body, Charsets.UTF_8)) }.getOrNull()
+                if (json != null && json.has("code")) checked(json)
+            }
+            return body
+        } finally { c.disconnect() }
+    }
+    fun csrf(): String = synchronized(cookieLock) {
+        cookies.cookieStore.cookies.firstOrNull {
+            it.name.equals("bili_jct", true) && !it.value.isNullOrBlank()
+        }?.value.orEmpty()
+    }
+    fun post(path: String, form: Map<String,Any>): JSONObject {
+        val token = csrf()
+        if (token.isEmpty()) throw Problem("请先登录 B 站", -101)
+        val body = if (form.containsKey("csrf")) form else form + ("csrf" to token)
+        return checked(call(Web.API + path, form = body))
     }
 }

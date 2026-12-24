@@ -86,6 +86,7 @@ final class SearchInput {
         return !app.dead && app.browsing() && app.browser.getUi().getPage().getRoute()==Route.SEARCH;
     }
     boolean shown(){return editing;}
+    boolean isEditing(){return editing;}
     void show(){
         if(!isSearch())return;
         if(editing)hide();

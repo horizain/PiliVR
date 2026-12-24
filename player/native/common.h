@@ -83,8 +83,18 @@ struct GLContext {
         const EGLint ca[]={EGL_CONTEXT_CLIENT_VERSION,3,EGL_NONE};
         const EGLint sa[]={EGL_WIDTH,8,EGL_HEIGHT,8,EGL_NONE};
         ctx=eglCreateContext(d,cfg,share?share->ctx:EGL_NO_CONTEXT,ca);
-        surf=eglCreatePbufferSurface(d,cfg,sa);
-        require(ctx && surf && eglMakeCurrent(d,surf,surf,ctx),"eglMakeCurrent");
+        try{
+            surf=eglCreatePbufferSurface(d,cfg,sa);
+            require(ctx && surf && eglMakeCurrent(d,surf,surf,ctx),"eglMakeCurrent");
+        }catch(...){
+            if(d!=EGL_NO_DISPLAY){
+                eglMakeCurrent(d,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT);
+                if(surf){eglDestroySurface(d,surf);surf=EGL_NO_SURFACE;}
+                if(ctx){eglDestroyContext(d,ctx);ctx=EGL_NO_CONTEXT;}
+                if(main)eglTerminate(d);
+            }
+            throw;
+        }
         LOGI("%s GL %s, %s",main?"XR":"video",glGetString(GL_VERSION),glGetString(GL_RENDERER));
         glDisable(GL_DEPTH_TEST);
         glDisable(GL_CULL_FACE);
@@ -170,23 +180,36 @@ struct App {
     jobject activity=nullptr;
     AAssetManager* assets=nullptr;
     jmethodID command=nullptr,focus=nullptr,makeSurface=nullptr,ready=nullptr,stopped=nullptr,failed=nullptr,pointer=nullptr,eyes=nullptr,display=nullptr;
-    std::atomic<bool> quit{false},playing{false},preview{false},photoMode{false},photoSbs{false},videoSbs{false},interpolate{false},interpolationAvailable{false};
+    std::atomic<bool> quit{false},playing{false},preview{false},videoSbs{false},interpolate{false},interpolationAvailable{false};
     std::atomic<int> captionMode{0};
     std::atomic<uint64_t> subtitleSerial{0},subtitleResetSerial{0};
+    std::atomic<bool> danmakuEnabled{false};
+    std::atomic<uint64_t> danmakuSerial{0},danmakuResetSerial{0};
     std::string cachePath;
-    std::atomic<int> center{1}, mode{518}, strength{2}, spaceDepth{100}, stream{0}, epoch{0}, baseline{10000};
+#ifdef PILI_DA2_VARIANT
+    std::atomic<int> mode{518};
+#else
+    std::atomic<int> mode{384};
+#endif
+    std::atomic<int> center{1}, strength{2}, spaceDepth{100}, stream{0}, epoch{0}, baseline{10000};
+    std::atomic<int> convBias{0};
     std::atomic<int> renderWidth{2400};
     std::atomic<int> inspection{0};
     int windowMm=2050,windowWidthMm=2895;
     std::atomic<float> aspect{16.f/9};
     std::atomic<uint64_t> signaled{0},revision{0},produced{0},consumed{0};
-    std::mutex photoMutex;
-    std::vector<uint8_t> photoPixels;
-    int photoWidth=0,photoHeight=0;
-    std::atomic<uint64_t> photoSerial{0};
     std::atomic<int64_t> outputPeriodNs{0};
     std::atomic<float> realFps{0.f}, interpFps{0.f}, trackFps{0.f};
     std::atomic<bool> interpActive{false};
+    std::atomic<bool> xrFocused{false};
+    std::atomic<int> edgeMode{1};
+    std::atomic<float> fadeStrength{0.16f};
+    std::atomic<bool> coverFit{false};
+    std::atomic<bool> playlistVisible{false};
+    std::atomic<bool> settingsVisible{false};
+    std::atomic<bool> dockVisible{true};
+    std::atomic<bool> menuActive{false};
+    std::atomic<int> videoStereoMode{0};
     std::mutex workMutex,frameMutex,uiMutex;
     std::condition_variable cv;
     std::array<Frame,10> frames{};
@@ -195,7 +218,16 @@ struct App {
     int uiWidth=0;
     Screen screen;
     std::vector<Target> targets,lenses;
+    std::vector<uint8_t> playlistUi;
+    int playlistUiW=0,playlistUiH=0;
+    uint64_t playlistVersion=0;
+    std::vector<Target> playlistTargets;
+    std::vector<uint8_t> settingsUi;
+    int settingsUiW=0,settingsUiH=0;
+    uint64_t settingsVersion=0;
+    std::vector<Target> settingsTargets;
     float previewShift=0;
+    float previewConv = 0;
 #if PILI_TEST
     std::string sampleDirectory;
     int sampleStream=0;
