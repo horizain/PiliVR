@@ -479,7 +479,7 @@ class Portal(val host: PortalHost, val api: Catalogue, val shelf: Shelf) {
             saveScroll(p)
             render()
         }
-        val loadingMore=pixels>0 && next>=max-p.pitch && p.hasNext && !p.waiting && p.error.isEmpty()
+        val loadingMore=pixels>0 && next>=max-p.pitch*3 && p.hasNext && !p.waiting && p.error.isEmpty()
         if(loadingMore) load(p)
         return next!=prevScrollY || loadingMore
     }
@@ -842,7 +842,7 @@ class Portal(val host: PortalHost, val api: Catalogue, val shelf: Shelf) {
             playlistVisible = theater.active && theater.playlistOpen && !theater.focusMode,
             dockVisible = theater.active && theater.dockVisible && !theater.focusMode,
             settingsVisible = theater.active && theater.settingsOpen && !theater.focusMode,
-            coverFit = true,
+            coverFit = false,
             edgeMode = shelf.edgeMode,
             fadeStrength = shelf.fadeStrength,
             theater = theater

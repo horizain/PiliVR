@@ -11,6 +11,7 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
     private val p = ui.page
     private val o = ui.host.options()
     private val m = ui.member
+    private val laterIds = ui.shelf.later.mapTo(HashSet()) { it.id }
     private val hits = mutableListOf<Hit>()
     private val frame = Box(3, 3, 1530, 1338)
     private val full = Box(0, 0, 1536, 1344)
@@ -58,6 +59,31 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
         val first = (((sy + p.top - top) / p.pitch).coerceAtLeast(0)) * p.columns
         val end = minOf(all.size, (((sy + p.bottom - top) / p.pitch) + 1) * p.columns)
         for (i in first until end) draw(i, all[i])
+    }
+    private fun preloadVideos(all: List<Video>, top: Int) {
+        if (all.isEmpty()) return
+        val first: Int
+        val end: Int
+        if (p.scrollY < 0) {
+            first = p.offset
+            end = minOf(all.size, p.offset + p.step)
+        } else {
+            val sy = maxOf(0, p.scrollY)
+            first = (((sy + p.top - top) / p.pitch).coerceAtLeast(0)) * p.columns
+            end = minOf(all.size, (((sy + p.bottom - top) / p.pitch) + 1) * p.columns)
+        }
+        val aheadEnd = minOf(all.size, end + p.columns * 3)
+        for (i in end until aheadEnd) {
+            val v = all[i]
+            val ref = if (v.local) v.id else v.poster
+            if (ref.isNotEmpty()) c.preload(ref)
+        }
+        val aboveStart = maxOf(0, first - p.columns)
+        for (i in aboveStart until first) {
+            val v = all[i]
+            val ref = if (v.local) v.id else v.poster
+            if (ref.isNotEmpty()) c.preload(ref)
+        }
     }
     private fun hit(key: String, b: Box, primary: Boolean = false, press: () -> Unit) {
         if (moving) {
@@ -173,6 +199,7 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
     }
     private fun cover(v: Video, b: Box, r: Int = 20) {
         val ref = if (v.local) v.id else v.poster
+        if (ref.isNotEmpty() && c.photo(ref, b, r)) return
         val shade = when ((v.id.hashCode() and Int.MAX_VALUE) % 4) {
             0 -> 0xff3c6c80.toInt()
             1 -> 0xff5d5a88.toInt()
@@ -180,11 +207,9 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
             else -> 0xff55587d.toInt()
         }
         c.gradient(b, r, shade, 0xff263545.toInt(), true)
-        if (ref.isEmpty() || !c.photo(ref, b, r)) {
-            val d = min(b.h / 2, b.w / 3)
-            c.fill(Box(b.cx - d / 2, b.cy - d / 2, d, d), d, 0x1fffffff)
-            c.icon(if (v.id == "demo") Icon.PLAY else Icon.SCREEN, b.cx, b.cy, (d * .48).toInt(), 0xd9ffffff.toInt())
-        }
+        val d = min(b.h / 2, b.w / 3)
+        c.fill(Box(b.cx - d / 2, b.cy - d / 2, d, d), d, 0x1fffffff)
+        c.icon(if (v.id == "demo") Icon.PLAY else Icon.SCREEN, b.cx, b.cy, (d * .48).toInt(), 0xd9ffffff.toInt())
     }
     private fun header() {
         if (!root) {
@@ -280,7 +305,7 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
         if (v.position > 0) {
             progress(v, Box(im.x + 12, im.b - 7, im.w - 24, 4))
         }
-        val laterSaved = ui.shelf.later.any { it.id == v.id }
+        val laterSaved = v.id in laterIds
         val saveBox = Box(b.x + 10, b.y + 10, 48, 48)
         c.fill(saveBox, 24, if (laterSaved) 0xe6175c94.toInt() else 0xbf11151a.toInt())
         c.icon(Icon.SAVED, saveBox.cx, saveBox.cy, 24, 0xffffffff.toInt())
@@ -297,35 +322,37 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
     }
     private fun home() {
         beginList()
-        val v = ui.hero(p)
-        val hero = Box(40, 104, 1456, 168)
-        c.gradient(hero, 28, 0xffe8e2de.toInt(), 0xffd4c7c0.toInt(), true)
-        if (v != null) {
-            cover(v, hero, 28)
-            c.gradient(Box(40, 104, 980, 168), 28, 0xffeee9e5.toInt(), 0x00eee9e5, true)
-            c.gradient(Box(40, 104, 620, 168), 28, 0xffeee9e5.toInt(), 0x00eee9e5, true)
-            c.edge(hero, 28, 0x99ffffff.toInt(), 1.4f)
-            val eyebrow = (if (v.position > 0) "继续观看" else "为你精选") + "   ·   " + v.creator.ifEmpty { if (v.local) "本地片库" else "哔哩哔哩" }
-            line(eyebrow, 76, 146, 19, 640, 0xff4e4948.toInt())
-            line(v.label, 76, 192, 35, 860, 0xff262122.toInt(), true)
-            if (v.duration > 0) {
-                c.fill(Box(76, 218, 193, 6), 3, 0x2e473a35)
-                val ratio = (v.position.toDouble() / v.duration).coerceIn(0.0, 1.0)
-                val w = (193 * ratio).roundToInt()
-                if (w > 0) c.fill(Box(76, 218, w.coerceAtLeast(6), 6), 3, 0xff645750.toInt())
-                val ts = if (v.position > 0) duration(v.position) + " / " + duration(v.duration) else duration(v.duration)
-                line(ts, 284, 228, 19, 260, 0xff4e4948.toInt())
+        if (p.scrollY <= 290) {
+            val v = ui.hero(p)
+            val hero = Box(40, 104, 1456, 168)
+            c.gradient(hero, 28, 0xffe8e2de.toInt(), 0xffd4c7c0.toInt(), true)
+            if (v != null) {
+                cover(v, hero, 28)
+                c.gradient(Box(40, 104, 980, 168), 28, 0xffeee9e5.toInt(), 0x00eee9e5, true)
+                c.gradient(Box(40, 104, 620, 168), 28, 0xffeee9e5.toInt(), 0x00eee9e5, true)
+                c.edge(hero, 28, 0x99ffffff.toInt(), 1.4f)
+                val eyebrow = (if (v.position > 0) "继续观看" else "为你精选") + "   ·   " + v.creator.ifEmpty { if (v.local) "本地片库" else "哔哩哔哩" }
+                line(eyebrow, 76, 146, 19, 640, 0xff4e4948.toInt())
+                line(v.label, 76, 192, 35, 860, 0xff262122.toInt(), true)
+                if (v.duration > 0) {
+                    c.fill(Box(76, 218, 193, 6), 3, 0x2e473a35)
+                    val ratio = (v.position.toDouble() / v.duration).coerceIn(0.0, 1.0)
+                    val w = (193 * ratio).roundToInt()
+                    if (w > 0) c.fill(Box(76, 218, w.coerceAtLeast(6), 6), 3, 0xff645750.toInt())
+                    val ts = if (v.position > 0) duration(v.position) + " / " + duration(v.duration) else duration(v.duration)
+                    line(ts, 284, 228, 19, 260, 0xff4e4948.toInt())
+                }
+                val label = if (v.position > 0) "3D 续播" else "3D 播放"
+                button("hero:play", Box(1164, 158, 204, 64), label, Icon.PLAY, primary = true, size = 25, filled = true) { ui.play(v) }
+                val savedLater = v.id in laterIds
+                val laterB = Box(1392, 158, 64, 64)
+                c.fill(laterB, 32, if (savedLater) 0xffd8ecef.toInt() else 0xb8ffffff.toInt())
+                c.icon(Icon.SAVED, laterB.cx, laterB.cy, 28, if (savedLater) accent else ink)
+                hit("hero:later", laterB) { ui.mark(v, false) }
+            } else {
+                center(if (p.waiting) "正在准备推荐…" else "从本地视频开始", 620, 188, 30, 800, ink, true)
+                button("browse", Box(76, 210, 230, 52), "本地片库", Icon.LOCAL, size = 22, filled = true) { ui.go(LOCAL) }
             }
-            val label = if (v.position > 0) "3D 续播" else "3D 播放"
-            button("hero:play", Box(1164, 158, 204, 64), label, Icon.PLAY, primary = true, size = 25, filled = true) { ui.play(v) }
-            val savedLater = ui.shelf.later.any { it.id == v.id }
-            val laterB = Box(1392, 158, 64, 64)
-            c.fill(laterB, 32, if (savedLater) 0xffd8ecef.toInt() else 0xb8ffffff.toInt())
-            c.icon(Icon.SAVED, laterB.cx, laterB.cy, 28, if (savedLater) accent else ink)
-            hit("hero:later", laterB) { ui.mark(v, false) }
-        } else {
-            center(if (p.waiting) "正在准备推荐…" else "从本地视频开始", 620, 188, 30, 800, ink, true)
-            button("browse", Box(76, 210, 230, 52), "本地片库", Icon.LOCAL, size = 22, filled = true) { ui.go(LOCAL) }
         }
 
         val activeName = p.query.ifEmpty { "为你推荐" }
@@ -351,6 +378,7 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
         rows(cards, homeGridTop) { i, it ->
             card(it, i, Box(gridLeft + (i % 4) * 368, homeGridTop + (i / 4) * p.pitch, cardW, cardH), false)
         }
+        preloadVideos(cards, homeGridTop)
         endList(cards.size)
     }
     private fun placeholders(y: Int, n: Int) {
@@ -470,6 +498,7 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
                 rows(p.list, p.top) { i, it ->
                     card(it, i, Box(gridLeft + (i % 4) * 368, p.top + (i / 4) * p.pitch, cardW, cardH), i == 0)
                 }
+                preloadVideos(p.list, p.top)
                 endList(p.list.size)
             }
         }
@@ -519,6 +548,7 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
                 rows(list, p.top) { i, item ->
                     liveCard(item, i, Box(gridLeft + (i % 4) * 368, p.top + (i / 4) * p.pitch, cardW, cardH), i == 0, list)
                 }
+                preloadVideos(list, p.top)
                 endList(list.size)
             }
         }

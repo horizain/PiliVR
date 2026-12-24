@@ -275,12 +275,16 @@ class DanmakuEngine {
 
     @Synchronized
     fun loadSegment(segIndex: Int, items: List<DanmakuItem>) {
-        if (cursor < allItems.size) nextVodTimeMs = allItems[cursor].timeMs
-        else if (allItems.isNotEmpty()) nextVodTimeMs = Long.MAX_VALUE
+        val anchorMs = when {
+            cursor < allItems.size -> allItems[cursor].timeMs
+            lastStepMs != null -> lastStepMs!!
+            nextVodTimeMs != Long.MIN_VALUE -> nextVodTimeMs
+            else -> Long.MIN_VALUE
+        }
         segments[segIndex] = items.sortedBy { it.timeMs }
         allItems = segments.values.flatten().sortedBy { it.timeMs }
-        cursor = if (nextVodTimeMs == Long.MAX_VALUE) allItems.size
-            else allItems.indexOfFirst { it.timeMs >= nextVodTimeMs }.let { if (it < 0) allItems.size else it }
+        cursor = if (anchorMs == Long.MIN_VALUE) 0
+            else allItems.indexOfFirst { it.timeMs >= anchorMs }.let { if (it < 0) allItems.size else it }
     }
 
     @Synchronized

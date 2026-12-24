@@ -8,6 +8,7 @@ import android.graphics.Typeface;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.SystemClock;
+import android.util.Log;
 import android.view.Surface;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -22,6 +23,7 @@ import kotlin.Unit;
 public final class DanmakuOverlay {
     interface TimeSource { long nowMs(); }
 
+    private static final String TAG = "PiliDanmaku";
     private static final int WIDTH = 1280, HEIGHT = 720;
     private static final long FRAME_MS = 33L;
 
@@ -41,7 +43,7 @@ public final class DanmakuOverlay {
     private Surface surface;
     private volatile LiveDanmakuClient liveClient;
     private volatile DanmakuConfig config = new DanmakuConfig(true, 0.50f, 1.0f, 0.85f, 1.0f);
-    private volatile boolean playing, isLive, activeMedia, shutdown;
+    private volatile boolean playing, isLive, activeMedia, shutdown, loggedFirstDraw, loggedDrawErr;
     private volatile long activeCid;
     private Catalogue api;
 
@@ -103,6 +105,7 @@ public final class DanmakuOverlay {
 
     public void attachSurface(Surface surface) {
         synchronized (surfaceLock) { this.surface = surface; }
+        Log.i(TAG, "attachSurface valid=" + (surface != null && surface.isValid()));
         postClear();
         kick();
     }
@@ -124,9 +127,14 @@ public final class DanmakuOverlay {
     }
 
     public void openVod(Video item, Catalogue api) {
+        openVod(item, api, Math.max(0L, timeSource != null ? timeSource.nowMs() : 0L));
+    }
+
+    public void openVod(Video item, Catalogue api, long initialTimeMs) {
         stopLiveClient();
         int gen = generation.incrementAndGet();
         engine.reset();
+        loggedFirstDraw = false;
         synchronized (loadingSegments) {
             loadingSegments.clear();
             segmentRetryAt.clear();
@@ -135,12 +143,15 @@ public final class DanmakuOverlay {
         isLive = false;
         this.api = api;
         activeMedia = item != null && activeCid > 0L && api != null;
+        long startMs = Math.max(0L, initialTimeMs);
+        if (activeMedia && startMs > 0L) engine.seek(startMs);
+        Log.i(TAG, "openVod cid=" + activeCid + " startMs=" + startMs + " active=" + activeMedia
+            + " playing=" + playing + " enabled=" + config.getEnabled() + " surface=" + hasSurface());
         postClear();
         if (!activeMedia || gen != generation.get()) return;
-        ensureSegment(1);
-        long now = Math.max(0L, timeSource != null ? timeSource.nowMs() : 0L);
-        int seg = (int) (now / DanmakuEngine.SEGMENT_MS) + 1;
-        if (seg != 1) ensureSegment(seg);
+        int seg = (int) (startMs / DanmakuEngine.SEGMENT_MS) + 1;
+        ensureSegment(seg);
+        if (seg != 1) ensureSegment(1);
         kick();
     }
 
@@ -257,21 +268,30 @@ public final class DanmakuOverlay {
                         byte[] bytes = catalog.danmakuSegment(cid, seg);
                         if (bytes != null && bytes.length > 0)
                             items = DanmakuParser.INSTANCE.parseSegSo(bytes);
-                    } catch (Exception ignored) {}
+                    } catch (Exception ex) {
+                        Log.w(TAG, "seg.so failed cid=" + cid + " seg=" + seg + ": " + ex.getMessage());
+                    }
                     if ((items == null || items.isEmpty()) && seg == 1) {
                         try {
                             byte[] xml = catalog.danmakuListXml(cid);
                             if (xml != null && xml.length > 0)
                                 items = DanmakuParser.INSTANCE.parseListXml(xml);
-                        } catch (Exception ignored) {}
+                        } catch (Exception ex) {
+                            Log.w(TAG, "list.so failed cid=" + cid + ": " + ex.getMessage());
+                        }
                     }
                     if (gen == generation.get() && activeMedia && !isLive) {
                         if (items != null) {
+                            Log.i(TAG, "loaded cid=" + cid + " seg=" + seg + " items=" + items.size());
                             engine.loadSegment(seg, items);
                             ok = true;
+                            kick();
+                        } else {
+                            Log.w(TAG, "empty/failed cid=" + cid + " seg=" + seg);
                         }
                     } else ok = true;
-                } catch (Exception ignored) {
+                } catch (Exception ex) {
+                    Log.w(TAG, "ensureSegment unexpected cid=" + cid + " seg=" + seg, ex);
                 } finally {
                     synchronized (loadingSegments) {
                         loadingSegments.remove(seg);
@@ -307,6 +327,10 @@ public final class DanmakuOverlay {
                 if (c == null) return;
                 c.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR);
                 if (items != null) {
+                    if (!items.isEmpty() && !loggedFirstDraw) {
+                        loggedFirstDraw = true;
+                        Log.i(TAG, "first draw items=" + items.size() + " cid=" + activeCid);
+                    }
                     for (ActiveDanmaku ad : items) {
                         DanmakuItem dm = ad.getItem();
                         float px = ad.getFontPx();
@@ -319,10 +343,19 @@ public final class DanmakuOverlay {
                         c.drawText(dm.getText(), ad.getX(), ad.getY(), fillPaint);
                     }
                 }
-            } catch (Exception ignored) {
+            } catch (Exception ex) {
+                if (!loggedDrawErr) {
+                    loggedDrawErr = true;
+                    Log.e(TAG, "drawFrame failed", ex);
+                }
             } finally {
                 if (c != null) {
-                    try { s.unlockCanvasAndPost(c); } catch (Exception ignored) {}
+                    try { s.unlockCanvasAndPost(c); } catch (Exception ex) {
+                        if (!loggedDrawErr) {
+                            loggedDrawErr = true;
+                            Log.e(TAG, "unlockCanvasAndPost failed", ex);
+                        }
+                    }
                 }
             }
         }

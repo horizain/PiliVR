@@ -115,9 +115,9 @@ final class Playback {
             IVLCVout out=p.getVLCVout();
             out.setVideoSurface(surface,null);
             if(separate)out.setSubtitlesSurface(app.subtitleSurface,null);
-            int sw = clampSurfaceDim(width, 1920, 3840), sh = clampSurfaceDim(height, 1080, 2160);
-            app.updateSurfaceSize(sw, sh);
-            out.setWindowSize(sw, sh);
+            int[] sdim = fitSurfaceDims(width, height);
+            app.updateSurfaceSize(sdim[0], sdim[1]);
+            out.setWindowSize(sdim[0], sdim[1]);
             out.attachViews((vout,w,h,vw,vh,sn,sd)->{
                 if(player!=p||seq!=stream)return;
                 size(vw>0?vw:w,vh>0?vh:h,sn,sd);
@@ -192,15 +192,24 @@ final class Playback {
         IMedia.VideoTrack t=player.getCurrentVideoTrack();
         if(t!=null){
             app.trackRate(stream,t.frameRateDen>0?(float)t.frameRateNum/t.frameRateDen:0.f);
+            boolean rotated=t.orientation==IMedia.VideoTrack.Orientation.LeftTop
+                    ||t.orientation==IMedia.VideoTrack.Orientation.LeftBottom
+                    ||t.orientation==IMedia.VideoTrack.Orientation.RightTop
+                    ||t.orientation==IMedia.VideoTrack.Orientation.RightBottom;
+            int tw=rotated?t.height:t.width;
+            int th=rotated?t.width:t.height;
+            int tsn=rotated?t.sarDen:t.sarNum;
+            int tsd=rotated?t.sarNum:t.sarDen;
             boolean detected=false;
-            if(stereoOverride==STEREO_AUTO&&!fullSbs && looksLikeFullSbs(t.width,t.height)){
+            if(stereoOverride==STEREO_AUTO&&!fullSbs && looksLikeFullSbs(tw,th)){
                 fullSbs=true;detectedFullSbs=true;
                 detected=true;
                 app.stereoVideo(true);
                 app.stereoMode(resolvedStereoMode());
             }
-            if(t.height!=1088||detected)size(t.width,t.height,t.sarNum,t.sarDen);
+            if(th!=1088||detected)size(tw,th,tsn,tsd);
             Log.i(MainActivity.TAG,"TRACK stream="+stream+" video="+t.codec+" size="+t.width+"x"+t.height+
+                " orient="+t.orientation+" disp="+tw+"x"+th+
                 " fps="+t.frameRateNum+"/"+t.frameRateDen+" length="+player.getLength()+
                 " audio="+player.getAudioTrack()+" total="+player.getAudioTracksCount());
         }
@@ -216,16 +225,24 @@ final class Playback {
         float nextAspect=fullSbs?layout.aspect*.5f:layout.aspect;
         if(width==layout.width && height==layout.height && Math.abs(aspect-nextAspect)<.001f)return;
         width=layout.width;height=layout.height;aspect=nextAspect;
-        int sw = clampSurfaceDim(width, 1920, 3840), sh = clampSurfaceDim(height, 1080, 2160);
-        app.updateSurfaceSize(sw, sh);
-        if(player!=null) player.getVLCVout().setWindowSize(sw, sh);
+        int[] sdim = fitSurfaceDims(width, height);
+        app.updateSurfaceSize(sdim[0], sdim[1]);
+        if(player!=null) player.getVLCVout().setWindowSize(sdim[0], sdim[1]);
         app.stereoVideo(fullSbs);
         Log.i(MainActivity.TAG,"LAYOUT "+width+"x"+height+" aspect="+aspect);
         app.movie(stream,aspect,true);
         app.sourceSize(stream, width, height);
         app.repaint();
     }
-    private static int clampSurfaceDim(int v, int fallback, int max){ return v>=64?Math.min(v,max):fallback; }
+    private static int[] fitSurfaceDims(int w, int h){
+        if(w<64||h<64)return new int[]{1920,1080};
+        final int maxW=3840, maxH=2160;
+        if(w<=maxW&&h<=maxH)return new int[]{w,h};
+        float scale=Math.min((float)maxW/w,(float)maxH/h);
+        int sw=Math.max(64,Math.min(maxW,(Math.round(w*scale)+1)&~1));
+        int sh=Math.max(64,Math.min(maxH,(Math.round(h*scale)+1)&~1));
+        return new int[]{sw,sh};
+    }
     private static boolean looksLikeFullSbs(String key,Tracks tracks){
         if(key!=null&&hasFullSbsToken(key.toLowerCase(java.util.Locale.ROOT)))return true;
         return tracks!=null&&looksLikeFullSbs(tracks.getWidth(),tracks.getHeight());

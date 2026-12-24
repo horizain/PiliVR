@@ -1310,9 +1310,15 @@ void main(){
                 if(layer){
                     danmakuTexture.reset(ASurfaceTexture_fromSurfaceTexture(env,layer));
                     env->DeleteLocalRef(layer);
+                    LOGI("DANMAKU texture ready=%d input=%u",danmakuTexture!=nullptr,danmakuInput);
+                }else{
+                    LOGE("DANMAKU makeDanmakuTexture returned null");
                 }
             }else if(env->ExceptionCheck()){
+                LOGE("DANMAKU makeDanmakuTexture lookup exception");
                 env->ExceptionClear();
+            }else{
+                LOGE("DANMAKU makeDanmakuTexture method not found");
             }
         }
         env->CallVoidMethod(app.activity,app.ready);
@@ -1666,6 +1672,7 @@ void main(){
             glActiveTexture(GL_TEXTURE0);
             const int rc=ASurfaceTexture_updateTexImage(danmakuTexture.get());
             if(rc==0){
+                if(!hasDanmaku)LOGI("DANMAKU first frame serial=%llu",(unsigned long long)version);
                 lastDanmaku=version;
                 danmakuRetries=0;
                 hasDanmaku=true;

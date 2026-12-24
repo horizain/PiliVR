@@ -246,12 +246,17 @@ JNI_FN(panel)(JNIEnv* env,jobject self,jobject bitmap,jint kind,jintArray target
     }
     AndroidBitmapInfo info{};
     if(AndroidBitmap_getInfo(env,bitmap,&info)!=ANDROID_BITMAP_RESULT_SUCCESS){LOGI("PANEL reject bitmap info");return;}
-    if(!eyeSize(info.width)||int(info.height)!=panelPixels(info.width,kind)||info.format!=ANDROID_BITMAP_FORMAT_RGBA_8888){LOGI("PANEL reject kind=%d size=%ux%u expected=%d format=%d",kind,info.width,info.height,panelPixels(info.width,kind),info.format);return;}
+    const bool validWidth=eyeSize(info.width)||(isTallPanel(kind)&&int(info.width)==PW);
+    if(!validWidth||int(info.height)!=panelPixels(info.width,kind)||info.format!=ANDROID_BITMAP_FORMAT_RGBA_8888){LOGI("PANEL reject kind=%d size=%ux%u expected=%d format=%d",kind,info.width,info.height,panelPixels(info.width,kind),info.format);return;}
     void* ptr=nullptr;
     if(AndroidBitmap_lockPixels(env,bitmap,&ptr)!=ANDROID_BITMAP_RESULT_SUCCESS||!ptr)return;
     const size_t rowBytes=size_t(info.width)*4;
     if(size_t(info.stride)<rowBytes){AndroidBitmap_unlockPixels(env,bitmap);LOGI("PANEL reject stride");return;}
     std::vector<uint8_t> pixels;
+    {
+        std::lock_guard lock(app->uiMutex);
+        pixels.swap(app->uiStaging);
+    }
     std::vector<Target> nextTargets,nextLenses;
     bool ok=false;
     try{
@@ -264,7 +269,11 @@ JNI_FN(panel)(JNIEnv* env,jobject self,jobject bitmap,jint kind,jintArray target
         LOGE("PANEL alloc failed: %s",e.what());
     }
     AndroidBitmap_unlockPixels(env,bitmap);
-    if(!ok)return;
+    if(!ok){
+        std::lock_guard lock(app->uiMutex);
+        app->uiStaging.swap(pixels);
+        return;
+    }
     if(targets){
         try{
             jsize n=env->GetArrayLength(targets);
@@ -287,7 +296,8 @@ JNI_FN(panel)(JNIEnv* env,jobject self,jobject bitmap,jint kind,jintArray target
         }
     }
     std::lock_guard lock(app->uiMutex);
-    app->ui=std::move(pixels);
+    app->ui.swap(pixels);
+    app->uiStaging.swap(pixels);
     app->uiWidth=int(info.width);
     app->targets=std::move(nextTargets);
     app->lenses=std::move(nextLenses);

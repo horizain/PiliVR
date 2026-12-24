@@ -218,7 +218,7 @@ struct App {
     std::condition_variable cv;
     std::array<Frame,10> frames{};
     int latest=-1,reading=-1;
-    std::vector<uint8_t> ui;
+    std::vector<uint8_t> ui,uiStaging;
     int uiWidth=0;
     Screen screen;
     std::vector<Target> targets,lenses;

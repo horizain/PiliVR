@@ -145,11 +145,12 @@ class AndroidPortal(private val app:MainActivity): PortalHost {
     private var lastDirection=0L
     fun scroll(delta:Int){
         if(!app.browsing() || !ui.active)return
+        covers.noteScroll()
         scrollAmount=(scrollAmount+delta).coerceIn(-380,380)
         if(scrollFrame)return
         val p=ui.page
         scrollFrame=true
-        app.window.decorView.postOnAnimation {
+        app.ui.post {
             scrollFrame=false
             val n=scrollAmount
             scrollAmount=0

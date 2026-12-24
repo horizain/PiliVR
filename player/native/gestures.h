@@ -324,7 +324,7 @@ struct Gestures {
                     else{inertiaActive=false;scrollVel=0.f;}
                 }
             }
-            if(std::abs(carry)>=1.f && (millis(sent)>=45 || inertiaActive || (pending<0&&axis==0.f))){
+            if(std::abs(carry)>=1.f){
                 int delta=std::clamp(int(carry),-290,290);
                 send(inertiaEvent,delta,0);carry-=delta;sent=now;
             }

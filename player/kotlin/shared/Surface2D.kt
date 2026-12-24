@@ -19,6 +19,7 @@ interface Surface2D {
     fun text(s: String, x: Float, baseline: Float, size: Int, color: Int, bold: Boolean)
     fun measure(s: String, size: Int, bold: Boolean): Float
     fun photo(ref: String, b: Box, radius: Int): Boolean
+    fun preload(ref: String) {}
     fun code(link: String, b: Box)
     fun beginClip(b: Box, offsetY: Int = 0) { beginList(b.y, b.b, offsetY) }
     fun endClip() { endList() }

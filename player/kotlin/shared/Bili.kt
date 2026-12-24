@@ -152,9 +152,12 @@ class Bili(private val http: BiliHttp = BiliHttp()) : Catalogue {
         return LiveDanmuInfo(token, host, port, memberId)
     }
 
-    override fun danmakuSegment(cid: Long, segmentIndex: Int): ByteArray =
-        http.getBytes("/x/v2/dm/web/seg.so",
-            mapOf("type" to 1, "oid" to cid, "segment_index" to segmentIndex), true)
+    override fun danmakuSegment(cid: Long, segmentIndex: Int): ByteArray {
+        val params = mapOf("type" to 1, "oid" to cid, "segment_index" to segmentIndex)
+        val unsigned = runCatching { http.getBytes("/x/v2/dm/web/seg.so", params, false) }.getOrNull()
+        if (unsigned != null && unsigned.isNotEmpty()) return unsigned
+        return http.getBytes("/x/v2/dm/web/seg.so", params, true)
+    }
 
     override fun danmakuListXml(cid: Long): ByteArray =
         http.getBytes("/x/v1/dm/list.so", mapOf("oid" to cid), false)

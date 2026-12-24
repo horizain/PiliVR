@@ -390,7 +390,7 @@ public final class MainActivity extends Activity {
             SceneSnapshot snap=browser.snapshot();
             theaterLayout(snap.getMode()==AppMode.THEATER_DUAL,snap.getPlaylistVisible(),snap.getSettingsVisible(),snap.getDockVisible(),snap.getCoverFit());
         }else{
-            theaterLayout(false,false,false,false,true);
+            theaterLayout(false,false,false,false,false);
         }
     }
     private void syncAudioSync(){
@@ -401,28 +401,33 @@ public final class MainActivity extends Activity {
     private void syncDanmakuNative(){
         if(booted&&!dead&&browser!=null){
             boolean on=browser.danmakuEnabled()&&video!=null&&video.item!=null&&(!video.item.getLocal());
+            Log.i(TAG,"DANMAKU sync on="+on+" enabled="+browser.danmakuEnabled()+" hasItem="+(video!=null&&video.item!=null)
+                +" cid="+(video!=null&&video.item!=null?video.item.getCid():0L));
             danmakuMode(on);
             if(danmakuOverlay!=null)danmakuOverlay.setConfig(browser.danmakuConfig());
         }
     }
-    private void exitTheaterToHome(){
+    private void exitTheater(Route targetRoute){
         if(video!=null)video.save();
         if(browser!=null&&video!=null&&!video.isLive&&video.started)browser.reportCloudHistory(video.item,video.time());
+        if(danmakuOverlay!=null)danmakuOverlay.close();
         quickSettings=false;seekPreview=-1;playFocus=0;
         browser.getUi().closeTheater();
         activeVideo(false);
-        theaterLayout(false,false,false,false,true);
+        theaterLayout(false,false,false,false,false);
         menu=true;
         browser.open();
-        browser.getUi().go(Route.HOME);
+        if(targetRoute!=null)browser.getUi().go(targetRoute);
         sync();
         syncTheaterNative();
         repaint();
         reveal(4800);
     }
+    private void exitTheaterToHome(){
+        exitTheater(Route.HOME);
+    }
     private void exitTheaterToRoute(Route route){
-        exitTheaterToHome();
-        browser.getUi().go(route);
+        exitTheater(route);
     }
     private void hidePlayback(){
         quickSettings=false;playFocus=0;
@@ -886,12 +891,15 @@ public final class MainActivity extends Activity {
         failure="";note="";noteUntil=0;seekPreview=-1;
         calibration=menu=paused=ended=false;
         if(video!=null)video.setPlaybackRate(browser.playbackRate());
+        applyConfig();syncAudioSync();syncTheaterNative();sync();
         if(danmakuOverlay!=null){
+            long startPos=video!=null?video.startAt:Math.max(0L,ms);
             if(item.isLive())danmakuOverlay.openLive(item,browser.api());
-            else if(!item.getLocal()&&item.getCid()>0)danmakuOverlay.openVod(item,browser.api());
+            else if(!item.getLocal()&&item.getCid()>0)danmakuOverlay.openVod(item,browser.api(),startPos);
             else danmakuOverlay.close();
+            danmakuOverlay.setPlaying(allowed()&&!paused&&!ended);
         }
-        applyConfig();syncAudioSync();syncTheaterNative();sync();syncDanmakuNative();reveal(5200);
+        syncDanmakuNative();reveal(5200);
     }
     void ended(){
         if(browser!=null&&video!=null&&!video.isLive&&video.started)browser.reportCloudHistory(video.item,video.time());
@@ -1292,14 +1300,14 @@ public final class MainActivity extends Activity {
                 reveal(6500);
                 return;
             }
-            exitTheaterToHome();
+            exitTheater(null);
             return;
         }
         playFocus=0;
         if(!muted&&!menu){
             if(video!=null)video.save();
             activeVideo(false);
-            theaterLayout(false,false,false,false,true);
+            theaterLayout(false,false,false,false,false);
             menu=true;
             browser.open();
             sync();

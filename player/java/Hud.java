@@ -69,14 +69,14 @@ final class Hud {
         box(x-12,y,x-6,y+44,3,0x9affffff);
     }
     Bitmap draw(MainActivity a){
-        int width=a.display.eye;
         boolean browse=a.browsing();
-        int height=browse?width*7/8:width*5/12;
+        int width=browse?1536:a.display.eye;
+        int height=browse?1344:width*5/12;
         if(image==null||image.getWidth()!=width||image.getHeight()!=height){
             if(image!=null)image.recycle();
             image=Bitmap.createBitmap(width,height,Bitmap.Config.ARGB_8888);
             c=new Canvas(image);
-            c.scale(width/1536f,width/1536f);
+            if(width!=1536)c.scale(width/1536f,width/1536f);
         }
         used=0;browseTargets=null;
         c.drawColor(Color.TRANSPARENT,PorterDuff.Mode.CLEAR);

@@ -7,6 +7,8 @@ import android.graphics.Canvas
 import android.graphics.LinearGradient
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
 import android.graphics.RadialGradient
 import android.graphics.Path
 import android.graphics.RectF
@@ -21,28 +23,40 @@ import com.google.zxing.qrcode.QRCodeWriter
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 
-/** Decode only the covers of visible cards. All cache mutations and repaint callbacks run on main. */
+/** Decode visible and prefetched covers off main; all cache mutations and repaint callbacks run on main. */
 internal class Covers(val app: MainActivity) {
-    private val pool=Executors.newFixedThreadPool(3)
+    private val pool=Executors.newFixedThreadPool(6)
     private val localPool=Executors.newSingleThreadExecutor()
-    private val cache=object: LruCache<String,Bitmap>(28*1024*1024) {
+    private val cache=object: LruCache<String,Bitmap>(48*1024*1024) {
         override fun sizeOf(key:String,value:Bitmap)=value.allocationByteCount
     }
     private val jobs=mutableSetOf<String>()
     private val visible=java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val failures=mutableMapOf<String,Long>()
     private var redraw=false
+    private var lastScrollAt=0L
     @Volatile private var closed=false
 
     fun begin(){ visible.clear() }
     fun retry(){ failures.clear() }
+    fun noteScroll(){ lastScrollAt=SystemClock.uptimeMillis() }
+
+    fun preload(ref:String) {
+        if (ref.isEmpty() || ref == "demo" || ref.startsWith("content://")) return
+        if (cache.get(ref) != null) return
+        enqueue(ref, false)
+    }
 
     fun get(ref:String):Bitmap? {
         visible.add(ref)
         cache.get(ref)?.let { return it }
-        if(closed || ref in jobs || (failures[ref] ?: 0)>SystemClock.uptimeMillis()) return null
+        enqueue(ref, ref=="demo" || ref.startsWith("content://"))
+        return null
+    }
+
+    private fun enqueue(ref:String, file:Boolean) {
+        if(closed || ref in jobs || (failures[ref] ?: 0)>SystemClock.uptimeMillis()) return
         jobs.add(ref)
-        val file=ref=="demo" || ref.startsWith("content://")
         try {
             (if (file) localPool else pool).execute {
                 if(closed) return@execute
@@ -64,18 +78,18 @@ internal class Covers(val app: MainActivity) {
                         failures[ref]=SystemClock.uptimeMillis()+10_000
                     }
                     if(!redraw && ref in visible && (app.browsing() || app.theaterActive())) {
+                        val scrolling = SystemClock.uptimeMillis() - lastScrollAt < 100L
                         redraw=true
                         app.ui.postDelayed({
                             redraw=false
                             if(!closed && (app.browsing() || app.theaterActive()) && app.resumed) app.repaint()
-                        },75)
+                        }, if (scrolling) 100L else 35L)
                     }
                 }
             }
         } catch (_:RejectedExecutionException) {
             jobs.remove(ref)
         }
-        return null
     }
     private fun local(key:String):Bitmap? {
         val meta=MediaMetadataRetriever()
@@ -109,7 +123,7 @@ internal object CoverDecoder {
         var sample=1
         while(sample<64 && opts.outWidth/(sample*2)>=maxW && opts.outHeight/(sample*2)>=maxH) sample*=2
         opts.inSampleSize=sample
-        opts.inPreferredConfig=Bitmap.Config.ARGB_8888
+        opts.inPreferredConfig=Bitmap.Config.RGB_565
         return BitmapFactory.decodeByteArray(bytes,0,bytes.size,opts)
     }
 }
@@ -133,6 +147,10 @@ internal class AndroidSurface(private val covers:Covers):Surface2D {
     private var codeFor=""
     private var symbol:Bitmap?=null
     private var background:Bitmap?=null
+    private var lightBackground:Bitmap?=null
+    private var lightBgKey:String=""
+    private val copyPaint=Paint().apply { xfermode=PorterDuffXfermode(PorterDuff.Mode.SRC) }
+    private val coverShaders=java.util.WeakHashMap<Bitmap,BitmapShader>()
     // Negative record IDs carry glass geometry in the same commit as the
     // texture. They are stripped before OpenXR hit testing.
     private val lenses=ArrayList<Int>(30)
@@ -170,22 +188,30 @@ internal class AndroidSurface(private val covers:Covers):Surface2D {
     }
     override fun endClip(){canvas.restore();clipped=false}
     fun clearCode() { symbol=null;codeFor="" }
-    override fun backdrop(frame:Box) {
-        // Cache only the diffuse background. Text, controls and images always render at
-        // the selected display resolution, and the native cursor never needs a Canvas repaint.
-        // The browse layer is 1536x1344 logical units (7/8 ratio). Keep the cached
-        // backdrop at the same aspect; the active Canvas is already
-        // scaled to display pixels, so draw it in logical coordinates.
-        val dark=background ?: Bitmap.createBitmap(768,672,Bitmap.Config.ARGB_8888).also {
+    override fun backdropLight(frame:Box, edgeMode:EdgeMode, fadeStrength:Float) {
+        val key="${frame.x},${frame.y},${frame.w},${frame.h},${edgeMode.code},${(fadeStrength*100).toInt()}"
+        var cached=lightBackground
+        if (cached == null || lightBgKey != key) {
+            cached?.recycle()
+            cached=Bitmap.createBitmap(1536,1344,Bitmap.Config.ARGB_8888)
             val current=canvas
-            canvas=Canvas(it).apply{scale(.5f,.5f)}
+            canvas=Canvas(cached)
+            super.backdropLight(frame, edgeMode, fadeStrength)
+            canvas=current
+            lightBackground=cached
+            lightBgKey=key
+        }
+        canvas.drawBitmap(cached,0f,0f,copyPaint)
+    }
+    override fun backdrop(frame:Box) {
+        val dark=background ?: Bitmap.createBitmap(1536,1344,Bitmap.Config.ARGB_8888).also {
+            val current=canvas
+            canvas=Canvas(it)
             super.backdrop(frame)
             canvas=current
             background=it
         }
-        p.color=-1
-        box.set(0f,0f,1536f,1344f)
-        canvas.drawBitmap(dark,null,box,p)
+        canvas.drawBitmap(dark,0f,0f,null)
     }
     private fun rect(b:Box,r:Int) {
         box.set(b.x.toFloat(),b.y.toFloat(),b.r.toFloat(),b.b.toFloat())
@@ -246,11 +272,14 @@ internal class AndroidSurface(private val covers:Covers):Surface2D {
         val bmp=covers.get(ref) ?: return false
         return drawCover(bmp,b,radius)
     }
+    override fun preload(ref:String) {
+        covers.preload(ref)
+    }
     private fun drawCover(bmp:Bitmap,b:Box,radius:Int):Boolean {
         val scale=maxOf(b.w.toFloat()/bmp.width,b.h.toFloat()/bmp.height)
         mat.setScale(scale,scale)
         mat.postTranslate(b.x+(b.w-scale*bmp.width)/2,b.y+(b.h-scale*bmp.height)/2)
-        val shader=BitmapShader(bmp,Shader.TileMode.CLAMP,Shader.TileMode.CLAMP)
+        val shader=coverShaders.getOrPut(bmp) { BitmapShader(bmp,Shader.TileMode.CLAMP,Shader.TileMode.CLAMP) }
         shader.setLocalMatrix(mat)
         p.color=-1
         p.shader=shader
