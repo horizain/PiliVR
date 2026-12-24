@@ -493,7 +493,7 @@ struct Movie {
     SurfaceHandle danmakuTexture{nullptr,ASurfaceTexture_release};
     GLuint danmakuInput=0;
     uint64_t lastDanmaku=0;
-    int danmakuRetries=0;
+    int danmakuRetries=0,lastDanmakuRc=-999;
     bool hasDanmaku=false;
     float danmakuTransform[16]{};
     SurfaceHandle texture{nullptr,ASurfaceTexture_release};
@@ -1671,6 +1671,7 @@ void main(){
         if(version!=lastDanmaku||!hasDanmaku){
             glActiveTexture(GL_TEXTURE0);
             const int rc=ASurfaceTexture_updateTexImage(danmakuTexture.get());
+            lastDanmakuRc=rc;
             if(rc==0){
                 if(!hasDanmaku)LOGI("DANMAKU first frame serial=%llu",(unsigned long long)version);
                 lastDanmaku=version;
@@ -2097,11 +2098,11 @@ void main(){
                     LOGI("DEPTH rendered=%d view=%d source=%dx%d",strength!=0||inspect,inspect,pzip.w,pzip.h);
                 flushFps(interpolation);
                 if(millis(stats)>3000){
-                    LOGI("VIDEO stream=%d mode=%d level=%d frames=%d inferred=%d skipped=%d fps=%.2f avg=%.2f max=%.2f infer=%.2f ncnn=%.2f mot=%.2f dispHostMs=%.2f pts=%lld eye=%dx%d pbo=async misses=%d scale=%.2f waits=%d prefetched=%d trackFps=%.3f signalFps=%.2f graphMs=%.2f propagated=%d dm=%d/%d/%llu/%llu/%d",
+                    LOGI("VIDEO stream=%d mode=%d level=%d frames=%d inferred=%d skipped=%d fps=%.2f avg=%.2f max=%.2f infer=%.2f ncnn=%.2f mot=%.2f dispHostMs=%.2f pts=%lld eye=%dx%d pbo=async misses=%d scale=%.2f waits=%d prefetched=%d trackFps=%.3f signalFps=%.2f graphMs=%.2f propagated=%d dm=%d/%d/%llu/%llu/%d/%d/%d",
                         stream,mode,strength,frames,inferred,skips,1000*frames/millis(stats),work/frames,maxMs,
                         inferTotal/inferred,ncnnTotal/inferred,motionTotal/inferred,dispTotal/inferred,
                         (long long)ppts,W,videoHeight(W),pboMiss,pzip.sceneScale,pboWaits,prefetched,app.trackFps.load(),signalFps,graphMs,propagated,
-                        danmakuTexture!=nullptr?1:0,app.danmakuEnabled.load()?1:0,(unsigned long long)app.danmakuSerial.load(),(unsigned long long)lastDanmaku,hasDanmaku?1:0);
+                        danmakuTexture!=nullptr?1:0,app.danmakuEnabled.load()?1:0,(unsigned long long)app.danmakuSerial.load(),(unsigned long long)lastDanmaku,hasDanmaku?1:0,inspect,lastDanmakuRc);
                     stats=Clock::now();frames=inferred=skips=pboMiss=pboWaits=prefetched=0;propagated=0;
                     inferTotal=ncnnTotal=motionTotal=dispTotal=work=maxMs=0;
                 }

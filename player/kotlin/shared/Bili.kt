@@ -319,13 +319,25 @@ class Bili(private val http: BiliHttp = BiliHttp()) : Catalogue {
                 position = o.num("progress").coerceAtLeast(0),
                 aid = o.num("aid").takeIf { it > 0 } ?: o.num("id"))
         }
-        // Some responses use a nonstandard edge port as baseUrl and put the HTTPS
-        // CDN on 443 in backupUrl. Consider all alternatives belonging to THIS track.
+        private fun mediaRank(u: String): Int {
+            val uri = runCatching { java.net.URI(u) }.getOrNull() ?: return 3
+            val host = uri.host?.lowercase(java.util.Locale.ROOT).orEmpty()
+            val stdPort = uri.port == -1 || uri.port == 443
+            val isMcdn = host.contains("mcdn.") || host.contains("mountaintoys.") || host.contains("szbdyd.")
+            return when {
+                stdPort && !isMcdn && (host.endsWith(".bilivideo.com") || host.endsWith(".hdslb.com") || host.endsWith(".akamaized.net")) -> 0
+                stdPort && !isMcdn -> 1
+                !isMcdn -> 2
+                else -> 3
+            }
+        }
+        // Some responses use a nonstandard edge port or PCDN host as baseUrl and put the
+        // official HTTPS CDN on 443 in backupUrl. Prefer official 443 CDN, keep PCDN as fallback.
         private fun urls(item: JSONObject): List<String> {
             val values = item.optJSONArray("backupUrl") ?: item.optJSONArray("backup_url")
             val first = item.str("baseUrl").ifBlank { item.str("base_url") }.ifBlank { item.str("url") }
             return (listOf(first) + List(values?.length() ?: 0) { values!!.optString(it) })
-                .map(Web::media).filter(String::isNotEmpty).distinct()
+                .map(Web::media).filter(String::isNotEmpty).distinct().sortedBy(::mediaRank)
         }
         private fun url(item: JSONObject) = urls(item).firstOrNull().orEmpty()
         private fun backup(item: JSONObject) = urls(item).getOrNull(1).orEmpty()

@@ -39,10 +39,27 @@ object Web {
         if (uri.scheme != "https" || uri.userInfo != null || uri.port !in ports) return ""
         return if (domains.any { host == it || host.endsWith(".$it") }) url else ""
     }
+    private fun isPublicDomain(host: String): Boolean {
+        if (host.isEmpty() || '.' !in host || host.startsWith('.') || host.endsWith('.')) return false
+        if (host == "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".invalid")) return false
+        if (host.startsWith('[') || ':' in host) return false
+        if (host.all { it.isDigit() || it == '.' }) return false
+        return true
+    }
     fun poster(raw: String) = allowed(raw, listOf(-1, 443), "hdslb.com", "biliimg.com", "bilibili.com")
-    fun media(raw: String) = allowed(raw, listOf(-1, 443, 8443, 8080, 1935),
-        "bilivideo.com", "bilivideo.cn", "biliapi.net", "bilibili.com", "akamaized.net",
-        "hdslb.com", "mcdn.bilivideo.cn", "ov-gotcha05.bilivideo.com", "bilicdn1.com", "bilivideo.net")
+    fun media(raw: String): String {
+        val url = when {
+            raw.startsWith("//") -> "https:$raw"
+            raw.startsWith("http://") -> "https:" + raw.drop(5)
+            else -> raw
+        }
+        val uri = try { URI(url) } catch (_: Exception) { return "" }
+        val host = uri.host?.lowercase(Locale.ROOT) ?: return ""
+        val port = uri.port
+        if (uri.scheme != "https" || uri.userInfo != null) return ""
+        if (port != -1 && port !in 1..65535) return ""
+        return if (isPublicDomain(host)) url else ""
+    }
     // Only accept an HTTPS sign-in address returned by the official QR endpoint.
     // Today's web flow uses account.bilibili.com, older ones used passport.
     fun scan(raw: String): String {
