@@ -6,7 +6,7 @@ BENCH=Path(__file__).resolve().parent.parent/"bench"
 E4_DIR=Path(__file__).resolve().parent/"assets"/"qnn"/"e4"
 E4_HASHES={
     448:"b59f8c128a546f12ad5e969ed8207997bd7d53e83a3d2493a3b3a276dae9d0f0",
-    518:"74da88dde1e9a131c48303852b6dea7377bd37f3031c09e993200b823f2166d7",
+    518:"9e0c009c079aa5d45037379afbc2f857b7f7cd7795ca90226d56e5692c998670",
 }
 # Experimental 518 graphs retain the original graph name. Never substitute
 # them via e4_context() or relax validation of the default APK.
