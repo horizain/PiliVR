@@ -4,13 +4,13 @@
 struct ContourProbe {
     static constexpr int W=960,H=540;
     int mode=-1,slot=0;
-    GLuint texture=0,program=0,low=0,scratch=0,upper=0,surface=0,history[2]{};
+    GLuint texture=0,program=0,upper=0,surface=0,history[2]{};
     float* capture=nullptr;
     bool valid=false;
 
     ~ContourProbe(){
         if(mode<0) return;
-        const GLuint buffers[]={low,scratch,upper,surface,history[0],history[1]};
+        const GLuint buffers[]={upper,surface,history[0],history[1],0,0};
         glDeleteBuffers(6,buffers);
         glDeleteTextures(1,&texture);
         glDeleteProgram(program);
@@ -130,16 +130,10 @@ void main(){
     }
     void run(DisparityGpu& gpu,GLuint rgb,float shift,bool reset){
         const int w=gpu.allocW,h=gpu.allocH;
-        if(!low){
-            DisparityGpu::allocBuf(low,w*h*sizeof(float));
-            DisparityGpu::allocBuf(scratch,w*h*sizeof(float));
-        }
-        // Uniform values are retained from the immediately preceding run().
-        glUseProgram(gpu.pReliefRemap);
-        bind(0,gpu.bClean);bind(1,gpu.bUpper);bind(2,scratch);bind(3,low);
-        dispatch((w+7)/8,(h+7)/8);
+        // bBoxTmp holds the untouched remapped depth copied by pNarrowErode
+        // before pLipH overwrites bV.
         if(!mode){
-            read(low,w*h);
+            read(gpu.bBoxTmp,w*h);
             return;
         }
         glUseProgram(program);
@@ -148,7 +142,7 @@ void main(){
         glUniform1i(glGetUniformLocation(program,"movie"),0);
         glUniform1i(glGetUniformLocation(program,"mode"),mode);
         glUniform1i(glGetUniformLocation(program,"hasPrev"),valid&&!reset);
-        bind(0,low);bind(1,history[slot]);bind(2,history[1-slot]);
+        bind(0,gpu.bBoxTmp);bind(1,history[slot]);bind(2,history[1-slot]);
         bind(3,upper);bind(4,surface);
         dispatch((W+7)/8,(H+7)/8);
         valid=true;

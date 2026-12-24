@@ -45,6 +45,15 @@ static bool registered;
 enum Mode { Enabled, Missing, AllocError, FdError, RegisterError, ExecuteError,
             NoProfile, ProfileError, ProfileRejected, NoEvents, Fatal };
 static Mode mode;
+static bool mockPerfInfra, powerConfigCreated, powerConfigDestroyed;
+static int createPowerCalls, destroyPowerCalls, setPowerCalls;
+static QnnHtpPerfInfrastructure_PowerConfig_t lastPowerCfg;
+static QnnHtpDevice_Infrastructure_t htpInfra;
+static Qnn_Tensor_t* overrideIns;
+static Qnn_Tensor_t* overrideOuts;
+static QnnSystemContext_GraphInfo_t* overrideGraphs;
+static uint32_t overrideNumGraphs = 1;
+static bool overrideBinaryInfo;
 
 static void* allocate(int heap,uint32_t flags,int size){
     assert(heap==25 && flags==1 && size==int(pixels*(live?4:3)));
@@ -109,11 +118,30 @@ static void init(uint32_t w,uint32_t h,bool v2){
         g.graphInfoV1.numGraphInputs=g.graphInfoV1.numGraphOutputs=1;
         g.graphInfoV1.graphInputs=&in; g.graphInfoV1.graphOutputs=&out;
         static QnnSystemContext_BinaryInfo_t b{};
+        if(overrideBinaryInfo){
+            g.graphInfoV1.graphInputs=overrideIns; g.graphInfoV1.graphOutputs=overrideOuts;
+            b.contextBinaryInfoV1.numGraphs=overrideNumGraphs; b.contextBinaryInfoV1.graphs=overrideGraphs;
+        } else {
+            g.graphInfoV1.graphInputs=&in; g.graphInfoV1.graphOutputs=&out;
+            b.contextBinaryInfoV1.numGraphs=1; b.contextBinaryInfoV1.graphs=&g;
+        }
         b.version=QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_1;
-        b.contextBinaryInfoV1.numGraphs=1; b.contextBinaryInfoV1.graphs=&g;
         *info=&b; *size=sizeof(b);return 0;
     };
     auto& api=backend.QNN_INTERFACE_VER_NAME;
+    overrideIns=&in; overrideOuts=&out; overrideBinaryInfo=false;
+    overrideGraphs=nullptr; overrideNumGraphs=1;
+    {
+        static QnnSystemContext_GraphInfo_t g{};
+        g.version=QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_1;
+        g.graphInfoV1.graphName="e4";
+        g.graphInfoV1.numGraphInputs=g.graphInfoV1.numGraphOutputs=1;
+        overrideGraphs=&g;
+    }
+    api.deviceGetInfrastructure=[](const QnnDevice_Infrastructure_t* p)->Error{
+        if(!mockPerfInfra)return 1;
+        *const_cast<QnnDevice_Infrastructure_t*>(p)=reinterpret_cast<QnnDevice_Infrastructure_t>(&htpInfra);return 0;
+    };
     api.backendCreate=[](auto,auto,auto* p)->Error{*p=&assets;return 0;};
     api.contextCreateFromBinary=[](auto,auto,auto,auto,auto,auto* p,auto)->Error{*p=&assets;return 0;};
     api.graphRetrieve=[](auto,auto,auto* p)->Error{*p=&assets;return 0;};
@@ -214,6 +242,101 @@ int main(){
         assert(q.htpSample().npuMs>0);
     }
     assert(!registered && !live && !profiles);
+
+    QnnDepth::initAdspLibraryPath();
+    QnnDepth::initAdspLibraryPath();
+
+    // extractBinaryMeta must reject null or malformed graph/tensor metadata cleanly.
+    for(int bad=0;bad<6;++bad){
+        init(17,7,true);
+        static QnnSystemContext_GraphInfo_t savedG{};
+        savedG.version=QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_1;
+        savedG.graphInfoV1.graphName="e4";
+        savedG.graphInfoV1.graphInputs=&in; savedG.graphInfoV1.graphOutputs=&out;
+        savedG.graphInfoV1.numGraphInputs=savedG.graphInfoV1.numGraphOutputs=1;
+        overrideBinaryInfo=true;
+        overrideGraphs=&savedG;
+        overrideNumGraphs=1;
+        in.v2.type=QNN_TENSOR_TYPE_APP_WRITE; out.v2.type=QNN_TENSOR_TYPE_APP_READ;
+        in.v2.dimensions=rgbShape; in.v2.rank=4;
+        if(bad==0)overrideGraphs=nullptr;
+        if(bad==1)savedG.graphInfoV1.graphInputs=nullptr;
+        if(bad==2)savedG.graphInfoV1.graphOutputs=nullptr;
+        if(bad==3)in.v2.dimensions=nullptr;
+        if(bad==4)in.v2.type=QNN_TENSOR_TYPE_NATIVE;
+        if(bad==5)overrideNumGraphs=0;
+        QnnDepth q(&assets,17,7,"test","e4",false,true);
+        assert(!q.ok());
+        assert(!registered && !live && !profiles);
+    }
+    init(17,7,false);
+    in.v1.type=QNN_TENSOR_TYPE_APP_WRITE; out.v1.type=QNN_TENSOR_TYPE_APP_READ;
+    overrideBinaryInfo=true; overrideNumGraphs=1; overrideGraphs=nullptr;
+    { QnnDepth q(&assets,17,7,"test","e4",false,true); assert(!q.ok()); }
+    overrideBinaryInfo=false;
+
+    // Without perf infrastructure, setPowerMode is a safe no-op/failure and never crashes.
+    mockPerfInfra=false;
+    {
+        mode=Enabled;
+        QnnDepth q(&assets,17,7,"test","e4",false,true);
+        assert(q.ok() && !q.isHighPerf());
+        assert(q.setPowerMode(false));
+        assert(!q.isHighPerf());
+        assert(!q.setPowerMode(true));
+        assert(!q.isHighPerf());
+    }
+
+    // With mock HTP perf infrastructure, verify highPerf <-> powerSaver transitions and idempotency.
+    init(17,7,true);
+    mode=Enabled; mockPerfInfra=true;
+    createPowerCalls=destroyPowerCalls=setPowerCalls=0;
+    powerConfigCreated=powerConfigDestroyed=false;
+    std::memset(&htpInfra,0,sizeof(htpInfra));
+    htpInfra.infraType=QNN_HTP_DEVICE_INFRASTRUCTURE_TYPE_PERF;
+    auto& pf=htpInfra.perfInfra;
+    pf.createPowerConfigId=[](uint32_t,uint32_t,uint32_t* id)->Error{
+        ++createPowerCalls; powerConfigCreated=true; *id=77; return QNN_SUCCESS;
+    };
+    pf.destroyPowerConfigId=[](uint32_t id)->Error{
+        assert(id==77 && powerConfigCreated); ++destroyPowerCalls; powerConfigDestroyed=true; return QNN_SUCCESS;
+    };
+    pf.setPowerConfig=[](uint32_t id,const QnnHtpPerfInfrastructure_PowerConfig_t** cfgs)->Error{
+        assert(id==77 && cfgs && cfgs[0] && !cfgs[1]);
+        lastPowerCfg=*cfgs[0]; ++setPowerCalls; return QNN_SUCCESS;
+    };
+    {
+        QnnDepth q(&assets,17,7,"test","e4",false,true);
+        assert(q.ok() && q.isHighPerf());
+        assert(createPowerCalls==1 && setPowerCalls==1 && !powerConfigDestroyed);
+        auto& c=lastPowerCfg.dcvsV3Config;
+        assert(c.powerMode==QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_PERFORMANCE_MODE);
+        assert(c.dcvsEnable==0 && c.sleepLatency==40);
+        assert(c.busVoltageCornerMin==DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER &&
+               c.busVoltageCornerTarget==DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER &&
+               c.busVoltageCornerMax==DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER);
+
+        assert(q.setPowerMode(true) && setPowerCalls==1);
+
+        assert(q.setPowerMode(false) && !q.isHighPerf() && setPowerCalls==2);
+        assert(c.powerMode==QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_POWER_SAVER_MODE);
+        assert(c.dcvsEnable==1 && c.sleepLatency==2000);
+        assert(c.busVoltageCornerMin==DCVS_VOLTAGE_VCORNER_MIN_VOLTAGE_CORNER &&
+               c.busVoltageCornerTarget==DCVS_VOLTAGE_VCORNER_SVS &&
+               c.busVoltageCornerMax==DCVS_VOLTAGE_VCORNER_NOM);
+        assert(c.coreVoltageCornerMin==DCVS_VOLTAGE_VCORNER_MIN_VOLTAGE_CORNER &&
+               c.coreVoltageCornerTarget==DCVS_VOLTAGE_VCORNER_SVS &&
+               c.coreVoltageCornerMax==DCVS_VOLTAGE_VCORNER_NOM);
+
+        assert(q.setPowerMode(false) && setPowerCalls==2);
+        assert(q.setPowerMode(true) && q.isHighPerf() && setPowerCalls==3);
+        assert(c.powerMode==QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_PERFORMANCE_MODE && c.dcvsEnable==0);
+        assert(q.setPowerMode(true) && setPowerCalls==3);
+    }
+    assert(destroyPowerCalls==1 && powerConfigDestroyed);
+    mockPerfInfra=false;
+    assert(!registered && !live && !profiles);
+
     std::cout<<"23 mock driver cases passed\n";
     std::string a,b;
     int count=0;

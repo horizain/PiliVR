@@ -167,7 +167,7 @@ extern "C" int renderFrame(const uint8_t* rgb,const uint8_t* input,const float* 
         glBindTexture(GL_TEXTURE_2D,r.soft);
         glTexSubImage2D(GL_TEXTURE_2D,0,0,0,1920,1080,GL_RGBA,GL_UNSIGNED_BYTE,layer);
         const float transform[]={1,0,0,0,0,-1,0,0,0,0,1,0,0,1,0,1};
-        r.layers.overlay(r.soft,transform,r.W,r.H,r.W,r.H);
+        r.layers.overlay2D(r.soft,transform,r.W,r.H,r.W,r.H);
     }
     if(box||layer)glReadPixels(0,0,2*r.W,r.H,GL_RGBA,GL_UNSIGNED_BYTE,result);
     if(audit)r.pass(r.diagnostic,shift,conv,audit);
@@ -201,6 +201,141 @@ extern "C" int checkEyes() try {
             require(n>0&&std::abs(s/n-expected)<1.,"Eye order or displacement");
         }
     }
+    return 0;
+} catch(const std::exception& e){LOGE("%s",e.what());return -1;}
+
+extern "C" int checkOverlay2D() try {
+    const int W=64,H=64,LW=128,LH=128;
+    GLuint fbo=0,dst=makeTexture(2*W,H),layer=makeTexture(LW,LH);
+    glGenFramebuffers(1,&fbo);
+    attach(fbo,dst);
+    std::vector<uint8_t> px(LW*LH*4,0);
+    for(int y=56;y<72;y++)for(int x=56;x<72;x++){
+        uint8_t* p=&px[4*(y*LW+x)];
+        p[0]=255;p[1]=235;p[2]=30;p[3]=255;
+    }
+    glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,layer);
+    glTexSubImage2D(GL_TEXTURE_2D,0,0,0,LW,LH,GL_RGBA,GL_UNSIGNED_BYTE,px.data());
+    const float ident[]={1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
+    CaptionLayers layers;
+    auto centroid=[&](float disparityShift){
+        glBindFramebuffer(GL_FRAMEBUFFER,fbo);
+        glViewport(0,0,2*W,H);
+        glClearColor(0,0,0,0);glClear(GL_COLOR_BUFFER_BIT);
+        layers.overlay2D(layer,ident,W,H,W,H,disparityShift);
+        std::vector<uint8_t> out(4*2*W*H);
+        glReadPixels(0,0,2*W,H,GL_RGBA,GL_UNSIGNED_BYTE,out.data());
+        double sx[2]={0,0},n[2]={0,0};
+        for(int eye=0;eye<2;eye++)for(int y=0;y<H;y++)for(int x=0;x<W;x++){
+            const uint8_t a=out[4*(y*2*W+eye*W+x)+3];
+            if(a>128){sx[eye]+=x+.5;n[eye]+=1;}
+        }
+        require(n[0]>0&&n[1]>0,"overlay2D missing subtitle texels");
+        return std::array<double,2>{sx[0]/n[0],sx[1]/n[1]};
+    };
+    // Starting with blending disabled must leave it disabled.
+    glDisable(GL_BLEND);
+    const auto base=centroid(0.f);
+    require(!glIsEnabled(GL_BLEND),"overlay2D leaked GL_BLEND enable");
+    // Non-default blend state must survive intact.
+    glEnable(GL_BLEND);glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+    const auto shifted=centroid(.1f);
+    require(glIsEnabled(GL_BLEND)==GL_TRUE,"overlay2D clobbered GL_BLEND enable");
+    GLint sRGB=0,dRGB=0;
+    glGetIntegerv(GL_BLEND_SRC_RGB,&sRGB);glGetIntegerv(GL_BLEND_DST_RGB,&dRGB);
+    require(sRGB==GL_SRC_ALPHA&&dRGB==GL_ONE_MINUS_SRC_ALPHA,"overlay2D clobbered blend func");
+    glDisable(GL_BLEND);
+    // eye==0 uses -disparityShift and eye==1 uses +disparityShift in sampled UV.x:
+    // the left feature moves right by +0.1*w and the right feature left by -0.1*w on screen.
+    require(std::abs((shifted[0]-base[0])-0.1*W)<0.6,"overlay2D left eye shift wrong");
+    require(std::abs((shifted[1]-base[1])+0.1*W)<0.6,"overlay2D right eye shift wrong");
+    require(std::abs((shifted[0]+shifted[1])*.5-(base[0]+base[1])*.5)<0.3,"overlay2D lost stereo parity");
+    // Also verify protect() restores blend state with default arguments.
+    layers.protect(dst,CaptionBox{8,8,24,20},32,32,0.f,W,H,W,H);
+    require(!glIsEnabled(GL_BLEND),"protect leaked GL_BLEND");
+    glDeleteProgram(layers.hard);glDeleteProgram(layers.soft2d);
+    layers.hard=layers.soft2d=0;
+    glBindFramebuffer(GL_FRAMEBUFFER,0);
+    GLuint texs[2]={dst,layer};glDeleteTextures(2,texs);
+    glDeleteFramebuffers(1,&fbo);
+    glcheck("checkOverlay2D");
+    return 0;
+} catch(const std::exception& e){LOGE("%s",e.what());return -1;}
+
+extern "C" int checkStereoModes() try {
+    const int W=64,H=36;
+    GLuint fbo=0,dst=makeTexture(2*W,H),src=makeTexture(64,32),depth=makeTexture(16,16,GL_R16F);
+    glGenFramebuffers(1,&fbo);attach(fbo,dst);
+    std::vector<float> dep(16*16,.5f);
+    glActiveTexture(GL_TEXTURE1);glBindTexture(GL_TEXTURE_2D,depth);
+    glTexSubImage2D(GL_TEXTURE_2D,0,0,0,16,16,GL_RED,GL_FLOAT,dep.data());
+    const GLuint shader=program(stereo2dSrc);
+    auto draw=[&](int sbs,float off,int edge=-1,float fade=-1,bool setInv=false,bool setRect=true){
+        glBindFramebuffer(GL_FRAMEBUFFER,fbo);
+        glUseProgram(shader);
+        glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,src);
+        glActiveTexture(GL_TEXTURE1);glBindTexture(GL_TEXTURE_2D,depth);
+        glUniform1i(glGetUniformLocation(shader,"movie"),0);
+        glUniform1i(glGetUniformLocation(shader,"depthMap"),1);
+        glUniform1f(glGetUniformLocation(shader,"offset"),off);
+        glUniform1f(glGetUniformLocation(shader,"convBase"),.06f);
+        glUniform1i(glGetUniformLocation(shader,"sbs"),sbs);
+        if(setRect)glUniform4f(glGetUniformLocation(shader,"sourceRect"),0,0,1,1);
+        if(setInv)glUniform2f(glGetUniformLocation(shader,"invMovieSize"),1.f/64,1.f/32);
+        if(edge>=0){
+            glUniform1i(glGetUniformLocation(shader,"edgeMode"),edge);
+            glUniform1f(glGetUniformLocation(shader,"fadeStrength"),fade>0?fade:.16f);
+        }
+        for(int eye=0;eye<2;eye++){
+            glViewport(eye*W,0,W,H);
+            glUniform1i(glGetUniformLocation(shader,"eye"),eye);
+            glUniform2f(glGetUniformLocation(shader,"eyeOrigin"),float(eye*W),0.f);
+            glDrawArrays(GL_TRIANGLES,0,3);
+        }
+        std::vector<uint8_t> out(4*2*W*H);
+        glReadPixels(0,0,2*W,H,GL_RGBA,GL_UNSIGNED_BYTE,out.data());
+        return out;
+    };
+    auto upload=[&](int mode){ // 0: L|R, 1: top=L bottom=R, 2: solid white
+        std::vector<uint8_t> p(64*32*4,255);
+        for(int y=0;y<32;y++)for(int x=0;x<64;x++){
+            uint8_t* q=&p[4*(y*64+x)];
+            if(mode==0){q[0]=x<32?200:40;q[1]=x<32?40:200;q[2]=40;}
+            else if(mode==1){q[0]=y<16?200:40;q[1]=y<16?40:200;q[2]=40;}
+            else {q[0]=200;q[1]=180;q[2]=160;}
+        }
+        glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,src);
+        glTexSubImage2D(GL_TEXTURE_2D,0,0,0,64,32,GL_RGBA,GL_UNSIGNED_BYTE,p.data());
+    };
+    auto at=[&](const std::vector<uint8_t>& b,int x,int y){
+        return std::array<int,4>{b[4*(y*2*W+x)],b[4*(y*2*W+x)+1],b[4*(y*2*W+x)+2],b[4*(y*2*W+x)+3]};
+    };
+    upload(0);
+    const auto fallback=draw(0,.03f),explicitU=draw(0,.03f,0,.16f,true);
+    require(fallback==explicitU,"stereo2d unset-uniform fallback changed pixels");
+    for(int mode:{1,2}){
+        const auto out=draw(mode,0.f);
+        const auto l=at(out,W/2,H/2),r=at(out,W+W/2,H/2);
+        require(l[0]>180&&l[1]<80&&r[1]>180&&r[0]<80,"SBS L|R eye assignment wrong");
+    }
+    upload(1);
+    const auto ou=draw(3,0.f);
+    require(at(ou,W/2,3*H/4)[0]>180&&at(ou,W/2,H/4)[0]>180,"Over-Under L must sample top");
+    require(at(ou,W+W/2,3*H/4)[1]>180&&at(ou,W+W/2,H/4)[1]>180,"Over-Under R must sample bottom");
+    upload(2);
+    const auto plain=draw(0,0.f,0,.16f,true),faded=draw(0,0.f,1,.16f,true);
+    for(int eye=0;eye<2;eye++){
+        const auto pc=at(plain,eye*W+W/2,H/2),fc=at(faded,eye*W+W/2,H/2);
+        require(pc[3]==255&&fc[3]==255&&fc[0]==200,"edgeMode fade changed opaque center");
+        const auto ec=at(faded,eye*W,0);
+        require(ec[3]<64&&ec[0]<=ec[3]+1,"edgeMode border must fade premultiplied alpha");
+        const auto oc=at(faded,eye*W+W-1,H-1);
+        require(std::abs(ec[3]-oc[3])<=1,"edgeMode fade not symmetric");
+    }
+    glDeleteProgram(shader);
+    glDeleteFramebuffers(1,&fbo);
+    GLuint texs[3]={dst,src,depth};glDeleteTextures(3,texs);
+    glcheck("checkStereoModes");
     return 0;
 } catch(const std::exception& e){LOGE("%s",e.what());return -1;}
 

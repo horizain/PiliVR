@@ -193,6 +193,8 @@ public:
             subPrevY_.clear();
             subPrevCb_.clear();
             subPrevCr_.clear();
+            subSlots_.clear();
+            subRectX0_ = subRectY0_ = subRectX1_ = subRectY1_ = -1;
             history_ = false;
             subHistory_ = false;
             hasChroma_ = false;
@@ -218,17 +220,20 @@ public:
         subPrevY_.assign(subN, 0.f);
         subPrevCb_.assign(subN, 0.f);
         subPrevCr_.assign(subN, 0.f);
+        subSlots_.assign(subN, 0);
 
         history_ = false;
         subHistory_ = false;
         hasChroma_ = false;
         lastScale_ = 1.f;
         lastShift_ = 0.f;
+        subRectX0_ = subRectY0_ = subRectX1_ = subRectY1_ = -1;
     }
 
     void reset() {
         history_ = false;
         subHistory_ = false;
+        subRectX0_ = subRectY0_ = subRectX1_ = subRectY1_ = -1;
         hasChroma_ = false;
         lastScale_ = 1.f;
         lastShift_ = 0.f;
@@ -242,7 +247,8 @@ public:
     // Ultra-fast (<0.05 ms) subsampled parameter estimator for GPU compute mode.
     // Touches only ~1,600 pixels (L1-resident) to compute sceneCut, expShift,
     // globalMotion/panScale, and 2-iter Huber-IRLS affine alignment for `DisparityGpu`.
-    TemporalFrameParams estimateParamsRGBA(const float* rawDepth, const uint8_t* rgba, bool externalCut = false) {
+    TemporalFrameParams estimateParamsRGBA(const float* rawDepth, const uint8_t* rgba, bool externalCut = false,
+                                           int activeX0 = 0, int activeY0 = 0, int activeX1 = 0, int activeY1 = 0) {
         TemporalFrameParams out;
         out.enabled = true;
         out.cfg = cfg_;
@@ -251,72 +257,88 @@ public:
             return out;
         }
 
+        int ax0 = 0, ay0 = 0, ax1 = w_, ay1 = h_;
+        resolveActiveRect(activeX0, activeY0, activeX1, activeY1, ax0, ay0, ax1, ay1);
         const size_t subN = static_cast<size_t>(subW_) * static_cast<size_t>(subH_);
         constexpr float kInv255 = 1.f / 255.f;
 
-        if (!subHistory_) {
-            size_t idx = 0;
-            for (int y = 0; y < h_; y += subStep_) {
+        const int ax0a = ((ax0 + subStep_ - 1) / subStep_) * subStep_;
+        const int ay0a = ((ay0 + subStep_ - 1) / subStep_) * subStep_;
+        const int gx0 = std::min(ax0a / subStep_, (w_ - 1) / subStep_);
+        const int gy0 = std::min(ay0a / subStep_, (h_ - 1) / subStep_);
+        const int gx1 = std::max(gx0 + 1, std::min((ax1 + subStep_ - 1) / subStep_, subW_));
+        const int gy1 = std::max(gy0 + 1, std::min((ay1 + subStep_ - 1) / subStep_, subH_));
+
+        const int rectDelta = subHistory_ ? std::max({std::abs(ax0 - subRectX0_), std::abs(ay0 - subRectY0_),
+                                                      std::abs(ax1 - subRectX1_), std::abs(ay1 - subRectY1_)}) : 0;
+        if (!subHistory_ || rectDelta > 4 * subStep_) {
+            for (int sy = 0; sy < subH_; ++sy) {
+                const int y = sy * subStep_;
                 const size_t row = static_cast<size_t>(y) * static_cast<size_t>(w_);
-                for (int x = 0; x < w_; x += subStep_) {
+                for (int sx = 0; sx < subW_; ++sx) {
+                    const int x = sx * subStep_;
                     const size_t i = row + static_cast<size_t>(x);
+                    const size_t slot = static_cast<size_t>(sy) * static_cast<size_t>(subW_) + static_cast<size_t>(sx);
                     const uint8_t* p = rgba + i * 4;
                     const float r = static_cast<float>(p[0]) * kInv255;
                     const float g = static_cast<float>(p[1]) * kInv255;
                     const float b = static_cast<float>(p[2]) * kInv255;
                     const float ly = 0.2126f * r + 0.7152f * g + 0.0722f * b;
-                    subPrevDepth_[idx] = std::clamp(rawDepth[i], 0.f, 1.f);
-                    subPrevY_[idx] = ly;
-                    subPrevCb_[idx] = b - ly;
-                    subPrevCr_[idx] = r - ly;
-                    ++idx;
+                    subPrevDepth_[slot] = std::isfinite(rawDepth[i]) ? std::clamp(rawDepth[i], 0.f, 1.f) : 0.5f;
+                    subPrevY_[slot] = ly;
+                    subPrevCb_[slot] = b - ly;
+                    subPrevCr_[slot] = r - ly;
                 }
             }
             subHistory_ = true;
+            subRectX0_ = ax0; subRectY0_ = ay0; subRectX1_ = ax1; subRectY1_ = ay1;
             out.reset = true;
             out.sceneCut = false;
             return out;
         }
 
-        // Subsampled current RGB -> Y/Cb/Cr and mean exposure shift.
         if (subCurY_.size() != subN) {
             subCurY_.resize(subN);
             subPhotoDiff_.resize(subN);
             subCurD_.resize(subN);
+            subSlots_.assign(subN, 0);
         }
         double sumCurY = 0.0, sumPrevY = 0.0;
         size_t idx = 0;
-        for (int y = 0; y < h_; y += subStep_) {
+        for (int sy = gy0; sy < gy1; ++sy) {
+            const int y = sy * subStep_;
             const size_t row = static_cast<size_t>(y) * static_cast<size_t>(w_);
-            for (int x = 0; x < w_; x += subStep_) {
+            const int slotY = sy * subW_;
+            for (int sx = gx0; sx < gx1; ++sx) {
+                const int x = sx * subStep_;
                 const size_t i = row + static_cast<size_t>(x);
+                const int s = slotY + sx;
                 const uint8_t* p = rgba + i * 4;
                 const float r = static_cast<float>(p[0]) * kInv255;
                 const float g = static_cast<float>(p[1]) * kInv255;
                 const float b = static_cast<float>(p[2]) * kInv255;
                 const float ly = 0.2126f * r + 0.7152f * g + 0.0722f * b;
                 subCurY_[idx] = ly;
-                // Chroma needs no exposure correction. Save its difference
-                // once, then advance history before the two alignment passes.
+                subSlots_[idx] = s;
                 const float cb = b - ly, cr = r - ly;
                 subPhotoDiff_[idx] = cfg_.chromaWeight * std::max(
-                    std::abs(cb - subPrevCb_[idx]), std::abs(cr - subPrevCr_[idx]));
-                subPrevCb_[idx] = cb;
-                subPrevCr_[idx] = cr;
+                    std::abs(cb - subPrevCb_[s]), std::abs(cr - subPrevCr_[s]));
                 subCurD_[idx] = std::isfinite(rawDepth[i]) ? std::clamp(rawDepth[i], 0.f, 1.f) : 0.5f;
                 sumCurY += ly;
-                sumPrevY += subPrevY_[idx];
+                sumPrevY += subPrevY_[s];
                 ++idx;
             }
         }
         const float expShift = (idx > 0) ? static_cast<float>((sumCurY - sumPrevY) / static_cast<double>(idx)) : 0.f;
         out.expShift = expShift;
+        const float prevMeanY = (idx > 0) ? static_cast<float>(sumPrevY / static_cast<double>(idx)) : 0.f;
+        const float curMeanY = (idx > 0) ? static_cast<float>(sumCurY / static_cast<double>(idx)) : 0.f;
 
         double sumCenteredAbsDP = 0.0;
         int cutChanged = 0;
         int motChanged = 0;
         for (size_t k = 0; k < idx; ++k) {
-            const float ady = std::abs((subCurY_[k] - subPrevY_[k]) - expShift);
+            const float ady = std::abs((subCurY_[k] - subPrevY_[subSlots_[k]]) - expShift);
             const float pd = std::max(ady, subPhotoDiff_[k]);
             subPhotoDiff_[k] = pd;
             sumCenteredAbsDP += pd;
@@ -330,17 +352,34 @@ public:
         out.panScale = computePanScale(globalMot);
 
         const bool lumCut = (centeredMean > cfg_.cutMeanAbsLuma) && (centeredFrac > cfg_.cutChangedFrac);
-        const bool sceneCut = externalCut || lumCut;
+        const bool hardLumaCut = (prevMeanY > 0.14f && curMeanY < 0.035f) ||
+                                 (curMeanY - prevMeanY > 0.45f && curMeanY > 0.85f);
+        const bool sceneCut = externalCut || lumCut || hardLumaCut;
         out.sceneCut = sceneCut;
         out.reset = sceneCut;
 
-        subPrevY_.swap(subCurY_);
         if (sceneCut) {
-            subPrevDepth_.swap(subCurD_);
+            for (int sy = 0; sy < subH_; ++sy) {
+                const int y = sy * subStep_;
+                for (int sx = 0; sx < subW_; ++sx) {
+                    const size_t i = static_cast<size_t>(y) * static_cast<size_t>(w_) + static_cast<size_t>(sx * subStep_);
+                    const size_t slot = static_cast<size_t>(sy) * static_cast<size_t>(subW_) + static_cast<size_t>(sx);
+                    const uint8_t* p = rgba + i * 4;
+                    const float r = static_cast<float>(p[0]) * kInv255;
+                    const float g = static_cast<float>(p[1]) * kInv255;
+                    const float b = static_cast<float>(p[2]) * kInv255;
+                    const float ly = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                    subPrevDepth_[slot] = std::isfinite(rawDepth[i]) ? std::clamp(rawDepth[i], 0.f, 1.f) : 0.5f;
+                    subPrevY_[slot] = ly;
+                    subPrevCb_[slot] = b - ly;
+                    subPrevCr_[slot] = r - ly;
+                }
+            }
+            subRectX0_ = ax0; subRectY0_ = ay0; subRectX1_ = ax1; subRectY1_ = ay1;
             return out;
         }
 
-        // 2-iteration Huber-IRLS affine alignment on static subsampled points.
+        // 2-iteration Huber-IRLS affine alignment on static subsampled active points.
         float a = 1.f, b = 0.f;
         if (cfg_.enableAffineAlign && idx >= 32) {
             float curA = 1.f, curB = 0.f;
@@ -352,7 +391,7 @@ public:
                     if (subPhotoDiff_[k] > cfg_.alignLumaTol) continue;
                     ++totalStatic;
                     const float dCur = subCurD_[k];
-                    const float dPrev = subPrevDepth_[k];
+                    const float dPrev = subPrevDepth_[subSlots_[k]];
                     float w = 1.f;
                     if (iter > 0) {
                         const float r = std::abs(curA * dCur + curB - dPrev);
@@ -390,27 +429,44 @@ public:
         out.affineScale = a;
         out.affineShift = b;
 
-        // Track subsampled history with lightweight photometric EMA so next frame's
-        // IRLS stays anchored without any GPU->CPU readback.
         const float invRange = 1.f / std::max(1e-4f, cfg_.lumaMotionTol - cfg_.lumaStaticTol);
-        for (size_t k = 0; k < idx; ++k) {
-            const float pd = subPhotoDiff_[k];
-            const float tMot = std::clamp((pd - cfg_.lumaStaticTol) * invRange, 0.f, 1.f);
-            const float photoConf = 1.f - tMot * tMot * (3.f - 2.f * tMot);
-            const float dAligned = std::clamp(a * subCurD_[k] + b, 0.f, 1.f);
-            const float keep = cfg_.baseKeep * photoConf * out.panScale;
-            subPrevDepth_[k] = std::clamp(subPrevDepth_[k] + (1.f - keep) * (dAligned - subPrevDepth_[k]), 0.f, 1.f);
+        for (int sy = 0; sy < subH_; ++sy) {
+            const int y = sy * subStep_;
+            for (int sx = 0; sx < subW_; ++sx) {
+                const size_t i = static_cast<size_t>(y) * static_cast<size_t>(w_) + static_cast<size_t>(sx * subStep_);
+                const size_t s = static_cast<size_t>(sy) * static_cast<size_t>(subW_) + static_cast<size_t>(sx);
+                const uint8_t* p = rgba + i * 4;
+                const float r = static_cast<float>(p[0]) * kInv255;
+                const float g = static_cast<float>(p[1]) * kInv255;
+                const float b = static_cast<float>(p[2]) * kInv255;
+                const float ly = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                const float cb = b - ly, cr = r - ly;
+                const float ady = std::abs((ly - subPrevY_[s]) - expShift);
+                const float dc = cfg_.chromaWeight * std::max(std::abs(cb - subPrevCb_[s]), std::abs(cr - subPrevCr_[s]));
+                const float pd = std::max(ady, dc);
+                const float tMot = std::clamp((pd - cfg_.lumaStaticTol) * invRange, 0.f, 1.f);
+                const float photoConf = 1.f - tMot * tMot * (3.f - 2.f * tMot);
+                const float dTarget = std::isfinite(rawDepth[i]) ? std::clamp(rawDepth[i], 0.f, 1.f) : 0.5f;
+                const float keep = cfg_.baseKeep * photoConf * out.panScale;
+                const float prevD = std::isfinite(subPrevDepth_[s]) ? subPrevDepth_[s] : dTarget;
+                subPrevDepth_[s] = std::clamp(prevD + (1.f - keep) * (dTarget - prevD), 0.f, 1.f);
+                subPrevY_[s] = ly;
+                subPrevCb_[s] = cb;
+                subPrevCr_[s] = cr;
+            }
         }
+        subRectX0_ = ax0; subRectY0_ = ay0; subRectX1_ = ax1; subRectY1_ = ay1;
         return out;
     }
 
     // Luma-only entry point (backward compatible with unit tests & grayscale pipelines).
     TemporalDepthStats process(float* depth, const float* luma, bool externalCut = false) {
-        return processImpl(depth, luma, nullptr, nullptr, externalCut);
+        return processImpl(depth, luma, nullptr, nullptr, externalCut, 0, 0, 0, 0);
     }
 
     // Full RGBA CPU entry point (used for host verification and non-GLES-3.1 fallback).
-    TemporalDepthStats processRGBA(float* depth, const uint8_t* rgba, bool externalCut = false) {
+    TemporalDepthStats processRGBA(float* depth, const uint8_t* rgba, bool externalCut = false,
+                                   int activeX0 = 0, int activeY0 = 0, int activeX1 = 0, int activeY1 = 0) {
         if (!depth || !rgba || w_ <= 0 || h_ <= 0) return {};
         const size_t n = static_cast<size_t>(w_) * static_cast<size_t>(h_);
         constexpr float kInv255 = 1.f / 255.f;
@@ -424,7 +480,8 @@ public:
             curCrScratch_[i] = r - y;
             curCbScratch_[i] = b - y;
         }
-        return processImpl(depth, curLumaScratch_.data(), curCbScratch_.data(), curCrScratch_.data(), externalCut);
+        return processImpl(depth, curLumaScratch_.data(), curCbScratch_.data(), curCrScratch_.data(), externalCut,
+                           activeX0, activeY0, activeX1, activeY1);
     }
 
 private:
@@ -436,11 +493,24 @@ private:
         return 1.f - cfg_.panMaxSoften * s;
     }
 
+    void resolveActiveRect(int activeX0, int activeY0, int activeX1, int activeY1,
+                           int& ax0, int& ay0, int& ax1, int& ay1) const {
+        ax0 = std::clamp(activeX0, 0, std::max(0, w_ - 1));
+        ay0 = std::clamp(activeY0, 0, std::max(0, h_ - 1));
+        ax1 = (activeX1 <= 0 || activeX1 > w_) ? w_ : activeX1;
+        ay1 = (activeY1 <= 0 || activeY1 > h_) ? h_ : activeY1;
+        if (ax1 <= ax0) { ax0 = 0; ax1 = w_; }
+        if (ay1 <= ay0) { ay0 = 0; ay1 = h_; }
+    }
+
     TemporalDepthStats processImpl(
-        float* depth, const float* luma, const float* cb, const float* cr, bool externalCut) {
+        float* depth, const float* luma, const float* cb, const float* cr, bool externalCut,
+        int activeX0, int activeY0, int activeX1, int activeY1) {
         TemporalDepthStats stats;
         if (!depth || !luma || w_ <= 0 || h_ <= 0) return stats;
         const size_t n = static_cast<size_t>(w_) * static_cast<size_t>(h_);
+        int ax0 = 0, ay0 = 0, ax1 = w_, ay1 = h_;
+        resolveActiveRect(activeX0, activeY0, activeX1, activeY1, ax0, ay0, ax1, ay1);
         const bool useChroma = (cb != nullptr && cr != nullptr);
 
         if (!history_) {
@@ -448,10 +518,10 @@ private:
                 const float d = std::isfinite(depth[i]) ? std::clamp(depth[i], 0.f, 1.f) : 0.5f;
                 depth[i] = d;
                 prevDepth_[i] = d;
-                prevLuma_[i] = luma[i];
+                prevLuma_[i] = std::isfinite(luma[i]) ? luma[i] : 0.f;
                 if (useChroma) {
-                    prevCb_[i] = cb[i];
-                    prevCr_[i] = cr[i];
+                    prevCb_[i] = std::isfinite(cb[i]) ? cb[i] : 0.f;
+                    prevCr_[i] = std::isfinite(cr[i]) ? cr[i] : 0.f;
                 }
                 persistSign_[i] = 0.f;
             }
@@ -466,19 +536,20 @@ private:
         const bool chromaReady = useChroma && hasChroma_;
 
         // Stage 1: Scene-cut, exposure shift, and global camera-pan estimation via subsampling.
+        const size_t activeN = static_cast<size_t>(ax1 - ax0) * static_cast<size_t>(ay1 - ay0);
         const int step = std::max(
-            1, static_cast<int>(std::sqrt(static_cast<double>(n) / std::max(256, cfg_.alignMaxSamples))));
+            1, static_cast<int>(std::sqrt(static_cast<double>(activeN) / std::max(256, cfg_.alignMaxSamples))));
         double sumCurY = 0.0, sumPrevY = 0.0;
         int sampleCount = 0;
         int changedCount = 0;
         double sumAbsDY = 0.0;
 
-        for (int y = 0; y < h_; y += step) {
+        for (int y = ay0; y < ay1; y += step) {
             const size_t row = static_cast<size_t>(y) * static_cast<size_t>(w_);
-            for (int x = 0; x < w_; x += step) {
+            for (int x = ax0; x < ax1; x += step) {
                 const size_t i = row + static_cast<size_t>(x);
-                const float cy = luma[i];
                 const float py = prevLuma_[i];
+                const float cy = std::isfinite(luma[i]) ? luma[i] : py;
                 const float ady = std::abs(cy - py);
                 sumCurY += cy;
                 sumPrevY += py;
@@ -497,11 +568,12 @@ private:
         double sumCenteredAbsDP = 0.0;
         int centeredChanged = 0;
         int motChanged = 0;
-        for (int y = 0; y < h_; y += step) {
+        for (int y = ay0; y < ay1; y += step) {
             const size_t row = static_cast<size_t>(y) * static_cast<size_t>(w_);
-            for (int x = 0; x < w_; x += step) {
+            for (int x = ax0; x < ax1; x += step) {
                 const size_t i = row + static_cast<size_t>(x);
-                float pd = std::abs((luma[i] - prevLuma_[i]) - expShift);
+                const float cy = std::isfinite(luma[i]) ? luma[i] : prevLuma_[i];
+                        float pd = std::abs((cy - prevLuma_[i]) - expShift);
                 if (chromaReady) {
                     const float dc = std::max(std::abs(cb[i] - prevCb_[i]), std::abs(cr[i] - prevCr_[i]));
                     pd = std::max(pd, cfg_.chromaWeight * dc);
@@ -519,7 +591,9 @@ private:
         stats.panScale = panScale;
 
         const bool lumCut = (centeredMeanAbsDP > cfg_.cutMeanAbsLuma) && (centeredChangedFrac > cfg_.cutChangedFrac);
-        const bool sceneCut = externalCut || lumCut;
+        const bool hardLumaCut = (meanPrevY > 0.14f && meanCurY < 0.035f) ||
+                                 (meanCurY - meanPrevY > 0.45f && meanCurY > 0.85f);
+        const bool sceneCut = externalCut || lumCut || hardLumaCut;
         stats.sceneCut = sceneCut;
 
         if (sceneCut) {
@@ -527,10 +601,10 @@ private:
                 const float d = std::isfinite(depth[i]) ? std::clamp(depth[i], 0.f, 1.f) : 0.5f;
                 depth[i] = d;
                 prevDepth_[i] = d;
-                prevLuma_[i] = luma[i];
+                prevLuma_[i] = std::isfinite(luma[i]) ? luma[i] : 0.f;
                 if (useChroma) {
-                    prevCb_[i] = cb[i];
-                    prevCr_[i] = cr[i];
+                    prevCb_[i] = std::isfinite(cb[i]) ? cb[i] : 0.f;
+                    prevCr_[i] = std::isfinite(cr[i]) ? cr[i] : 0.f;
                 }
                 persistSign_[i] = 0.f;
             }
@@ -554,11 +628,12 @@ private:
                 int inliers = 0;
                 int totalStatic = 0;
 
-                for (int y = 0; y < h_; y += step) {
+                for (int y = ay0; y < ay1; y += step) {
                     const size_t row = static_cast<size_t>(y) * static_cast<size_t>(w_);
-                    for (int x = 0; x < w_; x += step) {
+                    for (int x = ax0; x < ax1; x += step) {
                         const size_t i = row + static_cast<size_t>(x);
-                        float pd = std::abs((luma[i] - prevLuma_[i]) - expShift);
+                        const float cy = std::isfinite(luma[i]) ? luma[i] : prevLuma_[i];
+                        float pd = std::abs((cy - prevLuma_[i]) - expShift);
                         if (chromaReady) {
                             const float dc = std::max(std::abs(cb[i] - prevCb_[i]), std::abs(cr[i] - prevCr_[i]));
                             pd = std::max(pd, cfg_.chromaWeight * dc);
@@ -566,7 +641,7 @@ private:
                         if (pd > cfg_.alignLumaTol) continue;
                         ++totalStatic;
 
-                        const float dCur = std::clamp(depth[i], 0.f, 1.f);
+                        const float dCur = std::isfinite(depth[i]) ? std::clamp(depth[i], 0.f, 1.f) : 0.5f;
                         const float dPrev = prevDepth_[i];
                         float w = 1.f;
                         if (iter > 0) {
@@ -632,8 +707,8 @@ private:
 
             for (int x = 0; x < w_; ++x) {
                 const size_t i = row + static_cast<size_t>(x);
-                const float cy = luma[i];
                 const float py = prevLuma_[i];
+                const float cy = std::isfinite(luma[i]) ? luma[i] : py;
                 float photoDiff = std::abs((cy - py) - expShift);
                 if (chromaReady) {
                     const float dc = std::max(std::abs(cb[i] - prevCb_[i]), std::abs(cr[i] - prevCr_[i]));
@@ -643,15 +718,17 @@ private:
                 const float tMot = std::clamp((photoDiff - cfg_.lumaStaticTol) * invLumaRange, 0.f, 1.f);
                 const float photoConf = 1.f - tMot * tMot * (3.f - 2.f * tMot);
 
-                const float gx = (x > 0) ? std::abs(cy - luma[i - 1]) : 0.f;
-                const float gy = std::abs(cy - luma[rowPrev + static_cast<size_t>(x)]);
+                const float lLeft = (x > 0) ? luma[i - 1] : cy;
+                const float lUp = luma[rowPrev + static_cast<size_t>(x)];
+                const float gx = (x > 0 && std::isfinite(lLeft)) ? std::abs(cy - lLeft) : 0.f;
+                const float gy = std::isfinite(lUp) ? std::abs(cy - lUp) : 0.f;
                 const float grad = std::max(gx, gy);
 
                 const float darkWeight = std::clamp(1.f - cy * invDarkRef, 0.f, 1.f);
                 const float flatWeight = std::clamp(1.f - grad * invFlatRef, 0.f, 1.f);
                 const float fragile = std::max(flatWeight, darkWeight * 0.85f);
 
-                const float dRaw = std::clamp(depth[i], 0.f, 1.f);
+                const float dRaw = std::isfinite(depth[i]) ? std::clamp(depth[i], 0.f, 1.f) : 0.5f;
                 const float dAligned = std::clamp(a * dRaw + b, 0.f, 1.f);
                 const float dPrev = prevDepth_[i];
                 const float delta = dAligned - dPrev;
@@ -706,7 +783,6 @@ private:
 
                 const float out = std::clamp(dPrev + (1.f - keep) * effDelta, 0.f, 1.f);
                 depth[i] = out;
-                prevDepth_[i] = out;
                 prevLuma_[i] = cy;
                 if (useChroma) {
                     prevCb_[i] = cb[i];
@@ -719,6 +795,7 @@ private:
             }
         }
 
+        std::copy(depth, depth + n, prevDepth_.begin());
         hasChroma_ = useChroma;
         stats.avgKeep = static_cast<float>(keepSum / static_cast<double>(n));
         stats.rmsFrameDelta = static_cast<float>(std::sqrt(sqDeltaSum / static_cast<double>(n)));
@@ -748,6 +825,8 @@ private:
     std::vector<float> subCurD_;
     std::vector<float> subCurY_;
     std::vector<float> subPhotoDiff_;
+    std::vector<int> subSlots_;
+    int subRectX0_ = -1, subRectY0_ = -1, subRectX1_ = -1, subRectY1_ = -1;
     bool history_ = false;
     bool subHistory_ = false;
     bool hasChroma_ = false;

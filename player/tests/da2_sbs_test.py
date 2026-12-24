@@ -139,6 +139,15 @@ class SbsRegression(unittest.TestCase):
         for eye in (0,960):
             self.assertTrue((soft[450:470,eye+410:eye+540]==[255,235,30,255]).all())
 
+    def test_overlay2d_state_and_stereo_parity(self):
+        self.assertEqual(self.gl.checkOverlay2D(),0)
+        self.test_overlay_and_audit()
+
+    def test_stereo_modes_and_uniform_fallback(self):
+        self.assertEqual(self.gl.checkStereoModes(),0)
+        self.assertEqual(self.gl.checkEyes(),0)
+        self.assertEqual(self.gl.checkMidpoint(),0)
+
     def test_cue_times(self):
         self.assertEqual(time_ms("01:02:03,012"),3723012)
         with self.assertRaises(ValueError):

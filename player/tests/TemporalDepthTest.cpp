@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -440,7 +441,280 @@ int main(int argc, char** argv) {
         assert(d == source);
     }
 
-    // 12. Throughput benchmark @ DA2 unified tiers (322x182, 448x252, 518x294, 644x364):
+    // 12. NaN / Inf injection must never poison output or history state.
+    {
+        constexpr int W = 64, H = 36, N = W * H;
+        std::vector<uint8_t> rgba(N * 4, 120);
+        std::vector<float> d0(N), d1(N);
+        for (int i = 0; i < N; ++i) { d0[i] = 0.25f + 0.5f * float(i % W) / W; d1[i] = d0[i] + 0.03f; }
+        pilivr::TemporalDepthStabilizer stab(W, H, preset), est(W, H, preset);
+        stab.processRGBA(d0.data(), rgba.data(), false);
+        est.estimateParamsRGBA(d0.data(), rgba.data(), false);
+        for (int k : {0, 17, W / 2, N / 3, N - 1, N - 2}) {
+            d1[k] = (k % 2 == 0) ? std::numeric_limits<float>::quiet_NaN()
+                                 : std::numeric_limits<float>::infinity();
+        }
+        stab.processRGBA(d1.data(), rgba.data(), false);
+        for (float v : d1) assert(std::isfinite(v));
+        const auto p1 = est.estimateParamsRGBA(d1.data(), rgba.data(), false);
+        assert(std::isfinite(p1.affineScale) && std::isfinite(p1.affineShift) &&
+               std::isfinite(p1.expShift) && std::isfinite(p1.panScale));
+        std::vector<float> lumaNan(N, 0.5f);
+        lumaNan[10] = std::numeric_limits<float>::quiet_NaN();
+        lumaNan[20] = -std::numeric_limits<float>::infinity();
+        std::vector<float> dl(N, 0.4f);
+        stab.process(dl.data(), lumaNan.data(), false);
+        for (float v : dl) assert(std::isfinite(v));
+        // Follow-up clean frames remain finite and non-degenerate.
+        for (int t = 0; t < 5; ++t) {
+            std::vector<float> dc = d0;
+            const auto st = stab.processRGBA(dc.data(), rgba.data(), false);
+            assert(!st.sceneCut);
+            for (float v : dc) assert(std::isfinite(v));
+            const auto p = est.estimateParamsRGBA(dc.data(), rgba.data(), false);
+            assert(std::isfinite(p.affineScale) && std::isfinite(p.affineShift));
+        }
+        std::printf("[Test 12] NaN/Inf injection: all outputs and params finite\n");
+    }
+
+    // 13. Letterbox / pillarbox black-bar exclusion via active-frame bounds.
+    {
+        constexpr int W = 128, H = 96;
+        const int y0 = 20, y1 = H - 20;
+        const size_t N = static_cast<size_t>(W * H);
+        auto makeLetterbox = [&](int barV, bool flipDepth, std::vector<float>& d, std::vector<uint8_t>& rgba) {
+            d.assign(N, 0.3f);
+            rgba.assign(N * 4, uint8_t(barV));
+            for (int y = 0; y < H; ++y) {
+                for (int x = 0; x < W; ++x) {
+                    const size_t i = static_cast<size_t>(y * W + x);
+                    uint8_t* q = &rgba[i * 4];
+                    if (y >= y0 && y < y1) {
+                        const uint8_t v = uint8_t(110 + ((x + y) % 7));
+                        q[0] = v; q[1] = v; q[2] = v; q[3] = 255;
+                        d[i] = 0.25f + 0.5f * float(x) / W;
+                    } else {
+                        q[3] = 255;
+                        d[i] = flipDepth ? 0.9f : 0.2f;
+                    }
+                }
+            }
+        };
+        std::vector<float> d0, d1;
+        std::vector<uint8_t> r0, r1;
+        makeLetterbox(0, false, d0, r0);
+        makeLetterbox(250, true, d1, r1); // bars flash black -> near-white with fake near depth
+
+        pilivr::TemporalDepthStabilizer gpuSt(W, H, preset), cpuSt(W, H, preset), fullEst(W, H, preset);
+        gpuSt.estimateParamsRGBA(d0.data(), r0.data(), false, 0, y0, 0, y1);
+        cpuSt.processRGBA(d0.data(), r0.data(), false, 0, y0, 0, y1);
+        fullEst.estimateParamsRGBA(d0.data(), r0.data(), false);
+        std::vector<float> dFull = d1;
+        const auto pf = fullEst.estimateParamsRGBA(dFull.data(), r1.data(), false);
+
+        auto dActGpu = d1;
+        const auto pg = gpuSt.estimateParamsRGBA(dActGpu.data(), r1.data(), false, 0, y0, 0, y1);
+        const auto stCpu = cpuSt.processRGBA(dActGpu.data(), r1.data(), false, 0, y0, 0, y1);
+        std::printf("[Test 13] Letterbox active-rect exclusion: active expShift=%.5f cut=%d (full-frame expShift=%.3f cut=%d)\n",
+                    pg.expShift, pg.sceneCut ? 1 : 0, pf.expShift, pf.sceneCut ? 1 : 0);
+        assert(!pg.sceneCut && !pg.reset && std::abs(pg.expShift) < 1e-4f && pg.globalMotion < 0.01f);
+        assert(std::abs(pg.affineScale - 1.f) < 0.02f && std::abs(pg.affineShift) < 0.02f);
+        assert(!stCpu.sceneCut && stCpu.meanAbsLumaDiff < 1e-3f && stCpu.globalMotion < 0.01f);
+        assert(std::abs(pf.expShift) > 0.2f); // sanity: bars truly flash without exclusion
+
+        // Pillarbox activeX0/activeX1 with activeY1=0 default and pillarbox flash in columns.
+        pilivr::TemporalDepthStabilizer pilEst(W, H, preset);
+        std::vector<float> pd0, pd1;
+        std::vector<uint8_t> pr0, pr1;
+        makeLetterbox(120, false, pd0, pr0);
+        for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) {
+            if (x < 24 || x >= W - 24) {
+                size_t i = size_t(y * W + x);
+                pr0[i * 4] = pr0[i * 4 + 1] = pr0[i * 4 + 2] = 0;
+                pd0[i] = 0.5f;
+            }
+        }
+        pr1 = pr0; pd1 = pd0;
+        for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) {
+            if (x < 24 || x >= W - 24) {
+                size_t i = size_t(y * W + x);
+                pr1[i * 4] = pr1[i * 4 + 1] = pr1[i * 4 + 2] = 245;
+                pd1[i] = 0.05f;
+            }
+        }
+        pilEst.estimateParamsRGBA(pd0.data(), pr0.data(), false, 24, 0, W - 24, 0);
+        const auto pp = pilEst.estimateParamsRGBA(pd1.data(), pr1.data(), false, 24, 0, W - 24, 0);
+        assert(!pp.sceneCut && std::abs(pp.expShift) < 1e-4f && pp.globalMotion < 0.01f);
+    }
+
+    // 14. Sudden bright-to-black hard cut & sudden flash detection (exposure shift cannot hide them).
+    {
+        constexpr int W = 96, H = 54, N = W * H;
+        pilivr::TemporalDepthStabilizer cpuSt(W, H, preset), gpuSt(W, H, preset);
+        std::vector<uint8_t> rBright(N * 4, 108), rBlack(N * 4, 4);
+        std::vector<float> d0(N, 0.25f), dBlack(N, 0.78f);
+        cpuSt.processRGBA(d0.data(), rBright.data(), false);
+        gpuSt.estimateParamsRGBA(d0.data(), rBright.data(), false);
+        const auto stB = cpuSt.processRGBA(dBlack.data(), rBlack.data(), false);
+        const auto pB = gpuSt.estimateParamsRGBA(dBlack.data(), rBlack.data(), false);
+        std::printf("[Test 14] Hard-cut near-black: processCut=%d estCut=%d; ",
+                    stB.sceneCut ? 1 : 0, pB.sceneCut ? 1 : 0);
+        assert(stB.sceneCut && pB.sceneCut && pB.reset);
+        assert(maxAbsErr(dBlack, std::vector<float>(N, 0.78f)) < 1e-5f);
+
+        pilivr::TemporalDepthStabilizer cpuF(W, H, preset), gpuF(W, H, preset);
+        std::vector<uint8_t> rDim(N * 4, 60), rFlash(N * 4, 240);
+        std::vector<float> dF0(N, 0.3f), dFlash(N, 0.15f);
+        cpuF.processRGBA(dF0.data(), rDim.data(), false);
+        gpuF.estimateParamsRGBA(dF0.data(), rDim.data(), false);
+        const auto stF = cpuF.processRGBA(dFlash.data(), rFlash.data(), false);
+        const auto pF = gpuF.estimateParamsRGBA(dFlash.data(), rFlash.data(), false);
+        std::printf("flashCut=(%d,%d)\n", stF.sceneCut ? 1 : 0, pF.sceneCut ? 1 : 0);
+        assert(stF.sceneCut && pF.sceneCut && pF.reset);
+    }
+
+    // 15. setConfig() updates behavior and exposed config snapshot.
+    {
+        constexpr int W = 96, H = 54, N = W * H;
+        pilivr::TemporalDepthStabilizer stab(W, H, preset);
+        auto custom = preset;
+        custom.baseKeep = 0.55f;
+        custom.enableAffineAlign = false;
+        stab.setConfig(custom);
+        assert(stab.config().baseKeep == 0.55f && !stab.config().enableAffineAlign);
+        std::vector<float> d0(N), d1(N);
+        std::vector<uint8_t> rgba(N * 4, 110);
+        for (int i = 0; i < N; ++i) { d0[i] = 0.2f + 0.6f * float(i % W) / W; d1[i] = std::clamp(d0[i] * 1.1f - 0.04f, 0.f, 1.f); }
+        stab.estimateParamsRGBA(d0.data(), rgba.data(), false);
+        const auto p = stab.estimateParamsRGBA(d1.data(), rgba.data(), false);
+        assert(p.cfg.baseKeep == 0.55f && !p.affineApplied && p.affineScale == 1.f);
+        stab.setConfig(preset);
+        assert(stab.config().baseKeep == preset.baseKeep && stab.config().enableAffineAlign);
+        std::printf("[Test 15] setConfig: custom cfg applied (affine disabled) and restored cleanly\n");
+    }
+
+    // 16. 1000-frame drift stability in estimateParamsRGBA() and recovery afterwards.
+    {
+        constexpr int W = 160, H = 90, N = W * H;
+        pilivr::TemporalDepthStabilizer est(W, H, preset);
+        std::vector<float> base(N), d(N);
+        std::vector<uint8_t> rgba(N * 4, 128);
+        for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) {
+            base[y * W + x] = 0.2f + 0.5f * (float(x) / W) + 0.1f * std::sin(float(y) * 0.08f);
+            const uint8_t v = uint8_t(90 + 60 * (float(x) / W));
+            rgba[(y * W + x) * 4] = rgba[(y * W + x) * 4 + 1] = rgba[(y * W + x) * 4 + 2] = v;
+        }
+        std::mt19937 rng(1234);
+        std::normal_distribution<float> jitter(0.f, 0.012f);
+        for (int t = 0; t < 1000; ++t) {
+            for (int i = 0; i < N; ++i) d[i] = std::clamp(base[i] + jitter(rng), 0.f, 1.f);
+            const auto p = est.estimateParamsRGBA(d.data(), rgba.data(), false);
+            assert(p.sceneCut == false);
+            assert(p.reset == (t == 0));
+            assert(std::isfinite(p.affineScale) && std::isfinite(p.affineShift) && std::isfinite(p.expShift));
+            if (t > 0) {
+                assert(p.affineScale > 0.92f && p.affineScale < 1.08f);
+                assert(std::abs(p.affineShift) < 0.04f && std::abs(p.expShift) < 0.02f);
+            }
+        }
+        // True affine shift after 1000 frames must still be recovered accurately (no history drift).
+        std::vector<float> dMoved(N);
+        for (int i = 0; i < N; ++i) dMoved[i] = std::clamp((base[i] + 0.04f) / 1.12f, 0.f, 1.f);
+        const auto rec = est.estimateParamsRGBA(dMoved.data(), rgba.data(), false);
+        std::printf("[Test 16] 1000-frame estimateParamsRGBA drift stable -> post-drift recovery a=%.4f b=%.4f\n",
+                    rec.affineScale, rec.affineShift);
+        assert(rec.affineApplied && !rec.sceneCut);
+        assert(std::abs(rec.affineScale - 1.12f) < 0.03f && std::abs(rec.affineShift + 0.04f) < 0.03f);
+    }
+
+    // 17. Non-multiple-of-subStep letterbox active rect: grid-aligned sampling must not
+    // misalign history slots or produce false scene cuts.
+    {
+        constexpr int W = 384, H = 224;
+        constexpr int ax0 = 5, ay0 = 19, ax1 = W - 3, ay1 = H - 17; // none are multiples of subStep (7)
+        pilivr::TemporalDepthStabilizer est(W, H, preset);
+        std::vector<float> d(W * H);
+        std::vector<uint8_t> rgba(W * H * 4);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const size_t i = static_cast<size_t>(y * W + x);
+                d[i] = 0.15f + 0.6f * (0.5f + 0.5f * std::sin(0.17f * x + 0.11f * y));
+                const uint8_t v = static_cast<uint8_t>(60 + 140 * (0.5f + 0.5f * std::sin(0.31f * x - 0.23f * y)));
+                rgba[i * 4] = static_cast<uint8_t>(v);
+                rgba[i * 4 + 1] = static_cast<uint8_t>(v);
+                rgba[i * 4 + 2] = static_cast<uint8_t>(v);
+                rgba[i * 4 + 3] = 255;
+            }
+        }
+        for (int t = 0; t < 20; ++t) {
+            const auto p = est.estimateParamsRGBA(d.data(), rgba.data(), false, ax0, ay0, ax1, ay1);
+            assert(p.reset == (t == 0));
+            assert(!p.sceneCut);
+            if (t > 0) {
+                assert(std::abs(p.expShift) < 0.005f);
+                assert(p.globalMotion < 0.01f);
+            }
+        }
+        std::printf("[Test 17] Non-multiple-of-subStep letterbox active rect stays slot-aligned without false cuts\n");
+    }
+
+    // 18. 1px active rect jitter does not reset temporal history; large rect jumps do.
+    {
+        constexpr int W = 448, H = 252;
+        pilivr::TemporalDepthStabilizer est(W, H, preset);
+        std::vector<float> d(W * H);
+        std::vector<uint8_t> rgba(W * H * 4, 120);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                d[y * W + x] = 0.2f + 0.6f * (static_cast<float>(x) / W);
+            }
+        }
+        const auto first = est.estimateParamsRGBA(d.data(), rgba.data(), false, 0, 29, W, H - 29);
+        assert(first.reset);
+        for (int t = 1; t <= 24; ++t) {
+            const int jx0 = (t % 3) - 1;
+            const int jy0 = ((t + 1) % 3) - 1;
+            const int jx1 = ((t + 2) % 3) - 1;
+            const int jy1 = (t % 2) ? 1 : -1;
+            const auto p = est.estimateParamsRGBA(d.data(), rgba.data(), false,
+                                                  jx0, 29 + jy0, W + jx1, H - 29 + jy1);
+            assert(!p.reset && !p.sceneCut);
+        }
+        const auto bigShift = est.estimateParamsRGBA(d.data(), rgba.data(), false,
+                                                     0, 29 + 5 * 7, W, H - 29);
+        assert(bigShift.reset);
+        std::printf("[Test 18] 1px active rect jitter avoids reset; >4*subStep shift still resets\n");
+    }
+
+    // 19. CPU disocclusion neighbor gradient reads immutable prevDepth, not in-place output.
+    {
+        constexpr int W = 64, H = 48, Xc = 20;
+        auto cfg = preset;
+        cfg.enableAffineAlign = false;
+        cfg.lumaStaticTol = 0.01f;
+        cfg.disoccDepthDrop = 0.05f;
+        cfg.disoccEdgeGrad = 0.05f;
+        cfg.disoccKeepScale = 0.f;
+        pilivr::TemporalDepthStabilizer cpu(W, H, cfg);
+        std::vector<float> d0(W * H, 0.2f), d1(W * H, 0.2f);
+        std::vector<uint8_t> rgba(W * H * 4, 128);
+        for (int y = 0; y < H; ++y) {
+            for (int x = Xc; x < W; ++x) d0[y * W + x] = 0.9f;
+        }
+        cpu.processRGBA(d0.data(), rgba.data(), false);
+        const auto st = cpu.processRGBA(d1.data(), rgba.data(), false);
+        // Only the step column Xc has a previous-frame neighbor gradient; Xc+1 must see
+        // prevDepth_[Xc]==0.9 (not Xc's freshly written 0.2 output) and smooth normally.
+        assert(st.disoccCount == H);
+        for (int y = 0; y < H; ++y) {
+            assert(std::abs(d1[y * W + Xc] - 0.2f) < 1e-5f);
+            assert(d1[y * W + Xc + 1] > 0.3f && d1[y * W + Xc + 1] < 0.9f);
+        }
+        std::printf("[Test 19] CPU disocclusion uses immutable prevDepth (disoccCount=%d, expected %d)\n",
+                    st.disoccCount, H);
+    }
+
+    // Throughput benchmark @ DA2 unified tiers (322x182, 448x252, 518x294, 644x364):
     //     full CPU processRGBA vs GPU-offloaded estimateParamsRGBA (< 0.10 ms CPU).
     for (auto res : {std::pair<int, int>{322, 182}, std::pair<int, int>{448, 252}, std::pair<int, int>{518, 294}, std::pair<int, int>{644, 364}}) {
         const int W = res.first, H = res.second;
@@ -477,6 +751,6 @@ int main(int argc, char** argv) {
         assert(estMs < 0.10);
     }
 
-    std::printf("ALL 12 TEMPORAL DEPTH ANTI-FLICKER & GPU-HYBRID TESTS PASSED\n");
+    std::printf("ALL TEMPORAL DEPTH ANTI-FLICKER, HARDENING & GPU-HYBRID TESTS PASSED\n");
     return 0;
 }

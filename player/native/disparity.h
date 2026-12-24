@@ -14,11 +14,13 @@ inline float eyeShift(int strength,int baseline){
     return ranges[std::clamp(strength,0,3)]*(std::clamp(baseline,8000,12500)*.0001f);
 }
 
+inline constexpr float kDefaultViewDistM = 3.1f;
+
 // Physical IPD-safe convergence cap.
 // Guarantees uncrossed far-background binocular disparity (2 * shift * convBase)
 // never exceeds safe angular divergence (~0.75 deg) or safe physical separation
 // (4.6 cm, well under average 6.3 cm adult IPD) on the current cinema screen.
-inline float computeSafeConv(float convBase,float shift,float screenWidthM=5.2f,float viewDistM=3.6f){
+inline float computeSafeConv(float convBase,float shift,float screenWidthM=5.2f,float viewDistM=kDefaultViewDistM){
     if(!std::isfinite(convBase)||!std::isfinite(shift)||!std::isfinite(screenWidthM)||!std::isfinite(viewDistM)||shift<=1.e-5f) return 0.f;
     const float w=std::max(screenWidthM,0.5f);
     const float d=std::max(viewDistM,0.5f);
@@ -160,7 +162,9 @@ struct Disparity {
     std::vector<float> surface,upper,clean,refined;
     // Reusable per-instance scratch buffers (thread-safe, zero per-frame allocations).
     std::vector<float> gL,gMeanP,gCorrL,gCorrLP,gA,gBcoef,gMA,gMB,gTmp,gBoxTmp,gRowSum;
-    std::vector<float> remCopy,protBuf,erodeBuf[4];
+    std::vector<float> remCopy,protBuf;
+    std::vector<float> narrowRowTmp;
+    std::vector<int> narrowDq;
 
     // Horizontal-memory-order separable box mean (cache-friendly, thread-safe).
     void boxMean(const float* in,float* out,int w,int h,int r){
@@ -210,7 +214,7 @@ struct Disparity {
 
     // Specialized unrolled 5-tap separable box mean (r=2) for guidedRGB:
     // zero sliding-window drift and fully auto-vectorizable on ARM64 NEON.
-    void boxMeanR2(const float* __restrict in,float* __restrict out,int w,int h){
+    void boxMeanR2(const float* in,float* out,int w,int h){
         if(!in||!out||w<=0||h<=0) return;
         if(w<5||h<5){boxMean(in,out,w,h,2);return;}
         const size_t n=size_t(w)*size_t(h);
@@ -251,9 +255,9 @@ struct Disparity {
                 float q[8];
                 int n=0,farCnt=0;
                 if(y>0&&y<h-1&&x>0&&x<w-1){
-                    q[0]=depth[i-w-1];q[1]=depth[i-w];q[2]=depth[i-w+1];
-                    q[3]=depth[i-1];                  q[4]=depth[i+1];
-                    q[5]=depth[i+w-1];q[6]=depth[i+w];q[7]=depth[i+w+1];
+                    q[0]=depth[i-size_t(w)-1];q[1]=depth[i-size_t(w)];q[2]=depth[i-size_t(w)+1];
+                    q[3]=depth[i-1];                   q[4]=depth[i+1];
+                    q[5]=depth[i+size_t(w)-1];q[6]=depth[i+size_t(w)];q[7]=depth[i+size_t(w)+1];
                     n=8;
                     for(int k=0;k<8;k++) farCnt+=(std::abs(q[k]-v)>.09f);
                     if(farCnt<5){out[i]=v;continue;}
@@ -291,14 +295,14 @@ struct Disparity {
     //     (e.g., red foreground against green background of identical brightness).
     void guidedRGB(const float* __restrict p,const unsigned char* __restrict rgba,std::vector<float>& out,int w,int h){
         if(!p||!rgba||w<=0||h<=0) return;
-        const int n=w*h;
+        const size_t n=size_t(w)*size_t(h);
         constexpr float eps=.0010f;
         gL.resize(n);gMeanP.resize(n);gCorrL.resize(n);gCorrLP.resize(n);
         gA.resize(n);gBcoef.resize(n);gMA.resize(n);gMB.resize(n);gTmp.resize(n);
         constexpr float kInv255=1.f/255.f;
         // Fused pass: compute luma, luma^2, and luma*p together (cuts 2 full-frame passes).
-        for(int i=0;i<n;i++){
-            const unsigned char* q=rgba+size_t(i)*4;
+        for(size_t i=0;i<n;i++){
+            const unsigned char* q=rgba+i*4;
             const float L=(0.2126f*q[0]+0.7152f*q[1]+0.0722f*q[2])*kInv255;
             const float pv=p[i];
             gL[i]=L;
@@ -309,7 +313,7 @@ struct Disparity {
         boxMeanR2(p,gMeanP.data(),w,h);
         boxMeanR2(gCorrL.data(),gCorrL.data(),w,h);
         boxMeanR2(gCorrLP.data(),gCorrLP.data(),w,h);
-        for(int i=0;i<n;i++){
+        for(size_t i=0;i<n;i++){
             const float mL=gTmp[i],mP=gMeanP[i];
             const float var=std::max(0.f,gCorrL[i]-mL*mL);
             const float cov=gCorrLP[i]-mL*mP;
@@ -319,15 +323,15 @@ struct Disparity {
         }
         boxMeanR2(gA.data(),gMA.data(),w,h);
         boxMeanR2(gBcoef.data(),gMB.data(),w,h);
-        for(int i=0;i<n;i++) gTmp[i]=std::clamp(gMA[i]*gL[i]+gMB[i],0.f,1.f);
+        for(size_t i=0;i<n;i++) gTmp[i]=std::clamp(gMA[i]*gL[i]+gMB[i],0.f,1.f);
 
         // Stage 2: RGB joint-bilateral snap (4x fewer RGB distance ops via symmetric
         // dR/dD caching into gMA/gMB + precomputed blend value v[i] into gBcoef).
         out.resize(n);
         constexpr float kInv255Sq=kInv255*kInv255;
-        auto rgbDist2=[&](int a,int b)->float{
-            const unsigned char* qa=rgba+size_t(a)*4;
-            const unsigned char* qb=rgba+size_t(b)*4;
+        auto rgbDist2=[&](size_t a,size_t b)->float{
+            const unsigned char* qa=rgba+a*4;
+            const unsigned char* qb=rgba+b*4;
             const int dr=int(qa[0])-int(qb[0]);
             const int dg=int(qa[1])-int(qb[1]);
             const int db=int(qa[2])-int(qb[2]);
@@ -337,32 +341,32 @@ struct Disparity {
         float* __restrict dDbuf=gMB.data();
         float* __restrict vBuf=gBcoef.data();
         for(int y=0;y<h;y++){
-            const int row=y*w;
-            const int yd=(y+1<h?y+1:h-1)*w;
-            const unsigned char* __restrict pRow=rgba+size_t(row)*4;
-            const unsigned char* __restrict pDown=rgba+size_t(yd)*4;
+            const size_t row=size_t(y)*size_t(w);
+            const size_t yd=size_t(y+1<h?y+1:h-1)*size_t(w);
+            const unsigned char* __restrict pRow=rgba+row*4;
+            const unsigned char* __restrict pDown=rgba+yd*4;
             for(int x=0;x<w-1;x++){
                 const unsigned char* qa=pRow+size_t(x)*4;
                 const unsigned char* qr=qa+4;
                 const unsigned char* qd=pDown+size_t(x)*4;
                 const int dr1=int(qa[0])-int(qr[0]),dg1=int(qa[1])-int(qr[1]),db1=int(qa[2])-int(qr[2]);
                 const int dr2=int(qa[0])-int(qd[0]),dg2=int(qa[1])-int(qd[1]),db2=int(qa[2])-int(qd[2]);
-                dRbuf[row+x]=float(dr1*dr1+dg1*dg1+db1*db1)*kInv255Sq;
-                dDbuf[row+x]=float(dr2*dr2+dg2*dg2+db2*db2)*kInv255Sq;
+                dRbuf[row+size_t(x)]=float(dr1*dr1+dg1*dg1+db1*db1)*kInv255Sq;
+                dDbuf[row+size_t(x)]=float(dr2*dr2+dg2*dg2+db2*db2)*kInv255Sq;
             }
-            const int last=row+w-1;
+            const size_t last=row+size_t(w-1);
             dRbuf[last]=0.f;
-            dDbuf[last]=rgbDist2(last,yd+w-1);
+            dDbuf[last]=rgbDist2(last,yd+size_t(w-1));
         }
         constexpr float kInvEdge=1.f/0.12f;
         for(int y=0;y<h;y++){
-            const int row=y*w;
-            const int yu=std::max(0,y-1)*w;
+            const size_t row=size_t(y)*size_t(w);
+            const size_t yu=size_t(std::max(0,y-1))*size_t(w);
             for(int x=0;x<w;x++){
-                const int i=row+x;
+                const size_t i=row+size_t(x);
                 const float dL=x>0?dRbuf[i-1]:0.f;
                 const float dR=dRbuf[i];
-                const float dU=y>0?dDbuf[yu+x]:0.f;
+                const float dU=y>0?dDbuf[yu+size_t(x)]:0.f;
                 const float dD=dDbuf[i];
                 const float maxColorEdge=std::max(std::max(dL,dR),std::max(dU,dD));
                 const float trust=std::clamp((maxColorEdge-0.035f)*kInvEdge,0.f,1.f);
@@ -374,18 +378,18 @@ struct Disparity {
             return 1.f/(1.f+x+0.5f*x*x+0.166667f*x*x*x);
         };
         for(int y=0;y<h;y++){
-            const int row=y*w;
-            const int yu=std::max(0,y-1)*w,yd=std::min(h-1,y+1)*w;
+            const size_t row=size_t(y)*size_t(w);
+            const size_t yu=size_t(std::max(0,y-1))*size_t(w),yd=size_t(std::min(h-1,y+1))*size_t(w);
             for(int x=0;x<w;x++){
-                const int i=row+x;
-                const int xl=row+std::max(0,x-1),xr=row+std::min(w-1,x+1);
+                const size_t i=row+size_t(x);
+                const size_t xl=row+size_t(std::max(0,x-1)),xr=row+size_t(std::min(w-1,x+1));
                 const float dL=x>0?dRbuf[i-1]:0.f;
                 const float dR=dRbuf[i];
-                const float dU=y>0?dDbuf[yu+x]:0.f;
+                const float dU=y>0?dDbuf[yu+size_t(x)]:0.f;
                 const float dD=dDbuf[i];
                 const float wL=fastExpNeg(dL*28.f),wR=fastExpNeg(dR*28.f);
                 const float wU=fastExpNeg(dU*28.f)*0.7f,wD=fastExpNeg(dD*28.f)*0.7f;
-                const float num=vBuf[i]+wL*vBuf[xl]+wR*vBuf[xr]+wU*vBuf[yu+x]+wD*vBuf[yd+x];
+                const float num=vBuf[i]+wL*vBuf[xl]+wR*vBuf[xr]+wU*vBuf[yu+size_t(x)]+wD*vBuf[yd+size_t(x)];
                 const float den=1.f+wL+wR+wU+wD;
                 out[i]=std::clamp(num/den,0.f,1.f);
             }
@@ -441,6 +445,89 @@ struct Disparity {
         const float t=std::clamp((th-0.055f)*(1.f/0.075f),0.f,1.f);
         return t*t*(3.f-2.f*t);
     }
+    static float smoothFgScale(float target,float prev,bool hasHistory,bool sceneCut,float alpha=0.10f){
+        target=std::isfinite(target)?std::clamp(target,0.35f,1.0f):1.0f;
+        if(!hasHistory||sceneCut||!std::isfinite(prev)) return target;
+        alpha=std::isfinite(alpha)?std::clamp(alpha,0.f,1.f):0.10f;
+        return std::clamp(prev+alpha*(target-prev),0.35f,1.0f);
+    }
+    static void flatMinRow(const float* __restrict src,float* __restrict dst,int w,int r,std::vector<int>& dq){
+        int head=0,tail=0,next=0;
+        for(int x=0;x<w;x++){
+            const int hi=std::min(w-1,x+r);
+            while(next<=hi){
+                while(tail>head&&src[dq[tail-1]]>=src[next]) --tail;
+                dq[tail++]=next++;
+            }
+            const int lo=x-r;
+            while(head<tail&&dq[head]<lo) ++head;
+            dst[x]=src[dq[head]];
+        }
+    }
+    static void flatMaxRow(const float* __restrict src,float* __restrict dst,int w,int r,std::vector<int>& dq){
+        int head=0,tail=0,next=0;
+        for(int x=0;x<w;x++){
+            const int hi=std::min(w-1,x+r);
+            while(next<=hi){
+                while(tail>head&&src[dq[tail-1]]<=src[next]) --tail;
+                dq[tail++]=next++;
+            }
+            const int lo=x-r;
+            while(head<tail&&dq[head]<lo) ++head;
+            dst[x]=src[dq[head]];
+        }
+    }
+    // O(W*H) narrow-foreground plateau protection via per-radius monotonic deques.
+    // Replicated-border min/max equals the min/max over the clamped window range, so
+    // the result is bit-exact with the naive O(W*H*r) erosion + dilation loops.
+    void narrowProtectStage(const float* remCopy,float* surf,int width,int height,float dx,float dy){
+        if(!remCopy||!surf||width<=0||height<=0) return;
+        const size_t nPix=size_t(width)*size_t(height);
+        int rads[4];
+        narrowProtectRadii(dx,width,rads);
+        protBuf.resize(nPix);
+        narrowRowTmp.resize(size_t(width)*8u);
+        narrowDq.resize(size_t(width));
+        float* base=narrowRowTmp.data();
+        float* eRows[4]={base,base+width,base+2*width,base+3*width};
+        float* mRows[4]={base+4*width,base+5*width,base+6*width,base+7*width};
+        for(int y=0;y<height;y++){
+            const size_t row=size_t(y)*size_t(width);
+            const float* __restrict srcRow=remCopy+row;
+            for(int m=0;m<4;m++){
+                flatMinRow(srcRow,eRows[m],width,rads[m],narrowDq);
+                flatMaxRow(eRows[m],mRows[m],width,rads[m],narrowDq);
+            }
+            float* __restrict dstRow=protBuf.data()+row;
+            const float* __restrict baseRow=surf+row;
+            for(int x=0;x<width;x++){
+                const float d=srcRow[x];
+                const float alpha=0.25f*(smoothTopHat(std::max(0.f,d-mRows[0][x]))
+                                        +smoothTopHat(std::max(0.f,d-mRows[1][x]))
+                                        +smoothTopHat(std::max(0.f,d-mRows[2][x]))
+                                        +smoothTopHat(std::max(0.f,d-mRows[3][x])));
+                const float sb=baseRow[x];
+                dstRow[x]=sb+alpha*std::max(0.f,d-sb);
+            }
+            for(int x=1;x<width;x++) dstRow[x]=std::max(dstRow[x],dstRow[x-1]-dx);
+            for(int x=width-2;x>=0;x--) dstRow[x]=std::max(dstRow[x],dstRow[x+1]-dx);
+        }
+        for(size_t i=size_t(width);i<nPix;i++) protBuf[i]=std::max(protBuf[i],protBuf[i-size_t(width)]-dy);
+        for(int x=0;x<width;x++){
+            const size_t i=size_t(height-1)*size_t(width)+size_t(x);
+            const float room=dx*std::min(x,width-1-x);
+            surf[i]=std::clamp(std::max(surf[i],protBuf[i]),.5f-room,.5f+room);
+        }
+        for(int y=height-2;y>=0;y--){
+            const size_t row=size_t(y)*size_t(width);
+            for(int x=0;x<width;x++){
+                const size_t i=row+size_t(x);
+                protBuf[i]=std::max(protBuf[i],protBuf[i+size_t(width)]-dy);
+                const float room=dx*std::min(x,width-1-x);
+                surf[i]=std::clamp(std::max(surf[i],protBuf[i]),.5f-room,.5f+room);
+            }
+        }
+    }
     static float computeFgScale(const float* source,int width,int height){
         int64_t nearCnt=0,sampleCnt=0;
         const int stepY=std::max(1,height/64);
@@ -462,7 +549,7 @@ struct Disparity {
     const float* prepare(const float* depth,int width,int height,float shift,float aspect=16.f/9,float space=1.f,const unsigned char* guide=nullptr){
         if(!depth||width<=0||height<=0||!std::isfinite(shift)||shift<=0.f) return depth;
         if(!std::isfinite(aspect)||aspect<=0.f) aspect=float(width)/float(std::max(1,height));
-        const int nPix=width*height;
+        const size_t nPix=size_t(width)*size_t(height);
         surface.resize(nPix);
         upper.resize(nPix);
 
@@ -478,7 +565,7 @@ struct Disparity {
         gTmp.resize(nPix);
         boxMean(source,gTmp.data(),width,height,7);
         refined.resize(nPix);
-        for(int i=0;i<nPix;i++){
+        for(size_t i=0;i<nPix;i++){
             const float v=std::isfinite(source[i])?source[i]:0.5f;
             const float m=std::isfinite(gTmp[i])?gTmp[i]:v;
             float r=std::clamp(v+0.24f*(v-m),0.f,1.f);
@@ -494,20 +581,7 @@ struct Disparity {
         // occupies only a tiny fraction of the frame (e.g. a distant dancer on a wide
         // stage), smoothly cap its pop-out so binocular shift stays below ~0.35x of
         // its own body width (prevents diplopia and oversized background bubbles).
-        int64_t nearCnt=0,sampleCnt=0;
-        const int stepY=std::max(1,height/64);
-        const int stepX=std::max(1,width/96);
-        for(int y=0;y<height;y+=stepY){
-            const int row=y*width;
-            for(int x=0;x<width;x+=stepX){
-                ++sampleCnt;
-                if(source[row+x]>0.65f) ++nearCnt;
-            }
-        }
-        const float fgFrac=(sampleCnt>0)?float(nearCnt)/float(sampleCnt):1.f;
-        const float fgT=std::clamp((fgFrac-0.005f)/(0.065f-0.005f),0.f,1.f);
-        const float fgSmooth=fgT*fgT*(3.f-2.f*fgT);
-        const float fgScale=0.35f+0.65f*fgSmooth;
+        const float fgScale=computeFgScale(source,width,height);
 
         // Tighter foldover-safe binocular shear bounds (dx <= 0.42, dy <= 0.52):
         // bound the inverse iteration and limit the transition
@@ -518,36 +592,40 @@ struct Disparity {
 
         remCopy.resize(nPix);
         for(int y=0;y<height;y++){
-            const int row=y*width;
+            const size_t row=size_t(y)*size_t(width);
             for(int x=0;x<width;x++){
-                float d=remap(source[row+x],space);
+                const size_t i=row+size_t(x);
+                float d=remap(source[i],space);
                 if(d>0.5f) d=0.5f+(d-0.5f)*fgScale;
                 d=std::clamp(d,.5f-halfLimit,.5f+halfLimit);
-                upper[row+x]=surface[row+x]=remCopy[row+x]=d;
+                upper[i]=surface[i]=remCopy[i]=d;
             }
-            for(int i=row+1;i<row+width;i++){
+            for(int x=1;x<width;x++){
+                const size_t i=row+size_t(x);
                 upper[i]=std::max(upper[i],upper[i-1]-dx);
                 surface[i]=std::min(surface[i],surface[i-1]+dx);
             }
-            for(int i=row+width-2;i>=row;i--){
+            for(int x=width-2;x>=0;x--){
+                const size_t i=row+size_t(x);
                 upper[i]=std::max(upper[i],upper[i+1]-dx);
                 surface[i]=std::min(surface[i],surface[i+1]+dx);
             }
         }
-        for(int i=width;i<nPix;i++){
-            upper[i]=std::max(upper[i],upper[i-width]-dy);
-            surface[i]=std::min(surface[i],surface[i-width]+dy);
+        for(size_t i=size_t(width);i<nPix;i++){
+            upper[i]=std::max(upper[i],upper[i-size_t(width)]-dy);
+            surface[i]=std::min(surface[i],surface[i-size_t(width)]+dy);
         }
         for(int y=height-2;y>=0;y--){
-            const int row=y*width;
-            for(int i=row;i<row+width;i++){
-                upper[i]=std::max(upper[i],upper[i+width]-dy);
-                surface[i]=std::min(surface[i],surface[i+width]+dy);
+            const size_t row=size_t(y)*size_t(width);
+            for(int x=0;x<width;x++){
+                const size_t i=row+size_t(x);
+                upper[i]=std::max(upper[i],upper[i+size_t(width)]-dy);
+                surface[i]=std::min(surface[i],surface[i+size_t(width)]+dy);
             }
         }
-        for(int row=0;row<nPix;row+=width){
+        for(size_t row=0;row<nPix;row+=size_t(width)){
             for(int x=0;x<width;x++){
-                const int i=row+x;
+                const size_t i=row+size_t(x);
                 const float room=dx*std::min(x,width-1-x);
                 surface[i]=std::clamp(combineEnvelopes(upper[i],surface[i]),.5f-room,.5f+room);
             }
@@ -557,78 +635,7 @@ struct Disparity {
         // preserves wide foregrounds and backgrounds identically (top-hat == 0), while
         // lifting narrow high-cliff ridges via LipUpper(P). Pointwise max of two
         // (dx, dy)-Lipschitz surfaces strictly preserves both slope bounds everywhere.
-        int rads[4];
-        narrowProtectRadii(dx,width,rads);
-        const int rMax=rads[3];
-        protBuf.resize(nPix);
-        for(int m=0;m<4;m++) erodeBuf[m].resize(nPix);
-        for(int y=0;y<height;y++){
-            const int row=y*width;
-            const float* __restrict srcRow=remCopy.data()+row;
-            float* __restrict e0=erodeBuf[0].data()+row;
-            float* __restrict e1=erodeBuf[1].data()+row;
-            float* __restrict e2=erodeBuf[2].data()+row;
-            float* __restrict e3=erodeBuf[3].data()+row;
-            for(int x=0;x<width;x++){
-                float mn=srcRow[x];
-                float r0=mn,r1=mn,r2=mn,r3=mn;
-                for(int k=1;k<=rMax;k++){
-                    const float vL=srcRow[x-k<0?0:x-k];
-                    const float vR=srcRow[x+k>=width?width-1:x+k];
-                    mn=std::min(mn,std::min(vL,vR));
-                    if(k==rads[0]) r0=mn;
-                    if(k==rads[1]) r1=mn;
-                    if(k==rads[2]) r2=mn;
-                    if(k==rads[3]) r3=mn;
-                }
-                e0[x]=r0; e1[x]=r1; e2[x]=r2; e3[x]=r3;
-            }
-        }
-        for(int y=0;y<height;y++){
-            const int row=y*width;
-            const float* __restrict srcRow=remCopy.data()+row;
-            const float* __restrict baseRow=surface.data()+row;
-            const float* __restrict e0=erodeBuf[0].data()+row;
-            const float* __restrict e1=erodeBuf[1].data()+row;
-            const float* __restrict e2=erodeBuf[2].data()+row;
-            const float* __restrict e3=erodeBuf[3].data()+row;
-            float* __restrict dstRow=protBuf.data()+row;
-            for(int x=0;x<width;x++){
-                float m0=e0[x],m1=e1[x],m2=e2[x],m3=e3[x];
-                for(int k=1;k<=rMax;k++){
-                    const int xl=x-k<0?0:x-k;
-                    const int xr=x+k>=width?width-1:x+k;
-                    if(k<=rads[0]) m0=std::max(m0,std::max(e0[xl],e0[xr]));
-                    if(k<=rads[1]) m1=std::max(m1,std::max(e1[xl],e1[xr]));
-                    if(k<=rads[2]) m2=std::max(m2,std::max(e2[xl],e2[xr]));
-                    m3=std::max(m3,std::max(e3[xl],e3[xr]));
-                }
-                const float d=srcRow[x];
-                const float alpha=0.25f*(smoothTopHat(std::max(0.f,d-m0))
-                                        +smoothTopHat(std::max(0.f,d-m1))
-                                        +smoothTopHat(std::max(0.f,d-m2))
-                                        +smoothTopHat(std::max(0.f,d-m3)));
-                const float sb=baseRow[x];
-                dstRow[x]=sb+alpha*std::max(0.f,d-sb);
-            }
-            for(int x=1;x<width;x++) dstRow[x]=std::max(dstRow[x],dstRow[x-1]-dx);
-            for(int x=width-2;x>=0;x--) dstRow[x]=std::max(dstRow[x],dstRow[x+1]-dx);
-        }
-        for(int i=width;i<nPix;i++) protBuf[i]=std::max(protBuf[i],protBuf[i-width]-dy);
-        for(int x=0;x<width;x++){
-            const int i=(height-1)*width+x;
-            const float room=dx*std::min(x,width-1-x);
-            surface[i]=std::clamp(std::max(surface[i],protBuf[i]),.5f-room,.5f+room);
-        }
-        for(int y=height-2;y>=0;y--){
-            const int row=y*width;
-            for(int x=0;x<width;x++){
-                const int i=row+x;
-                protBuf[i]=std::max(protBuf[i],protBuf[i+width]-dy);
-                const float room=dx*std::min(x,width-1-x);
-                surface[i]=std::clamp(std::max(surface[i],protBuf[i]),.5f-room,.5f+room);
-            }
-        }
+        narrowProtectStage(remCopy.data(),surface.data(),width,height,dx,dy);
         return surface.data();
     }
 

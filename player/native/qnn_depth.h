@@ -78,19 +78,7 @@ public:
             PILIVR_QNN_LOGE("QNN invalid ctor args assets=%p size=%dx%d", (void*)assets, w_, h_);
             return;
         }
-        Dl_info info{};
-        if (dladdr((void*)&qnnLogCb, &info) && info.dli_fname) {
-            std::string path(info.dli_fname);
-            auto slash = path.find_last_of('/');
-            if (slash != std::string::npos) {
-                std::string dir = path.substr(0, slash);
-                const char* cur = getenv("ADSP_LIBRARY_PATH");
-                if (!cur || std::string(cur).find(dir) == std::string::npos) {
-                    std::string next = dir + ";/system/lib/rfsa/adsp;/system/vendor/lib/rfsa/adsp;/dsp";
-                    setenv("ADSP_LIBRARY_PATH", next.c_str(), 1);
-                }
-            }
-        }
+        initAdspLibraryPath();
 
         AAsset* asset = AAssetManager_open(assets, assetPath.c_str(), AASSET_MODE_BUFFER);
         if (!asset) {
@@ -279,6 +267,60 @@ public:
         if (htpLib_) dlclose(htpLib_);
     }
 
+    static void initAdspLibraryPath() {
+        static std::once_flag once;
+        std::call_once(once, []() {
+            Dl_info info{};
+            if (dladdr((void*)&qnnLogCb, &info) && info.dli_fname) {
+                std::string path(info.dli_fname);
+                auto slash = path.find_last_of('/');
+                if (slash != std::string::npos) {
+                    std::string dir = path.substr(0, slash);
+                    const char* cur = getenv("ADSP_LIBRARY_PATH");
+                    if (!cur || std::string(cur).find(dir) == std::string::npos) {
+                        std::string next = dir + ";/system/lib/rfsa/adsp;/system/vendor/lib/rfsa/adsp;/dsp";
+                        setenv("ADSP_LIBRARY_PATH", next.c_str(), 1);
+                    }
+                }
+            }
+        });
+    }
+
+    bool setPowerMode(bool highPerf) {
+        if (highPerf == highPerfActive_) return true;
+        if (!perfInfra_ || !hasPowerConfig_ || !perfInfra_->setPowerConfig) return false;
+
+        QnnHtpPerfInfrastructure_PowerConfig_t dcvs{};
+        dcvs.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3;
+        auto& c = dcvs.dcvsV3Config;
+        c.contextId = powerConfigId_;
+        c.setDcvsEnable = 1;
+        c.dcvsEnable = highPerf ? 0 : 1;
+        c.powerMode = highPerf ? QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_PERFORMANCE_MODE
+                               : QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_POWER_SAVER_MODE;
+        c.setSleepLatency = 1;
+        c.sleepLatency = highPerf ? 40 : 2000;
+        c.setBusParams = 1;
+        c.busVoltageCornerMin = highPerf ? DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER : DCVS_VOLTAGE_VCORNER_MIN_VOLTAGE_CORNER;
+        c.busVoltageCornerTarget = highPerf ? DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER : DCVS_VOLTAGE_VCORNER_SVS;
+        c.busVoltageCornerMax = highPerf ? DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER : DCVS_VOLTAGE_VCORNER_NOM;
+        c.setCoreParams = 1;
+        c.coreVoltageCornerMin = c.busVoltageCornerMin;
+        c.coreVoltageCornerTarget = c.busVoltageCornerTarget;
+        c.coreVoltageCornerMax = c.busVoltageCornerMax;
+
+        const QnnHtpPerfInfrastructure_PowerConfig_t* cfgs[] = {&dcvs, nullptr};
+        if (perfInfra_->setPowerConfig(powerConfigId_, cfgs) != QNN_SUCCESS) {
+            PILIVR_QNN_LOGE("QNN HTP setPowerConfig failed for highPerf=%d", int(highPerf));
+            return false;
+        }
+        highPerfActive_ = highPerf;
+        PILIVR_QNN_LOGI("QNN HTP power mode -> %s", highPerf ? "highPerf" : "powerSaver");
+        return true;
+    }
+
+    bool isHighPerf() const { return highPerfActive_; }
+
     bool ok() const { return ok_; }
     double executeMs() const { return executeMs_; }
     double callMs() const { return callMs_; }
@@ -407,6 +449,7 @@ private:
     static void fillTensorDesc(Qnn_Tensor_t& t, TensorMeta& m) {
         t.version = m.version;
         if (m.version == QNN_TENSOR_VERSION_2) {
+            t.v2 = QNN_TENSOR_V2_INIT;
             t.v2.id = m.id;
             t.v2.name = m.name.c_str();
             t.v2.type = m.type;
@@ -417,6 +460,7 @@ private:
             t.v2.dimensions = m.dims.data();
             t.v2.memType = QNN_TENSORMEMTYPE_RAW;
         } else {
+            t.v1 = QNN_TENSOR_V1_INIT;
             t.v1.id = m.id;
             t.v1.name = m.name.c_str();
             t.v1.type = m.type;
@@ -455,6 +499,7 @@ private:
     }
 
     bool extractBinaryMeta(void* binData, size_t binSize, const std::string& graphName) {
+        if (!binData || binSize == 0) return false;
         void* sysLib = dlopen("libQnnSystem.so", RTLD_NOW | RTLD_LOCAL);
         if (!sysLib) {
             PILIVR_QNN_LOGE("QNN dlopen libQnnSystem.so failed: %s", dlerror());
@@ -469,8 +514,11 @@ private:
             dlclose(sysLib); return false;
         }
         const auto& sysApi = sysProviders[0]->QNN_SYSTEM_INTERFACE_VER_NAME;
+        if (!sysApi.systemContextCreate || !sysApi.systemContextGetBinaryInfo || !sysApi.systemContextFree) {
+            dlclose(sysLib); return false;
+        }
         QnnSystemContext_Handle_t sysCtx = nullptr;
-        if (sysApi.systemContextCreate(&sysCtx) != QNN_SUCCESS) {
+        if (sysApi.systemContextCreate(&sysCtx) != QNN_SUCCESS || !sysCtx) {
             dlclose(sysLib); return false;
         }
         const QnnSystemContext_BinaryInfo_t* info = nullptr;
@@ -491,6 +539,7 @@ private:
                 graphs = info->contextBinaryInfoV3.graphs;
             }
             for (uint32_t i = 0; i < numGraphs; ++i) {
+                if (!graphs) break;
                 const auto& g = graphs[i];
                 const char* gName = nullptr;
                 const Qnn_Tensor_t* ins = nullptr; uint32_t nIn = 0;
@@ -508,11 +557,20 @@ private:
                     ins = g.graphInfoV3.graphInputs; nIn = g.graphInfoV3.numGraphInputs;
                     outs = g.graphInfoV3.graphOutputs; nOut = g.graphInfoV3.numGraphOutputs;
                 }
-                if (gName && graphName == gName && nIn == 1 && nOut == 1) {
-                    inMeta_ = readTensorMeta(ins[0]);
-                    outMeta_ = readTensorMeta(outs[0]);
-                    found = true;
-                    break;
+                if (gName && graphName == gName && nIn == 1 && nOut == 1 && ins && outs) {
+                    TensorMeta inM = readTensorMeta(ins[0]);
+                    TensorMeta outM = readTensorMeta(outs[0]);
+                    auto validType = [](Qnn_TensorType_t t) {
+                        return t == QNN_TENSOR_TYPE_APP_WRITE || t == QNN_TENSOR_TYPE_APP_READ ||
+                               t == QNN_TENSOR_TYPE_UNDEFINED;
+                    };
+                    if (!inM.dims.empty() && !outM.dims.empty() &&
+                        validType(inM.type) && validType(outM.type)) {
+                        inMeta_ = std::move(inM);
+                        outMeta_ = std::move(outM);
+                        found = true;
+                        break;
+                    }
                 }
             }
         }
@@ -522,39 +580,20 @@ private:
     }
 
     bool enableBurstPerf() {
+        if (perfInfra_ && hasPowerConfig_) return setPowerMode(true);
         if (!api_ || !api_->deviceGetInfrastructure) return false;
         QnnDevice_Infrastructure_t infra = nullptr;
         if (api_->deviceGetInfrastructure(&infra) != QNN_SUCCESS || !infra) return false;
         auto* htpInfra = reinterpret_cast<const QnnHtpDevice_Infrastructure_t*>(infra);
         if (htpInfra->infraType != QNN_HTP_DEVICE_INFRASTRUCTURE_TYPE_PERF) return false;
         perfInfra_ = &htpInfra->perfInfra;
-        if (!perfInfra_->createPowerConfigId || !perfInfra_->setPowerConfig) return false;
+        if (!perfInfra_->createPowerConfigId || !perfInfra_->setPowerConfig) {
+            perfInfra_ = nullptr;
+            return false;
+        }
         if (perfInfra_->createPowerConfigId(0, 0, &powerConfigId_) != QNN_SUCCESS) return false;
         hasPowerConfig_ = true;
-
-        QnnHtpPerfInfrastructure_PowerConfig_t dcvs{};
-        dcvs.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3;
-        dcvs.dcvsV3Config.contextId = powerConfigId_;
-        dcvs.dcvsV3Config.setDcvsEnable = 1;
-        dcvs.dcvsV3Config.dcvsEnable = 0;
-        dcvs.dcvsV3Config.powerMode = QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_PERFORMANCE_MODE;
-        dcvs.dcvsV3Config.setSleepLatency = 1;
-        dcvs.dcvsV3Config.sleepLatency = 40;
-        dcvs.dcvsV3Config.setBusParams = 1;
-        dcvs.dcvsV3Config.busVoltageCornerMin = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
-        dcvs.dcvsV3Config.busVoltageCornerTarget = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
-        dcvs.dcvsV3Config.busVoltageCornerMax = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
-        dcvs.dcvsV3Config.setCoreParams = 1;
-        dcvs.dcvsV3Config.coreVoltageCornerMin = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
-        dcvs.dcvsV3Config.coreVoltageCornerTarget = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
-        dcvs.dcvsV3Config.coreVoltageCornerMax = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
-
-        const QnnHtpPerfInfrastructure_PowerConfig_t* cfgs[] = {&dcvs, nullptr};
-        if (perfInfra_->setPowerConfig(powerConfigId_, cfgs) == QNN_SUCCESS) {
-            PILIVR_QNN_LOGI("QNN HTP V69 burst power config enabled");
-            return true;
-        }
-        return false;
+        return setPowerMode(true);
     }
 
     double executeMs_=-1.,callMs_=-1.;
@@ -581,6 +620,7 @@ private:
     const QnnHtpDevice_PerfInfrastructure_t* perfInfra_ = nullptr;
     uint32_t powerConfigId_ = 0;
     bool hasPowerConfig_ = false;
+    bool highPerfActive_ = false;
     bool ok_ = false;
 };
 

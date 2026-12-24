@@ -1,4 +1,5 @@
-// CPU approximation (before display dither) of PiliVR's stereo2d shader + Disparity::prepare() pipeline.
+// CPU approximation of PiliVR's stereo2d shader (noise-gated RCAS + eye-symmetric IGN dither)
+// + Disparity::prepare() pipeline.
 // Supports both built-in stress-test scenes (--test / --dump <dir>) and external
 // PPM RGB + PGM prepared disparity inputs (--rgb <in.ppm> --depth <in.pgm> --out <prefix>).
 
@@ -31,6 +32,10 @@ static inline Vec3 mix3(const Vec3& a, const Vec3& b, float t) {
 static inline float smoothstep(float e0, float e1, float x) {
     const float t = clampf((x - e0) / (e1 - e0), 0.0f, 1.0f);
     return t * t * (3.0f - 2.0f * t);
+}
+static inline float fractf(float x) { return x - std::floor(x); }
+static inline float ignDither(float fx, float fy) {
+    return (fractf(52.9829189f * fractf(fx * 0.06711056f + fy * 0.00583715f)) - 0.5f) * (1.0f / 255.0f);
 }
 struct ImageRGB {
     int w = 0, h = 0;
@@ -228,7 +233,14 @@ static EyeRender renderEyeStereo2D(const ImageRGB& movie, const ImageGray& depth
             const float borderDist = (eye == 0) ? uvx : (1.0f - uvx);
             const float fwExcess = std::max(0.0f, fwMargin - borderDist);
             const float edgeMask = 1.0f - smoothstep(0.0f, 0.008f, std::max(outside, fwExcess));
-            const Vec3 res = fg * edgeMask;
+            Vec3 res = fg * edgeMask;
+            if (edgeMask > 0.01f) {
+                // Eye-local GL fragment coordinates keep the dither pattern symmetric across L/R eyes.
+                const float d = ignDither(float(ix), float(H - 1 - iy)) * edgeMask;
+                res = {clampf(res.r + d, 0.0f, 1.0f),
+                       clampf(res.g + d, 0.0f, 1.0f),
+                       clampf(res.b + d, 0.0f, 1.0f)};
+            }
             if (!std::isfinite(res.r) || !std::isfinite(res.g) || !std::isfinite(res.b)) ++out.nanCount;
             out.rgb.px[idx] = res;
         }
