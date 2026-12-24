@@ -15,13 +15,14 @@ data class Options(val depth: Int = 518, val level: Int = 2, val eye: Int = 2400
                    val danmakuFontScale: Float = 1.0f, val danmakuAlpha: Float = 0.85f,
                    val danmakuSpeed: Float = 1.0f,
                    val systemIpdTenths: Int = 640, val convBias: Int = 0,
-                   val curvedScreen: Boolean = false, val headParallax: Boolean = true, val decoupledDepth: Boolean = true)
+                   val curvedScreen: Boolean = false, val headParallax: Boolean = true, val decoupledDepth: Boolean = true,
+                   val passthroughMode: Boolean = false)
 enum class Action {
     PICK, PICK_FOLDER, KEYBOARD, DISPLAY, IPD, QUALITY, LEVEL, CENTER, RESUME, AUDIO, RESTART, EXIT, CLEAR_HISTORY, INTERPOLATE, SPACE_DEPTH,
     EDGE_MODE, FADE_STRENGTH, STEREO_FORMAT, AUDIO_OFFSET, TOGGLE_DUAL, TOGGLE_PLAYLIST, TOGGLE_DOCK,
     FOCUS_MODE, RESCAN_FOLDERS, REMOVE_FOLDER, TOGGLE_SETTINGS,
     PLAYBACK_RATE, AUTO_NEXT, DANMAKU_CONFIG, IPD_PRESET, CONV_BIAS, IPD_SYSTEM,
-    CURVED_SCREEN, HEAD_PARALLAX, DECOUPLED_DEPTH
+    CURVED_SCREEN, HEAD_PARALLAX, DECOUPLED_DEPTH, PASSTHROUGH
 }
 
 interface PortalHost {
@@ -680,6 +681,14 @@ class Portal(val host: PortalHost, val api: Catalogue, val shelf: Shelf) {
         shelf.setEdgeMode(mode)
         host.act(Action.EDGE_MODE, mode.code)
         render()
+    }
+    fun setPassthroughMode(enabled: Boolean) {
+        shelf.setPassthroughMode(enabled)
+        host.act(Action.PASSTHROUGH, if (enabled) 1 else 0)
+        render()
+    }
+    fun togglePassthroughMode() {
+        setPassthroughMode(!shelf.passthroughMode)
     }
     fun setFadeStrength(strength: Float) {
         shelf.setFadeStrength(strength)

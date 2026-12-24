@@ -59,7 +59,114 @@ struct Theater {
     std::vector<double> deliveryMs;
     std::thread worker;
 
+    // Mixed-Reality Passthrough & smooth fade transition state (0.0=MR, 1.0=VR Lake)
+    XrEnvironmentBlendMode blendMode=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+    XrEnvironmentBlendMode mrBlendMode=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+    bool supportsOpaqueBlend=true;
+    bool hasPassthroughExt=false,passthroughActive=false,ptRunning=false;
+    float envAnimT=1.f,envAlpha=1.f;
+    Clock::time_point lastEnvTick=Clock::now();
+    XrPassthroughFB passthroughHandle=XR_NULL_HANDLE;
+    XrPassthroughLayerFB passthroughLayer=XR_NULL_HANDLE;
+    PFN_xrCreatePassthroughFB pfnCreatePassthrough=nullptr;
+    PFN_xrDestroyPassthroughFB pfnDestroyPassthrough=nullptr;
+    PFN_xrPassthroughStartFB pfnPassthroughStart=nullptr;
+    PFN_xrPassthroughPauseFB pfnPassthroughPause=nullptr;
+    PFN_xrCreatePassthroughLayerFB pfnCreatePassthroughLayer=nullptr;
+    PFN_xrDestroyPassthroughLayerFB pfnDestroyPassthroughLayer=nullptr;
+    PFN_xrPassthroughLayerResumeFB pfnPassthroughLayerResume=nullptr;
+
     explicit Theater(App& a,JNIEnv* env):app(a),env(env){}
+    void initPassthrough(){
+        uint32_t bmCount=0;
+        bool supportsOpaque=false,supportsAlphaBlend=false;
+        if(XR_SUCCEEDED(xrEnumerateEnvironmentBlendModes(instance,system,
+                XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,0,&bmCount,nullptr)) && bmCount>0){
+            std::vector<XrEnvironmentBlendMode> modes(bmCount);
+            if(XR_SUCCEEDED(xrEnumerateEnvironmentBlendModes(instance,system,
+                    XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,bmCount,&bmCount,modes.data()))){
+                std::string list;
+                for(uint32_t i=0;i<bmCount;i++){
+                    if(i)list+=",";
+                    list+=std::to_string(int(modes[i]));
+                    if(modes[i]==XR_ENVIRONMENT_BLEND_MODE_OPAQUE)supportsOpaque=true;
+                    if(modes[i]==XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND)supportsAlphaBlend=true;
+                }
+                LOGI("BLEND_MODES count=%u [%s] opaque=%d alphaBlend=%d",
+                     bmCount,list.c_str(),supportsOpaque?1:0,supportsAlphaBlend?1:0);
+                supportsOpaqueBlend=supportsOpaque;
+            }
+        }
+        const bool startPt=app.passthrough.load();
+        envAnimT=startPt?0.f:1.f;
+        envAlpha=envAnimT;
+        if(hasPassthroughExt){
+            XrSystemPassthroughPropertiesFB ptProps{XR_TYPE_SYSTEM_PASSTHROUGH_PROPERTIES_FB};
+            XrSystemProperties sysProps{XR_TYPE_SYSTEM_PROPERTIES};
+            sysProps.next=&ptProps;
+            XrResult propRes=xrGetSystemProperties(instance,system,&sysProps);
+            LOGI("PASSTHROUGH propRes=%d supportsPassthrough=%d",int(propRes),int(ptProps.supportsPassthrough));
+            xrGetInstanceProcAddr(instance,"xrCreatePassthroughFB",reinterpret_cast<PFN_xrVoidFunction*>(&pfnCreatePassthrough));
+            xrGetInstanceProcAddr(instance,"xrDestroyPassthroughFB",reinterpret_cast<PFN_xrVoidFunction*>(&pfnDestroyPassthrough));
+            xrGetInstanceProcAddr(instance,"xrPassthroughStartFB",reinterpret_cast<PFN_xrVoidFunction*>(&pfnPassthroughStart));
+            xrGetInstanceProcAddr(instance,"xrPassthroughPauseFB",reinterpret_cast<PFN_xrVoidFunction*>(&pfnPassthroughPause));
+            xrGetInstanceProcAddr(instance,"xrCreatePassthroughLayerFB",reinterpret_cast<PFN_xrVoidFunction*>(&pfnCreatePassthroughLayer));
+            xrGetInstanceProcAddr(instance,"xrDestroyPassthroughLayerFB",reinterpret_cast<PFN_xrVoidFunction*>(&pfnDestroyPassthroughLayer));
+            xrGetInstanceProcAddr(instance,"xrPassthroughLayerResumeFB",reinterpret_cast<PFN_xrVoidFunction*>(&pfnPassthroughLayerResume));
+            if(pfnCreatePassthrough && pfnCreatePassthroughLayer){
+                XrPassthroughCreateInfoFB ptci{XR_TYPE_PASSTHROUGH_CREATE_INFO_FB};
+                ptci.flags=startPt?XR_PASSTHROUGH_IS_RUNNING_AT_CREATION_BIT_FB:0;
+                XrResult r=pfnCreatePassthrough(session,&ptci,&passthroughHandle);
+                if(XR_SUCCEEDED(r)){
+                    XrPassthroughLayerCreateInfoFB lci{XR_TYPE_PASSTHROUGH_LAYER_CREATE_INFO_FB};
+                    lci.passthrough=passthroughHandle;
+                    lci.flags=startPt?XR_PASSTHROUGH_IS_RUNNING_AT_CREATION_BIT_FB:0;
+                    lci.purpose=XR_PASSTHROUGH_LAYER_PURPOSE_RECONSTRUCTION_FB;
+                    r=pfnCreatePassthroughLayer(session,&lci,&passthroughLayer);
+                    if(XR_SUCCEEDED(r)){
+                        if(startPt){
+                            if(pfnPassthroughStart)pfnPassthroughStart(passthroughHandle);
+                            if(pfnPassthroughLayerResume)pfnPassthroughLayerResume(passthroughLayer);
+                            ptRunning=true;
+                        }
+                        passthroughActive=true;
+                        mrBlendMode=supportsOpaque?XR_ENVIRONMENT_BLEND_MODE_OPAQUE:
+                                    (supportsAlphaBlend?XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND:XR_ENVIRONMENT_BLEND_MODE_OPAQUE);
+                        blendMode=startPt?mrBlendMode:(supportsOpaqueBlend?XR_ENVIRONMENT_BLEND_MODE_OPAQUE:mrBlendMode);
+                        LOGI("MR_MODE=XR_FB_passthrough startPt=%d blendMode=%d",startPt?1:0,int(blendMode));
+                        return;
+                    }else{
+                        LOGE("xrCreatePassthroughLayerFB failed=%d",int(r));
+                        if(pfnDestroyPassthrough)pfnDestroyPassthrough(passthroughHandle);
+                        passthroughHandle=XR_NULL_HANDLE;
+                    }
+                }else{
+                    LOGE("xrCreatePassthroughFB failed=%d",int(r));
+                }
+            }
+        }
+        if(supportsAlphaBlend){
+            mrBlendMode=XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND;
+            blendMode=startPt?mrBlendMode:(supportsOpaqueBlend?XR_ENVIRONMENT_BLEND_MODE_OPAQUE:mrBlendMode);
+            LOGI("MR_MODE=ALPHA_BLEND startPt=%d blendMode=%d",startPt?1:0,int(blendMode));
+        }else{
+            mrBlendMode=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+            blendMode=mrBlendMode;
+            LOGI("MR_MODE=OPAQUE_ONLY");
+        }
+    }
+    void setPassthroughRunning(bool run){
+        if(!passthroughActive||run==ptRunning)return;
+        ptRunning=run;
+        if(run){
+            if(pfnPassthroughStart)pfnPassthroughStart(passthroughHandle);
+            if(pfnPassthroughLayerResume)pfnPassthroughLayerResume(passthroughLayer);
+        }else{
+            if(pfnPassthroughPause)pfnPassthroughPause(passthroughHandle);
+        }
+        geometryChanged=true;
+        LOGI("PASSTHROUGH running=%d",run?1:0);
+    }
     void init() {
         PFN_xrInitializeLoaderKHR load=nullptr;
         XR(xrGetInstanceProcAddr(XR_NULL_HANDLE,"xrInitializeLoaderKHR",reinterpret_cast<PFN_xrVoidFunction*>(&load)));
@@ -84,7 +191,8 @@ struct Theater {
         int skyType=enable(XR_KHR_COMPOSITION_LAYER_EQUIRECT2_EXTENSION_NAME)?2:
             enable(XR_KHR_COMPOSITION_LAYER_EQUIRECT_EXTENSION_NAME)?1:0;
         cylinderSupported = enable(XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME);
-        LOGI("Extensions=%u bd=%d ultra=%d cylinder=%d",n,bd,ultra,cylinderSupported);
+        hasPassthroughExt = enable(XR_FB_PASSTHROUGH_EXTENSION_NAME);
+        LOGI("Extensions=%u bd=%d ultra=%d cylinder=%d fbPassthrough=%d",n,bd,ultra,cylinderSupported,hasPassthroughExt?1:0);
         XrInstanceCreateInfoAndroidKHR android{XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR};
         android.applicationVM=app.vm;android.applicationActivity=app.activity;
         XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO};
@@ -115,6 +223,7 @@ struct Theater {
         XrSessionCreateInfo sci{XR_TYPE_SESSION_CREATE_INFO};
         sci.systemId=system;sci.next=&binding;
         XR(xrCreateSession(instance,&sci,&session));
+        initPassthrough();
         refresh.init(instance,session,rateControl);
         XrReferenceSpaceCreateInfo ref{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
         ref.poseInReferenceSpace.orientation.w=1;
@@ -372,6 +481,9 @@ void main(){
                 }
             }else if(buf.type==XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB){
                 refresh.changed(*reinterpret_cast<XrEventDataDisplayRefreshRateChangedFB*>(&buf));
+            }else if(buf.type==XR_TYPE_EVENT_DATA_PASSTHROUGH_STATE_CHANGED_FB){
+                auto flags=reinterpret_cast<XrEventDataPassthroughStateChangedFB*>(&buf)->flags;
+                LOGI("PASSTHROUGH event flags=0x%llx",(unsigned long long)flags);
             }else if(buf.type==XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING)app.requestStop();
             else if(buf.type==XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING)app.center++;
             else if(buf.type==XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED)controls->profile();
@@ -701,9 +813,29 @@ void main(){
         const bool edgeChanged=curEdge!=drawnEdgeMode||std::abs(curFade-drawnFadeStrength)>1e-4f;
         const bool filmAlpha=true;
         const auto visibility=[](int i){return i?XR_EYE_VISIBILITY_RIGHT:XR_EYE_VISIBILITY_LEFT;};
-        if(lake){
+        // Smooth gradual fade transition between VR Lake (envAlpha=1) and MR Passthrough (envAlpha=0).
+        const auto envNow=Clock::now();
+        const float envDt=std::clamp(float(std::chrono::duration<double>(envNow-lastEnvTick).count()),0.f,0.05f);
+        lastEnvTick=envNow;
+        const bool wantPt=app.passthrough.load();
+        const float targetT=wantPt?0.f:1.f;
+        constexpr float kEnvFadeSec=0.55f;
+        if(envAnimT<targetT)envAnimT=std::min(targetT,envAnimT+envDt/kEnvFadeSec);
+        else if(envAnimT>targetT)envAnimT=std::max(targetT,envAnimT-envDt/kEnvFadeSec);
+        envAlpha=envAnimT*envAnimT*(3.f-2.f*envAnimT);
+        const bool needPt=(wantPt||envAlpha<0.999f);
+        if(passthroughActive)setPassthroughRunning(needPt);
+        blendMode=needPt?mrBlendMode:(supportsOpaqueBlend?XR_ENVIRONMENT_BLEND_MODE_OPAQUE:mrBlendMode);
+        if(needPt && passthroughActive && passthroughLayer!=XR_NULL_HANDLE && room(1)){
+            layers.passthrough(passthroughLayer);
+        }
+        if(lake && envAlpha>0.002f){
             const uint32_t skyLayers=lake->layout==0?uint32_t(std::max(lake->faces,1)):1u;
-            if(room(skyLayers))lake->submit(layers,local,views);
+            if(room(skyLayers)){
+                const bool blending=needPt && envAlpha<0.999f;
+                lake->renderAlpha(blending?envAlpha:1.f);
+                lake->submit(layers,local,views,blending);
+            }
         }
         if(film){
             auto pose=pointing.film.pose(origin);
@@ -883,7 +1015,7 @@ void main(){
             LayerList layers;
             XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO};
             end.displayTime=state.predictedDisplayTime;
-            end.environmentBlendMode=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+            end.environmentBlendMode=blendMode;
             if(state.shouldRender&&render(state.predictedDisplayTime,layers)){
                 end.layerCount=layers.count;end.layers=layers.headers;
             }
@@ -909,6 +1041,10 @@ void main(){
         controls.reset();
         lake.reset();
         renderSet.reset();
+        if(passthroughLayer!=XR_NULL_HANDLE && pfnDestroyPassthroughLayer)
+            pfnDestroyPassthroughLayer(passthroughLayer);
+        if(passthroughHandle!=XR_NULL_HANDLE && pfnDestroyPassthrough)
+            pfnDestroyPassthrough(passthroughHandle);
         if(scene)glDeleteProgram(scene);
         if(view)xrDestroySpace(view);
         if(local)xrDestroySpace(local);

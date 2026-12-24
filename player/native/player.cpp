@@ -142,6 +142,12 @@ JNI_FN(newDanmaku)(JNIEnv* env,jobject self){
         app->danmakuSerial++;
     }
 }
+JNI_FN(passthroughMode)(JNIEnv* env,jobject self,jboolean enabled){
+    if(auto app=get(env,self)){
+        app->passthrough=enabled;
+        LOGI("PASSTHROUGH requested=%d",enabled?1:0);
+    }
+}
 JNI_FN(activeVideo)(JNIEnv* env,jobject self,jboolean active){
     if(auto app=get(env,self)) app->playing=active;
 }

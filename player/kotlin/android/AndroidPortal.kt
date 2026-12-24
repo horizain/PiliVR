@@ -124,6 +124,7 @@ class AndroidPortal(private val app:MainActivity): PortalHost {
     fun api(): Catalogue = ui.api
     fun playbackRate(): Float = ui.shelf.playbackRate
     fun autoNext(): Boolean = ui.shelf.autoNext
+    fun passthroughMode(): Boolean = ui.shelf.passthroughMode
     fun danmakuEnabled(): Boolean = ui.shelf.danmakuEnabled
     fun danmakuArea(): Float = ui.shelf.danmakuArea
     fun danmakuConfig(): DanmakuConfig = ui.danmakuConfig()
@@ -186,7 +187,8 @@ class AndroidPortal(private val app:MainActivity): PortalHost {
             danmakuFontScale = ui.shelf.danmakuFontScale, danmakuAlpha = ui.shelf.danmakuAlpha,
             danmakuSpeed = ui.shelf.danmakuSpeed,
             systemIpdTenths = app.systemTenths, convBias = app.convBiasSteps,
-            curvedScreen = app.curvedScreen, headParallax = app.headParallax, decoupledDepth = app.decoupledDepth)
+            curvedScreen = app.curvedScreen, headParallax = app.headParallax, decoupledDepth = app.decoupledDepth,
+            passthroughMode = ui.shelf.passthroughMode)
     }
     override fun redraw() {
         if ((app.browsing() || app.theaterActive()) && !app.dead && app.resumed) app.repaint()

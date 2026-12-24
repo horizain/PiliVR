@@ -15,7 +15,7 @@ data class NowPlaying @JvmOverloads constructor(val title:String, val elapsed:Lo
                       val interpolate:Boolean=true,val captions:Int=0,val edgeMode:Int=1,
                       val fadeStrength:Float=0.16f,val playlistOpen:Boolean=false,val stereoFormat:Int=0,
                       val audioOffsetMs:Int=0, val playbackRate:Float=1.0f, val danmakuEnabled:Boolean=true,
-                      val danmakuArea:Float=0.50f, val isLive:Boolean=false)
+                      val danmakuArea:Float=0.50f, val isLive:Boolean=false, val passthroughMode:Boolean=false)
 
 object Cinema {
     const val PLAY=5
@@ -41,6 +41,7 @@ object Cinema {
     const val DOCK_LOCAL=205
     const val DOCK_FOCUS=206
     const val DOCK_DANMAKU=207
+    const val DOCK_PASSTHROUGH=208
     const val STEREO_FORMAT_BASE=210
     const val AUDIO_OFFSET_LESS=216
     const val AUDIO_OFFSET_MORE=217
@@ -95,32 +96,37 @@ object Cinema {
         c.gradient(Box(pill.x+48,pill.y+1,pill.w-96,2),1,0x38ffffff,0x00ffffff,true)
 
         val cy=pill.cy
-        val home=Box(112,cy-28,56,56)
+        val home=Box(112,cy-28,52,56)
         c.fill(home,28,0x14ffffff)
         c.icon(Icon.BACK,home.cx,home.cy,28,white)
         hit(DOCK_HOME,home)
 
-        val split=Box(176,cy-28,56,56)
+        val split=Box(170,cy-28,52,56)
         c.veil(split,state.playlistOpen,useLens=false)
         c.icon(Icon.SPLIT,split.cx,split.cy,30,white)
         hit(DOCK_TOGGLE_LIST,split)
 
-        c.fill(Box(240,cy-28,200,56),28,0x22ffffff)
+        c.fill(Box(228,cy-28,172,56),28,0x22ffffff)
         val glassOn=state.edgeMode==EdgeMode.GLASS.code
-        val glass=Box(245,cy-24,93,48)
-        val fade=Box(342,cy-24,93,48)
+        val glass=Box(232,cy-24,80,48)
+        val fade=Box(316,cy-24,80,48)
         if(glassOn){c.fill(glass,24,0xffffffff.toInt());c.edge(glass,24,0x66ffffff,1f)}
         else c.fill(glass,24,0x10ffffff)
-        mid("玻璃框",glass.cx,glass.cy,20,if(glassOn)0xff1d2430.toInt() else white,glassOn)
+        mid("玻璃框",glass.cx,glass.cy,19,if(glassOn)0xff1d2430.toInt() else white,glassOn)
         if(!glassOn)c.fill(fade,24,0xffffffff.toInt())
-        mid("渐隐",fade.cx,fade.cy,20,if(!glassOn)0xff1d2430.toInt() else white,!glassOn)
+        mid("渐隐",fade.cx,fade.cy,19,if(!glassOn)0xff1d2430.toInt() else white,!glassOn)
         hit(DOCK_EDGE_GLASS,glass)
         hit(DOCK_EDGE_FADE,fade)
 
-        val local=Box(448,cy-28,144,56)
+        val pt=Box(406,cy-28,82,56)
+        c.veil(pt,state.passthroughMode,useLens=false)
+        mid(if(state.passthroughMode)"通透" else "沉浸",pt.cx,pt.cy,20,white,state.passthroughMode)
+        hit(DOCK_PASSTHROUGH,pt)
+
+        val local=Box(494,cy-28,98,56)
         c.fill(local,28,0x14ffffff)
-        c.icon(Icon.LOCAL,local.x+26,local.cy,26,white)
-        label("本地视频",local.x+44,local.cy,20)
+        c.icon(Icon.LOCAL,local.x+24,local.cy,24,white)
+        label("本地",local.x+42,local.cy,19)
         hit(DOCK_LOCAL,local)
 
         val flat=Box(600,cy-28,76,56)
@@ -389,7 +395,7 @@ object Cinema {
             List(3){INSPECT+it},listOf(INTERPOLATE,INTERPOLATE+1),List(3){CAPTIONS+it},
             listOf(AUDIO_OFFSET_LESS,AUDIO_OFFSET_MORE),listOf(CALIBRATE))
             else listOf(listOf(DOCK_HOME,DOCK_TOGGLE_LIST,DOCK_EDGE_GLASS,DOCK_EDGE_FADE,
-                DOCK_LOCAL,FLAT,DOCK_DANMAKU,MAP,OPTIONS,DOCK_FOCUS,PLAY))
+                DOCK_PASSTHROUGH,DOCK_LOCAL,FLAT,DOCK_DANMAKU,MAP,OPTIONS,DOCK_FOCUS,PLAY))
         val i=rows.indexOfFirst {current in it}
         if(i<0)return if(open) STRENGTH+strength.coerceIn(0,3) else PLAY
         if(key !in 6..9)return current

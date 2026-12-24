@@ -170,11 +170,20 @@ struct RenderSet {
 struct LayerList {
     XrCompositionLayerProjectionView views[2]{};
     XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+    XrCompositionLayerPassthroughFB passthroughLayer{XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB};
     XrCompositionLayerQuad quads[12]{};
     XrCompositionLayerCylinderKHR cylinders[4]{};
     uint32_t cylinderCount=0;
-    const XrCompositionLayerBaseHeader* headers[13]{};
+    const XrCompositionLayerBaseHeader* headers[15]{};
     uint32_t count=0;
+    void passthrough(XrPassthroughLayerFB layer){
+        require(count<14,"invalid passthrough submission");
+        passthroughLayer={XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB};
+        passthroughLayer.flags=XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+        passthroughLayer.space=XR_NULL_HANDLE;
+        passthroughLayer.layerHandle=layer;
+        headers[count++]=reinterpret_cast<const XrCompositionLayerBaseHeader*>(&passthroughLayer);
+    }
     void quad(XrSpace local,const Swap& sw,const XrPosef& pose,float width,XrEyeVisibility eye,bool alpha){
         require(count<12&&sw.valid,"invalid quad submission");
         auto& q=quads[count];

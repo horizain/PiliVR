@@ -185,6 +185,7 @@ struct App {
     std::atomic<uint64_t> subtitleSerial{0},subtitleResetSerial{0};
     std::atomic<bool> danmakuEnabled{false};
     std::atomic<uint64_t> danmakuSerial{0},danmakuResetSerial{0};
+    std::atomic<bool> passthrough{false};
     std::string cachePath;
 #ifdef PILI_DA2_VARIANT
     std::atomic<int> mode{518};

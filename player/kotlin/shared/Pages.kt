@@ -242,11 +242,15 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
             center(label, b.cx, b.cy + 8, 24, b.w - 10, if (selected) inkStrong else sub, selected)
             hit(key, b) { ui.go(route) }
         }
-        button("search", Box(1114, 23, 152, 60), "搜索", Icon.SEARCH, p.route in listOf(SEARCH, RESULTS), size = 23) {
+        button("search", Box(1102, 23, 98, 60), "搜索", Icon.SEARCH, p.route in listOf(SEARCH, RESULTS), size = 22) {
             if (p.route == RESULTS) ui.editSearch() else ui.go(SEARCH)
         }
-        circle("dual", 1278, 22, Icon.SPLIT, ui.theater.active, diameter = 60) { openDefaultTheater() }
-        circle("settings", 1350, 22, Icon.SLIDERS, p.route == SETTINGS, diameter = 60) { ui.go(SETTINGS) }
+        val ptOn = ui.shelf.passthroughMode
+        button("passthrough", Box(1208, 23, 76, 60), if (ptOn) "通透" else "沉浸", on = ptOn, size = 21) {
+            ui.togglePassthroughMode()
+        }
+        circle("dual", 1292, 24, Icon.SPLIT, ui.theater.active, diameter = 56) { openDefaultTheater() }
+        circle("settings", 1356, 24, Icon.SLIDERS, p.route == SETTINGS, diameter = 56) { ui.go(SETTINGS) }
         val av = Box(1422, 22, 62, 62)
         avatar(m?.avatar.orEmpty(), av)
         if (p.route == PROFILE) c.edge(av, 31, accent, 2.6f)

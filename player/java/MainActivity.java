@@ -48,6 +48,7 @@ public final class MainActivity extends Activity {
     private native void newSubtitle();
     private native void danmakuMode(boolean enabled);
     native void newDanmaku();
+    private native void passthroughMode(boolean enabled);
     private native void config(int width,int strength,int baseline,int spaceDepth,int convBias);
     private native void inspectDepth(int presentation);
     private native void interpolation(boolean enabled);
@@ -175,6 +176,7 @@ public final class MainActivity extends Activity {
                     applyConfig();
                     applyInterpolation();
                     syncEdgeNative();
+                    syncPassthroughNative();
                     syncTheaterNative();
                     reveal(8500);
                 }
@@ -384,6 +386,9 @@ public final class MainActivity extends Activity {
     private void syncEdgeNative(){
         if(booted&&!dead&&browser!=null)edgeStyle(browser.edgeModeCode(),browser.fadeStrength());
     }
+    private void syncPassthroughNative(){
+        if(booted&&!dead&&browser!=null)passthroughMode(browser.passthroughMode());
+    }
     private void syncTheaterNative(){
         if(!booted||dead||browser==null)return;
         if(theaterActive()){
@@ -473,6 +478,13 @@ public final class MainActivity extends Activity {
                 if(action==Cinema.DOCK_TOGGLE_LIST){browser.getUi().togglePlaylist();syncTheaterNative();reveal(6500);return;}
                 if(action==Cinema.DOCK_EDGE_GLASS){browser.getUi().setEdgeMode(EdgeMode.GLASS);syncEdgeNative();message("全局玻璃框模式");return;}
                 if(action==Cinema.DOCK_EDGE_FADE){browser.getUi().setEdgeMode(EdgeMode.FADE);syncEdgeNative();message("全局渐隐模式");return;}
+                if(action==Cinema.DOCK_PASSTHROUGH){
+                    boolean next=!browser.passthroughMode();
+                    browser.getUi().setPassthroughMode(next);
+                    syncPassthroughNative();
+                    message(next?"通透模式已开启":"沉浸星空已开启");
+                    repaint();return;
+                }
                 if(action==Cinema.DOCK_LOCAL){exitTheaterToRoute(Route.LOCAL);return;}
                 if(action==Cinema.DOCK_FOCUS){browser.getUi().setFocusMode(true);syncTheaterNative();hidePlayback();return;}
                 if(action==Cinema.DOCK_DANMAKU){
@@ -488,6 +500,7 @@ public final class MainActivity extends Activity {
                         float r=Cinema.playbackRates[action-Cinema.PLAYBACK_RATE_BASE];
                         browser.getUi().setPlaybackRate(r);
                         if(video!=null)video.setPlaybackRate(r);
+                        if(danmakuOverlay!=null)danmakuOverlay.setPlaybackRate(r);
                         message("倍速 "+r+"x");
                     }
                     repaint();return;
@@ -893,6 +906,7 @@ public final class MainActivity extends Activity {
         if(video!=null)video.setPlaybackRate(browser.playbackRate());
         applyConfig();syncAudioSync();syncTheaterNative();sync();
         if(danmakuOverlay!=null){
+            danmakuOverlay.setPlaybackRate(item.isLive()?1.0f:browser.playbackRate());
             long startPos=video!=null?video.startAt:Math.max(0L,ms);
             if(item.isLive())danmakuOverlay.openLive(item,browser.api());
             else if(!item.getLocal()&&item.getCid()>0)danmakuOverlay.openVod(item,browser.api(),startPos);
@@ -1202,6 +1216,11 @@ public final class MainActivity extends Activity {
                 syncAudioSync();repaint();return;
             case PLAYBACK_RATE:
                 if(video!=null)video.setPlaybackRate(value/100f);
+                if(danmakuOverlay!=null)danmakuOverlay.setPlaybackRate(value/100f);
+                repaint();return;
+            case PASSTHROUGH:
+                syncPassthroughNative();
+                browser.getUi().hint(value!=0?"通透模式已开启":"沉浸星空已开启");
                 repaint();return;
             case CURVED_SCREEN:
                 curvedScreen=value!=0;
