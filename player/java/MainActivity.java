@@ -431,7 +431,7 @@ public final class MainActivity extends Activity {
         boolean active3d=strength>0&&video.resolvedStereoMode()==0&&video.stereoOverride!=Playback.STEREO_2D;
         int extraDelayMs=(active3d&&booted&&!dead&&ldiMode!=0&&!video.isLive)?Math.max(0,Math.min(150,lookaheadDelayMs())):0;
         lastLookaheadDelayMs=extraDelayMs;
-        video.setAudioSync(active3d,65+extraDelayMs,browser.audioOffsetMs());
+        video.setAudioSync(active3d,65+extraDelayMs,browser.audioOffsetMs(),extraDelayMs);
         if(danmakuOverlay!=null)danmakuOverlay.setDisplayDelayMs(extraDelayMs);
     }
     private void syncDanmakuNative(){

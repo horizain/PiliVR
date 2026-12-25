@@ -16,7 +16,7 @@ struct VodRingSlot {
     float convState = 0.14f;
     float sceneScale = 1.0f;
     int w = 0, h = 0;
-    unsigned rgbTex = 0, smallTex = 0, preDepthTex = 0, fwdFlowTex = 0, revFlowTex = 0, overlayMaskTex = 0;
+    unsigned rgbTex = 0, halfRgbTex = 0, smallTex = 0, preDepthTex = 0, fwdFlowTex = 0, revFlowTex = 0, overlayMaskTex = 0;
     bool hasOverlayMask = false;
     std::vector<float> smoothDepth;
 };

@@ -119,6 +119,7 @@ struct Zip {
     GLuint small=0,depth=0,priorDepthTex=0;
     GLuint overlayMaskTex = 0;
     GLuint ldiBgTex=0, ldiFgTex=0, ldiRangeTex=0;
+    int ldiColorW=0, ldiColorH=0;
     bool ldiReady=false;
     GLuint prevSmall=0, propDepth[2]{};
     std::vector<uint8_t> rgba;
@@ -211,9 +212,15 @@ struct Zip {
         glTexSubImage2D(GL_TEXTURE_2D,0,0,0,w,h,GL_RED,GL_UNSIGNED_BYTE,data);
         glPixelStorei(GL_UNPACK_ALIGNMENT,4);
     }
-    void ensureLdiTextures(){
-        if(!ldiBgTex) ldiBgTex=makeTexture(w,h,GL_RGBA8);
-        if(!ldiFgTex) ldiFgTex=makeTexture(w,h,GL_RGBA8);
+    void ensureLdiTextures(int cw=960,int ch=540){
+        if(cw<=0||ch<=0){ cw=w; ch=h; }
+        if(ldiBgTex && (ldiColorW!=cw || ldiColorH!=ch)){
+            glDeleteTextures(1,&ldiBgTex); ldiBgTex=0;
+            glDeleteTextures(1,&ldiFgTex); ldiFgTex=0;
+        }
+        if(!ldiBgTex) ldiBgTex=makeTexture(cw,ch,GL_RGBA8);
+        if(!ldiFgTex) ldiFgTex=makeTexture(cw,ch,GL_RGBA8);
+        ldiColorW=cw; ldiColorH=ch;
         if(!ldiRangeTex){
             ldiRangeTex=makeTexture(w,h,GL_RGBA8);
             glActiveTexture(GL_TEXTURE0);
@@ -524,6 +531,8 @@ struct Movie {
     pilivr::VodLookaheadRing vodRing;
     pilivr::TemporalFrameParams vodTempParams[pilivr::VodLookaheadRing::kCapacity]{};
     int vodRgbW=0, vodRgbH=0, vodDepthW=0, vodDepthH=0;
+    static constexpr int kLdiColorW = 960;
+    static constexpr int kLdiColorH = 540;
 #if PILI_TEST
     VideoDiagnostics diag;
     bool gpuSurface=false;
@@ -653,9 +662,9 @@ struct Movie {
     void releaseVodRingTextures(){
         for(int i=0;i<pilivr::VodLookaheadRing::kCapacity;++i){
             auto& s=vodRing.slot(i);
-            GLuint texs[]={s.rgbTex,s.smallTex,s.preDepthTex,s.fwdFlowTex,s.revFlowTex,s.overlayMaskTex};
+            GLuint texs[]={s.rgbTex,s.halfRgbTex,s.smallTex,s.preDepthTex,s.fwdFlowTex,s.revFlowTex,s.overlayMaskTex};
             for(GLuint t:texs) if(t) glDeleteTextures(1,&t);
-            s.rgbTex=s.smallTex=s.preDepthTex=s.fwdFlowTex=s.revFlowTex=s.overlayMaskTex=0;
+            s.rgbTex=s.halfRgbTex=s.smallTex=s.preDepthTex=s.fwdFlowTex=s.revFlowTex=s.overlayMaskTex=0;
             s.hasOverlayMask=false;
         }
         vodRgbW=vodRgbH=vodDepthW=vodDepthH=0;
@@ -668,6 +677,7 @@ struct Movie {
             vodRgbW=rgbW; vodRgbH=rgbH; vodDepthW=dw; vodDepthH=dh;
         }
         if(!s.rgbTex) s.rgbTex=makeTexture(rgbW,rgbH,sourceFormat);
+        if(!s.halfRgbTex) s.halfRgbTex=makeTexture(kLdiColorW,kLdiColorH,GL_RGBA8);
         if(!s.smallTex) s.smallTex=makeTexture(dw,dh,GL_RGBA8);
         if(!s.preDepthTex) s.preDepthTex=makeTexture(dw,dh,GL_RGBA16F);
         if(motionReady){
@@ -1766,7 +1776,7 @@ void main(){
 #endif
         const DisparityPreset preset = DisparityPreset::fromInt(app.contentPreset.load());
         const bool ldiReq = app.ldiMode.load() != 0 && !useMotion && effectiveShift > 0.f && disparityGpu.init() && disparityGpu.hasLdi;
-        if (ldiReq) zip.ensureLdiTextures();
+        if (ldiReq) zip.ensureLdiTextures(kLdiColorW, kLdiColorH);
         const bool vodActive = ldiReq && !app.isLiveStream.load() && !interpolation && !pending.pausedOrPreview && app.playing.load();
         bool gpuOk = false;
         target = {true, rgb[pending.sourceIndex], pending.timestamp, zip.convState, zip.sceneScale};
@@ -1781,6 +1791,7 @@ void main(){
                 auto& ws = vodRing.slot(wIdx);
                 ensureVodSlotTextures(ws, zip.w, zip.h);
                 copyTex2d(rgb[pending.sourceIndex], ws.rgbTex, rgbW, rgbH);
+                copyTex2d(rgb[pending.sourceIndex], ws.halfRgbTex, kLdiColorW, kLdiColorH);
                 copyTex2d(zip.small, ws.smallTex, zip.w, zip.h);
                 if (pending.reproject && ws.fwdFlowTex && ws.revFlowTex) {
                     copyTex2d(motionMap[0], ws.fwdFlowTex, 120, 67);
@@ -1823,9 +1834,10 @@ void main(){
                 la.count = dec.futureCount;
                 for (int j = 0; j < dec.futureCount; ++j) {
                     const auto& fs = vodRing.slot(dec.futureSlots[j]);
-                    la.guideTex[j] = fs.smallTex;
+                    la.guideTex[j] = fs.halfRgbTex ? fs.halfRgbTex : fs.smallTex;
                     la.preDepthTex[j] = fs.preDepthTex;
                     la.fwdFlowTex[j] = fs.hasFlow ? fs.fwdFlowTex : 0;
+                    la.revFlowTex[j] = fs.hasFlow ? fs.revFlowTex : 0;
                 }
                 const float rShift = shift * rs.sceneScale;
                 const bool rGpuTemp = gpuTemporal && rShift > 0.f && vodTempParams[dec.renderSlot].enabled;
@@ -1834,7 +1846,8 @@ void main(){
                                          rGpuTemp ? &vodTempParams[dec.renderSlot] : nullptr,
                                          rs.hasFlow ? rs.fwdFlowTex : 0, rs.hasFlow ? rs.revFlowTex : 0,
                                          true, preset, true, rs.hasOverlayMask ? rs.overlayMaskTex : 0,
-                                         zip.ldiBgTex, zip.ldiFgTex, &la);
+                                         zip.ldiBgTex, zip.ldiFgTex, &la,
+                                         rs.halfRgbTex ? rs.halfRgbTex : rs.rgbTex, zip.ldiColorW, zip.ldiColorH);
                 zip.ldiReady = gpuOk;
                 target = {true, rs.rgbTex, rs.ptsNs, rs.convState, rs.sceneScale};
             } else {
@@ -1851,7 +1864,9 @@ void main(){
                                  runGpuTemp ? &zip.lastTempParams : nullptr,
                                  pending.reproject ? motionMap[0] : 0, pending.reproject ? motionMap[1] : 0, true,preset,
                                  ldiReq, overlayMaskPtr ? zip.overlayMaskTex : 0,
-                                 ldiReq ? zip.ldiBgTex : 0, ldiReq ? zip.ldiFgTex : 0);
+                                 ldiReq ? zip.ldiBgTex : 0, ldiReq ? zip.ldiFgTex : 0, nullptr,
+                                 ldiReq ? rgb[pending.sourceIndex] : 0,
+                                 ldiReq ? zip.ldiColorW : 0, ldiReq ? zip.ldiColorH : 0);
             zip.ldiReady = gpuOk && ldiReq;
         }
 #if PILI_TEST
@@ -2202,7 +2217,7 @@ void main(){
         int64_t lastInferPts=0; double lastInferMs=0.; int consecutivePropagated=0;
         bool hasAnchorDepth=false, hasPrevSmall=false, lumaSeeded=false;
         int propSlot=0, propagated=0;
-        auto stats=Clock::now(), fpsWin=Clock::now();
+        auto stats=Clock::now(), fpsWin=Clock::now(), lastSignalAt=Clock::now();
         int fpsRealCnt=0, fpsOutCnt=0,graphCount=0;
         uint64_t signalBase=0;
         double graphTotal=0,processTotal=0;
@@ -2269,14 +2284,16 @@ void main(){
             // A fresh SurfaceTexture signal is consumed after that capture.
             if(!pending.valid){
                 std::unique_lock lock(app.workMutex);
-                if(!app.cv.wait_for(lock,100ms,[&]{
+                const bool woken=app.cv.wait_for(lock,100ms,[&]{
                     return app.quit||app.signaled.load()!=got||app.revision.load()!=serial;
-                }))continue;
+                });
+                if(!woken && vodRing.pendingCount()==0) continue;
             }
             if(app.quit)break;
             const auto rev=app.revision.load(), signal=app.signaled.load();
             bool changed=rev!=serial;
             bool signalFresh=signal!=got;
+            if(signalFresh) lastSignalAt=Clock::now();
             serial=rev;
             int stream=app.stream,mode=app.mode,strength=app.strength,epoch=app.epoch;
             int baseline=app.baseline,spaceDepth=app.spaceDepth,W=app.renderWidth;
@@ -2326,6 +2343,7 @@ void main(){
                 disparityGpu.resetTemporal();
                 vodRing.reset();
                 app.ldiLookaheadDelayMs=0;
+                lastSignalAt=Clock::now();
                 frames=inferred=skips=pboMiss=pboWaits=prefetched=0;inferTotal=ncnnTotal=motionTotal=dispTotal=work=maxMs=0;stats=Clock::now();
                 fpsRealCnt=fpsOutCnt=graphCount=0;fpsWin=Clock::now();
                 graphTotal=processTotal=0;signalBase=signal;
@@ -2487,15 +2505,81 @@ void main(){
                     LOGI("DEPTH rendered=%d view=%d source=%dx%d",strength!=0||inspect,inspect,pzip.w,pzip.h);
                 flushFps(interpolation);
                 if(millis(stats)>3000){
-                    LOGI("VIDEO stream=%d mode=%d level=%d frames=%d inferred=%d skipped=%d fps=%.2f avg=%.2f max=%.2f infer=%.2f ncnn=%.2f mot=%.2f dispHostMs=%.2f pts=%lld eye=%dx%d pbo=async misses=%d scale=%.2f waits=%d prefetched=%d trackFps=%.3f signalFps=%.2f graphMs=%.2f propagated=%d dm=%d/%d/%llu/%llu/%d/%d/%d",
+                    char ldiLog[160]="";
+                    if(ldiModeNow!=0 && pzip.ldiReady){
+                        LdiStats lst{};
+                        if(disparityGpu.readLdiStats(lst)){
+                            const float pxDen=float(std::max(1,pzip.w*pzip.h));
+                            const float occDen=float(std::max<uint32_t>(1u,lst.occPx));
+                            std::snprintf(ldiLog,sizeof(ldiLog),
+                                " ldi=1 band=%.1f%% tiles=%u/%u l1a=%.1f%% l1b=%.1f%% l2=%.1f%% fb=%.1f%% aff=%u",
+                                100.f*float(lst.activeBandPx)/pxDen,
+                                lst.activeTiles,lst.totalTiles,
+                                100.f*float(lst.l1aHits)/occDen,
+                                100.f*float(lst.l1bHits)/occDen,
+                                100.f*float(lst.l2Hits)/occDen,
+                                100.f*float(lst.conflictFallbackPx)/pxDen,
+                                lst.bgAffineTier);
+                        }
+                    }
+                    LOGI("VIDEO stream=%d mode=%d level=%d frames=%d inferred=%d skipped=%d fps=%.2f avg=%.2f max=%.2f infer=%.2f ncnn=%.2f mot=%.2f dispHostMs=%.2f pts=%lld eye=%dx%d pbo=async misses=%d scale=%.2f waits=%d prefetched=%d trackFps=%.3f signalFps=%.2f graphMs=%.2f propagated=%d dm=%d/%d/%llu/%llu/%d/%d/%d%s",
                         stream,mode,strength,frames,inferred,skips,1000*frames/millis(stats),work/frames,maxMs,
                         inferTotal/inferred,ncnnTotal/inferred,motionTotal/inferred,dispTotal/inferred,
                         (long long)ppts,W,videoHeight(W),pboMiss,pzip.sceneScale,pboWaits,prefetched,app.trackFps.load(),signalFps,graphMs,propagated,
-                        danmakuTexture!=nullptr?1:0,app.danmakuEnabled.load()?1:0,(unsigned long long)app.danmakuSerial.load(),(unsigned long long)lastDanmaku,hasDanmaku?1:0,inspect,lastDanmakuRc);
+                        danmakuTexture!=nullptr?1:0,app.danmakuEnabled.load()?1:0,(unsigned long long)app.danmakuSerial.load(),(unsigned long long)lastDanmaku,hasDanmaku?1:0,inspect,lastDanmakuRc,ldiLog);
                     stats=Clock::now();frames=inferred=skips=pboMiss=pboWaits=prefetched=0;propagated=0;
                     inferTotal=ncnnTotal=motionTotal=dispTotal=work=maxMs=0;
                 }
                 if(tookSignal)continue;
+            }
+
+            // Pause / EOF drain: flush buffered VOD lookahead slots so playback stops on the exact latest frame.
+            const bool shouldFlushVod=!pending.valid && vodRing.pendingCount()>0 && !signalFresh && !videoSbs &&
+                strength>0 && ldiModeNow!=0 && !isLiveNow && !interpolation &&
+                disparityGpu.init() && disparityGpu.hasLdi &&
+                (!app.playing.load() || millis(lastSignalAt)>=250.0);
+            if(shouldFlushVod){
+                Zip& fzip=getZip(mode);
+                fzip.ensureLdiTextures(kLdiColorW,kLdiColorH);
+                const float fAspect=app.aspect.load();
+                const float fShift=fovSafeShift(strength,baseline,1.f,spaceDepth);
+                const DisparityPreset fPreset=DisparityPreset::fromInt(app.contentPreset.load());
+                while(vodRing.pendingCount()>0 && !app.quit &&
+                      app.signaled.load()==got && app.revision.load()==serial){
+                    const auto dec=vodRing.flushNext();
+                    if(!dec.emitReady || dec.renderSlot<0) break;
+                    const auto& rs=vodRing.slot(dec.renderSlot);
+                    LdiLookaheadInputs la{};
+                    la.count=dec.futureCount;
+                    for(int j=0;j<dec.futureCount;++j){
+                        const auto& fs=vodRing.slot(dec.futureSlots[j]);
+                        la.guideTex[j]=fs.halfRgbTex ? fs.halfRgbTex : fs.smallTex;
+                        la.preDepthTex[j]=fs.preDepthTex;
+                        la.fwdFlowTex[j]=fs.hasFlow ? fs.fwdFlowTex : 0;
+                        la.revFlowTex[j]=fs.hasFlow ? fs.revFlowTex : 0;
+                    }
+                    const float rShift=fShift*rs.sceneScale;
+                    const bool rGpuTemp=rShift>0.f && disparityGpu.hasImgStore && vodTempParams[dec.renderSlot].enabled;
+                    if(!rGpuTemp) disparityGpu.resetTemporal();
+                    const bool okFlush=disparityGpu.run(
+                        rs.smoothDepth.data(),rs.smallTex,fzip.depth,rs.w,rs.h,rShift,fAspect,
+                        rGpuTemp ? &vodTempParams[dec.renderSlot] : nullptr,
+                        rs.hasFlow ? rs.fwdFlowTex : 0, rs.hasFlow ? rs.revFlowTex : 0,
+                        true,fPreset,true,rs.hasOverlayMask ? rs.overlayMaskTex : 0,
+                        fzip.ldiBgTex,fzip.ldiFgTex,&la,
+                        rs.halfRgbTex ? rs.halfRgbTex : rs.rgbTex, fzip.ldiColorW, fzip.ldiColorH);
+                    fzip.ldiReady=okFlush;
+                    if(!okFlush) break;
+                    int fSlot=reserveFrame();
+                    if(fSlot<0) break;
+                    auto& frame=app.frames[fSlot];
+                    draw2d(frame,rs.rgbTex,fzip.depth,W,fAspect,strength,baseline,inspect,spaceDepth,
+                           stereoModeNow,rs.convState,rs.sceneScale,&fzip,coverFit,edgeMode,fadeStrength);
+                    if(!publish(frame,fSlot,stream,mode,strength,rs.ptsNs,count,Clock::now())) break;
+                    frames++; fpsOutCnt++;
+                }
+                if(vodRing.pendingCount()==0) app.ldiLookaheadDelayMs=0;
+                continue;
             }
 
             if(!latched&&!signalFresh&&!changed)continue;

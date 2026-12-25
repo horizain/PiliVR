@@ -240,6 +240,7 @@ void testResetPreservesTextures() {
         VodRingSlot& s = ring.slot(i);
         s.occupied = true;
         s.rgbTex = 100 + i;
+        s.halfRgbTex = 150 + i;
         s.smallTex = 200 + i;
         s.preDepthTex = 300 + i;
         s.fwdFlowTex = 400 + i;
@@ -259,6 +260,7 @@ void testResetPreservesTextures() {
         const VodRingSlot& s = ring.slot(i);
         check(!s.occupied, "reset clears occupied flag");
         check(s.rgbTex == static_cast<unsigned>(100 + i) &&
+                  s.halfRgbTex == static_cast<unsigned>(150 + i) &&
                   s.smallTex == static_cast<unsigned>(200 + i) &&
                   s.preDepthTex == static_cast<unsigned>(300 + i) &&
                   s.fwdFlowTex == static_cast<unsigned>(400 + i) &&
