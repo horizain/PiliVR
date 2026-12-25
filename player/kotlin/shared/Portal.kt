@@ -16,13 +16,14 @@ data class Options(val depth: Int = 518, val level: Int = 2, val eye: Int = 2400
                    val danmakuSpeed: Float = 1.0f,
                    val systemIpdTenths: Int = 640, val convBias: Int = 0,
                    val curvedScreen: Boolean = false, val headParallax: Boolean = true, val decoupledDepth: Boolean = true,
-                   val passthroughMode: Boolean = false, val ldiMode: Int = 0)
+                   val passthroughMode: Boolean = false, val ldiMode: Int = 0,
+                   val contentPreset: Int = 0, val hudMask: Boolean = false)
 enum class Action {
     PICK, PICK_FOLDER, KEYBOARD, DISPLAY, IPD, QUALITY, LEVEL, CENTER, RESUME, AUDIO, RESTART, EXIT, CLEAR_HISTORY, INTERPOLATE, SPACE_DEPTH,
     EDGE_MODE, FADE_STRENGTH, STEREO_FORMAT, AUDIO_OFFSET, TOGGLE_DUAL, TOGGLE_PLAYLIST, TOGGLE_DOCK,
     FOCUS_MODE, RESCAN_FOLDERS, REMOVE_FOLDER, TOGGLE_SETTINGS,
     PLAYBACK_RATE, AUTO_NEXT, DANMAKU_CONFIG, IPD_PRESET, CONV_BIAS, IPD_SYSTEM,
-    CURVED_SCREEN, HEAD_PARALLAX, DECOUPLED_DEPTH, PASSTHROUGH, LDI_MODE
+    CURVED_SCREEN, HEAD_PARALLAX, DECOUPLED_DEPTH, PASSTHROUGH, LDI_MODE, CONTENT_PRESET, HUD_MASK
 }
 
 interface PortalHost {

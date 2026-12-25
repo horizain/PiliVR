@@ -61,6 +61,10 @@ public final class MainActivity extends Activity {
     private native void edgeStyle(int mode,float strength);
     private native void immersiveConfig(boolean curvedScreen,boolean headParallax,boolean decoupledDepth);
     private native void ldiMode(int mode);
+    private native void contentPreset(int preset);
+    private native void hudMask(boolean enabled);
+    native void streamLive(boolean isLive);
+    private native int lookaheadDelayMs();
     private native void theaterLayout(boolean dualPane,boolean playlistOpen,boolean settingsOpen,boolean dockOpen,boolean coverFit);
     private native void playlistPanel(Bitmap bitmap,int[] targets);
     private native void settingsPanel(Bitmap bitmap,int[] targets);
@@ -88,6 +92,8 @@ public final class MainActivity extends Activity {
     boolean interpolationEnabled,interpolationAvailable;
     boolean curvedScreen=false, headParallax=true, decoupledDepth=true;
     int ldiMode=0; // 0=OFF (default gray-release), 1=Source-Space Local Two-Layer LDI
+    int contentPreset=0;
+    boolean hudMaskEnabled=false;
     boolean quickSettings;
     int captionMode;
     int inspection=0,playFocus=0;
@@ -97,6 +103,7 @@ public final class MainActivity extends Activity {
     int convBiasSteps=0,draftConvSteps=0;
     long seekPreview=-1;
     int mode=Flags.STAGE_A?518:384,strength=2,savedStrength=2,spaceDepth=100,selected=0;
+    int lastLookaheadDelayMs=-1;
     long until=0,noteUntil=0,saveAt=0,statsAt=0;
     int testStream=-1;
     int previousCommand=-1;
@@ -117,6 +124,10 @@ public final class MainActivity extends Activity {
                 if(video!=null&&now>=statsAt&&(Flags.TEST||allowed())){
                     video.stats();statsAt=now+(Flags.TEST?1000:3000);
                 }
+                if(video!=null&&video.started&&booted&&!dead){
+                    int curDelay=(ldiMode!=0&&!video.isLive)?Math.max(0,Math.min(150,lookaheadDelayMs())):0;
+                    if(curDelay!=lastLookaheadDelayMs) syncAudioSync();
+                }
                 if(!menu&&!hidden)repaint();
             }
             ui.postDelayed(this,400);
@@ -134,6 +145,12 @@ public final class MainActivity extends Activity {
         ldiMode=Math.max(0,Math.min(1,library.prefs.getInt("ldiMode",0)));
         if(getIntent().hasExtra("ldiMode"))
             ldiMode=Math.max(0,Math.min(1,getIntent().getIntExtra("ldiMode",ldiMode)));
+        contentPreset=Math.max(0,Math.min(1,library.prefs.getInt("contentPreset",0)));
+        hudMaskEnabled=library.prefs.getBoolean("hudMask",false);
+        if(getIntent().hasExtra("contentPreset"))
+            contentPreset=Math.max(0,Math.min(1,getIntent().getIntExtra("contentPreset",contentPreset)));
+        if(getIntent().hasExtra("hudMask"))
+            hudMaskEnabled=getIntent().getBooleanExtra("hudMask",hudMaskEnabled);
         browser=new AndroidPortal(this);
         danmakuOverlay=new DanmakuOverlay(()->video!=null?video.time():0L, ()->{if(booted&&!dead)newDanmaku();});
         danmakuOverlay.setConfig(browser.danmakuConfig());
@@ -169,6 +186,8 @@ public final class MainActivity extends Activity {
             if(!getIntent().hasExtra("testWidth"))mode=Flags.STAGE_A?518:384;
             strength=savedStrength=2;virtualTenths=0;
             ldiMode=Math.max(0,Math.min(1,getIntent().getIntExtra("ldiMode",0)));
+            contentPreset=Math.max(0,Math.min(1,getIntent().getIntExtra("contentPreset",0)));
+            hudMaskEnabled=getIntent().getBooleanExtra("hudMask",false);
         }
         SurfaceView view=new SurfaceView(this);
         view.getHolder().addCallback(new SurfaceHolder.Callback(){
@@ -181,6 +200,8 @@ public final class MainActivity extends Activity {
                     subtitles(captionMode);
                     applyConfig();
                     applyLdiMode();
+                    applyContentPreset();
+                    applyHudMask();
                     applyInterpolation();
                     syncEdgeNative();
                     syncPassthroughNative();
@@ -408,7 +429,10 @@ public final class MainActivity extends Activity {
     private void syncAudioSync(){
         if(video==null||browser==null)return;
         boolean active3d=strength>0&&video.resolvedStereoMode()==0&&video.stereoOverride!=Playback.STEREO_2D;
-        video.setAudioSync(active3d,65,browser.audioOffsetMs());
+        int extraDelayMs=(active3d&&booted&&!dead&&ldiMode!=0&&!video.isLive)?Math.max(0,Math.min(150,lookaheadDelayMs())):0;
+        lastLookaheadDelayMs=extraDelayMs;
+        video.setAudioSync(active3d,65+extraDelayMs,browser.audioOffsetMs());
+        if(danmakuOverlay!=null)danmakuOverlay.setDisplayDelayMs(extraDelayMs);
     }
     private void syncDanmakuNative(){
         if(booted&&!dead&&browser!=null){
@@ -546,10 +570,25 @@ public final class MainActivity extends Activity {
                     repaint();return;
                 }
                 if(action==Cinema.LDI_MODE||action==Cinema.LDI_MODE+1){
-                    ldiMode=(action==Cinema.LDI_MODE+1)?1:0;
+                    ldiMode=(action==Cinema.LDI_MODE+1)?1:(ldiMode==0?1:0);
                     if(!muted)library.prefs.edit().putInt("ldiMode",ldiMode).apply();
                     applyLdiMode();
+                    syncAudioSync();
                     message(ldiMode!=0?"双层轮廓 LDI：开（灰度）":"双层轮廓 LDI：关");
+                    repaint();return;
+                }
+                if(action==Cinema.CONTENT_PRESET){
+                    contentPreset=contentPreset==0?1:0;
+                    if(!muted)library.prefs.edit().putInt("contentPreset",contentPreset).apply();
+                    applyContentPreset();
+                    message(contentPreset!=0?"动漫优化：开":"动漫优化：关");
+                    repaint();return;
+                }
+                if(action==Cinema.HUD_MASK){
+                    hudMaskEnabled=!hudMaskEnabled;
+                    if(!muted)library.prefs.edit().putBoolean("hudMask",hudMaskEnabled).apply();
+                    applyHudMask();
+                    message(hudMaskEnabled?"HUD 隔离：开":"HUD 隔离：关");
                     repaint();return;
                 }
                 if(action>=Cinema.CAPTIONS&&action<Cinema.CAPTIONS+3){
@@ -637,10 +676,25 @@ public final class MainActivity extends Activity {
                     reveal(5500);return;
                 }
                 if(action==Cinema.LDI_MODE || action==Cinema.LDI_MODE+1){
-                    ldiMode=(action==Cinema.LDI_MODE+1)?1:0;
+                    ldiMode=(action==Cinema.LDI_MODE+1)?1:(ldiMode==0?1:0);
                     if(!muted)library.prefs.edit().putInt("ldiMode",ldiMode).apply();
                     applyLdiMode();
+                    syncAudioSync();
                     message(ldiMode!=0?"双层轮廓 LDI：开（灰度）":"双层轮廓 LDI：关");
+                    reveal(5500);return;
+                }
+                if(action==Cinema.CONTENT_PRESET){
+                    contentPreset=contentPreset==0?1:0;
+                    if(!muted)library.prefs.edit().putInt("contentPreset",contentPreset).apply();
+                    applyContentPreset();
+                    message(contentPreset!=0?"动漫优化：开":"动漫优化：关");
+                    reveal(5500);return;
+                }
+                if(action==Cinema.HUD_MASK){
+                    hudMaskEnabled=!hudMaskEnabled;
+                    if(!muted)library.prefs.edit().putBoolean("hudMask",hudMaskEnabled).apply();
+                    applyHudMask();
+                    message(hudMaskEnabled?"HUD 隔离：开":"HUD 隔离：关");
                     reveal(5500);return;
                 }
                 if(action>=Cinema.SPACE_DEPTH && action<Cinema.SPACE_DEPTH+4){
@@ -746,6 +800,8 @@ public final class MainActivity extends Activity {
     }
     void applyImmersiveConfig(){ if(booted&&!dead) immersiveConfig(curvedScreen,headParallax,decoupledDepth); }
     void applyLdiMode(){ if(booted&&!dead) ldiMode(ldiMode); }
+    void applyContentPreset(){ if(booted&&!dead) contentPreset(contentPreset); }
+    void applyHudMask(){ if(booted&&!dead) hudMask(hudMaskEnabled); }
     synchronized void updateSurfaceSize(int w,int h){
         if(dead||texture==null)return;
         int cw=Math.max(64,Math.min(3840,w));
@@ -1266,7 +1322,20 @@ public final class MainActivity extends Activity {
                 ldiMode=value!=0?1:0;
                 if(!muted)library.prefs.edit().putInt("ldiMode",ldiMode).apply();
                 applyLdiMode();
+                syncAudioSync();
                 message(ldiMode!=0?"双层轮廓 LDI：开（灰度）":"双层轮廓 LDI：关");
+                repaint();return;
+            case CONTENT_PRESET:
+                contentPreset=value!=0?1:0;
+                if(!muted)library.prefs.edit().putInt("contentPreset",contentPreset).apply();
+                applyContentPreset();
+                message(contentPreset!=0?"动漫优化：开":"动漫优化：关");
+                repaint();return;
+            case HUD_MASK:
+                hudMaskEnabled=value!=0;
+                if(!muted)library.prefs.edit().putBoolean("hudMask",hudMaskEnabled).apply();
+                applyHudMask();
+                message(hudMaskEnabled?"HUD 隔离：开":"HUD 隔离：关");
                 repaint();return;
             case AUTO_NEXT:
                 repaint();return;

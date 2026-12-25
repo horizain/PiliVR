@@ -424,19 +424,36 @@ int main() {
         const std::string pagesKt    = readText("player/kotlin/shared/Pages.kt");
         const std::string cinemaKt   = readText("player/kotlin/shared/Cinema.kt");
         assert(commonCode.find("std::atomic<int> ldiMode{0};") != std::string::npos);
+        assert(commonCode.find("std::atomic<bool> isLiveStream{false};") != std::string::npos);
+        assert(commonCode.find("std::atomic<int> ldiLookaheadDelayMs{0};") != std::string::npos);
         assert(playerCode.find("JNI_FN(ldiMode)") != std::string::npos);
+        assert(playerCode.find("JNI_FN(streamLive)") != std::string::npos);
+        assert(playerCode.find("MainActivity_lookaheadDelayMs") != std::string::npos);
         assert(videoCode.find("uBandRange") != std::string::npos);
         assert(videoCode.find("uLdiEnabled") != std::string::npos);
         assert(videoCode.find("evalLocalLdiOrBase") != std::string::npos);
         assert(videoCode.find("ensureLdiTextures") != std::string::npos);
+        assert(videoCode.find("vod_lookahead_ring.h") != std::string::npos);
+        assert(videoCode.find("computePreDepth") != std::string::npos);
         assert(gpuCode.find("buildLdiBandRange") != std::string::npos);
         assert(gpuCode.find("pLdiDecompose") != std::string::npos);
         assert(gpuCode.find("pLdiBgFg") != std::string::npos);
+        assert(gpuCode.find("LdiLookaheadInputs") != std::string::npos);
         assert(mainJava.find("private native void ldiMode(int mode);") != std::string::npos);
+        assert(mainJava.find("private native void contentPreset(int preset);") != std::string::npos);
+        assert(mainJava.find("private native void hudMask(boolean enabled);") != std::string::npos);
+        assert(mainJava.find("native void streamLive(boolean isLive);") != std::string::npos);
+        assert(mainJava.find("private native int lookaheadDelayMs();") != std::string::npos);
         assert(mainJava.find("case LDI_MODE:") != std::string::npos);
+        assert(mainJava.find("case CONTENT_PRESET:") != std::string::npos);
+        assert(mainJava.find("case HUD_MASK:") != std::string::npos);
         assert(pagesKt.find("Action.LDI_MODE") != std::string::npos);
+        assert(pagesKt.find("Action.CONTENT_PRESET") != std::string::npos);
+        assert(pagesKt.find("Action.HUD_MASK") != std::string::npos);
         assert(cinemaKt.find("const val LDI_MODE=165") != std::string::npos);
-        std::cout << "PASS [11] Local LDI default-OFF toggle (ldiMode=0), JNI, Java/UI & GLES 3.1 wiring\n";
+        assert(cinemaKt.find("const val CONTENT_PRESET") != std::string::npos);
+        assert(cinemaKt.find("const val HUD_MASK") != std::string::npos);
+        std::cout << "PASS [11] Local LDI + VOD lookahead + contentPreset/hudMask JNI, Java/UI & GLES 3.1 wiring\n";
     }
 
     std::cout << "ALL 11 STAGE B COMMERCIAL-GRADE QUALITY & SYMMETRY TESTS PASSED\n";

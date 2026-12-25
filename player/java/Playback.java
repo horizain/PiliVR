@@ -100,6 +100,7 @@ final class Playback {
                     " tracks="+(network.getAudio().isEmpty()?1:2));
             }
             app.movie(seq,aspect,true);
+            app.streamLive(isLive);
             app.sourceSize(seq,width,height);
             app.stereoVideo(fullSbs);
             app.stereoMode(resolvedStereoMode());
@@ -370,6 +371,7 @@ final class Playback {
     void close(){
         save();
         app.movie(0,16f/9,true);
+        app.streamLive(false);
         if(player!=null){
             MediaPlayer p=player;
             player=null;

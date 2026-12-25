@@ -375,9 +375,15 @@ object PortalTest {
         h.tap("interpolate"); check(h.action == Action.INTERPOLATE)
         run {
             check(!h.option.curvedScreen && h.option.headParallax && h.option.decoupledDepth && h.option.ldiMode == 0)
-            for (key in listOf("curvedScreen", "headParallax", "decoupledDepth", "ldiMode")) {
+            check(h.option.contentPreset == 0 && !h.option.hudMask) { "contentPreset and hudMask must default to OFF" }
+            val rightCards = listOf(Box(784, 208, 712, 248), Box(784, 468, 712, 180),
+                Box(784, 660, 712, 196), Box(784, 868, 712, 364))
+            for (key in listOf("curvedScreen", "headParallax", "decoupledDepth", "ldiMode", "contentPreset", "hudMask")) {
                 val t = u.targets.firstOrNull { it.key == key } ?: error("Missing $key on SETTINGS")
-                check(t.box.x >= 808 && t.box.r <= 1472) { "$key outside right settings cards: ${t.box}" }
+                check(t.box.x >= 808 && t.box.r <= 1472) { "$key outside right settings x bounds: ${t.box}" }
+                check(rightCards.any { c -> t.box.x >= c.x && t.box.r <= c.r && t.box.y >= c.y && t.box.b <= c.b }) {
+                    "$key outside right settings glass cards: ${t.box}"
+                }
             }
             h.tap("curvedScreen"); check(h.action == Action.CURVED_SCREEN && h.option.curvedScreen)
             h.tap("curvedScreen"); check(h.action == Action.CURVED_SCREEN && !h.option.curvedScreen)
@@ -387,6 +393,10 @@ object PortalTest {
             h.tap("decoupledDepth"); check(h.action == Action.DECOUPLED_DEPTH && h.option.decoupledDepth)
             h.tap("ldiMode"); check(h.action == Action.LDI_MODE && h.option.ldiMode == 1)
             h.tap("ldiMode"); check(h.action == Action.LDI_MODE && h.option.ldiMode == 0)
+            h.tap("contentPreset"); check(h.action == Action.CONTENT_PRESET && h.option.contentPreset == 1)
+            h.tap("contentPreset"); check(h.action == Action.CONTENT_PRESET && h.option.contentPreset == 0)
+            h.tap("hudMask"); check(h.action == Action.HUD_MASK && h.option.hudMask)
+            h.tap("hudMask"); check(h.action == Action.HUD_MASK && !h.option.hudMask)
             val all = u.targets
             for ((i, a) in all.withIndex()) {
                 for (b in all.drop(i + 1)) {
@@ -435,7 +445,7 @@ object PortalTest {
             addAll((0..4).map { Cinema.STEREO_FORMAT_BASE + it })
             addAll((0..2).map { Cinema.INSPECT + it })
             add(Cinema.INTERPOLATE); add(Cinema.INTERPOLATE + 1)
-            add(Cinema.LDI_MODE); add(Cinema.LDI_MODE + 1)
+            add(Cinema.LDI_MODE); add(Cinema.CONTENT_PRESET); add(Cinema.HUD_MASK)
             addAll((0..2).map { Cinema.CAPTIONS + it })
             addAll((0..4).map { Cinema.PLAYBACK_RATE_BASE + it })
             addAll((0..3).map { Cinema.DANMAKU_AREA_BASE + it })
@@ -444,6 +454,11 @@ object PortalTest {
         }
         check(ssIds.containsAll(expectedSsIds)) { "Side settings missing ids: ${expectedSsIds - ssIds}" }
         check(Cinema.SCREEN !in ssIds) { "Side settings must not contain SCREEN" }
+        check(Cinema.LDI_MODE + 1 !in ssIds) { "Side settings must not keep legacy LDI_MODE+1 pill" }
+        for (id in listOf(Cinema.LDI_MODE, Cinema.CONTENT_PRESET, Cinema.HUD_MASK)) {
+            val b = ssBoxes.first { it[0] == id }
+            check(b[4] - b[2] >= 40) { "Quality enhancement pill height below 40: $b" }
+        }
         val calBox = ssBoxes.first { it[0] == Cinema.CALIBRATE }
         check(calBox[3] - calBox[1] >= 380) { "CALIBRATE button is not full width: $calBox" }
         checkPanelHits(ssBoxes, 420, 820, "sideSettings", minH = 40)
@@ -983,14 +998,35 @@ object PortalTest {
         checkCinemaBoxes(lBoxes, 1536, 640, "dockLive")
         lImg.flush()
 
-        // Cinema.drawSideSettings: PLAYBACK_RATE_BASE, DANMAKU_AREA_BASE and LDI_MODE rows rendered.
+        // Cinema.drawSideSettings: PLAYBACK_RATE_BASE, DANMAKU_AREA_BASE and quality enhancement pills rendered.
         val (sImg, sRaw) = h.paintSideSettings(baseState, 420)
         val sBoxes = sRaw.toList().chunked(5)
         val sIds = sBoxes.map { it[0] }.toSet()
         check((0..4).all { Cinema.PLAYBACK_RATE_BASE + it in sIds }) { "Missing playback rate pills" }
         check((0..3).all { Cinema.DANMAKU_AREA_BASE + it in sIds }) { "Missing danmaku area pills" }
-        check(Cinema.LDI_MODE in sIds && Cinema.LDI_MODE + 1 in sIds) { "Missing LDI_MODE pills" }
+        check(Cinema.LDI_MODE in sIds && Cinema.CONTENT_PRESET in sIds && Cinema.HUD_MASK in sIds) {
+            "Missing LDI_MODE / CONTENT_PRESET / HUD_MASK pills"
+        }
+        for (id in listOf(Cinema.LDI_MODE, Cinema.CONTENT_PRESET, Cinema.HUD_MASK)) {
+            val b = sBoxes.first { it[0] == id }
+            check(b[4] - b[2] >= 40) { "Quality enhancement pill height below 40: $b" }
+        }
         checkCinemaBoxes(sBoxes, 420, 820, "sideSettings", minH = 40)
+        run {
+            val start = Cinema.navigate(true, 0, 0, 2, true)
+            val queue = java.util.ArrayDeque<Int>().apply { add(start) }
+            val seen = mutableSetOf(start)
+            while (queue.isNotEmpty()) {
+                val id = queue.removeFirst()
+                for (key in 6..9) {
+                    val next = Cinema.navigate(true, id, key, 2, true)
+                    if (seen.add(next)) queue.add(next)
+                }
+            }
+            check(Cinema.LDI_MODE in seen && Cinema.CONTENT_PRESET in seen && Cinema.HUD_MASK in seen) {
+                "Theater side-settings navigation must reach all three quality pills: $seen"
+            }
+        }
         sImg.flush()
 
         // playNextInTheater auto-advances queue to next item (local and web tracks).

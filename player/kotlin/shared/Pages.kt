@@ -997,7 +997,13 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
         }
 
         glass(Box(784, 468, 712, 180), 28)
-        line("空间深度与帧率增强", 808, 504, 26, 420, ink, true)
+        line("空间深度与帧率增强", 808, 504, 26, 280, ink, true)
+        button("contentPreset", Box(1096, 478, 180, 48), "动漫优化", on = o.contentPreset != 0, size = 19) {
+            ui.host.act(Action.CONTENT_PRESET, if (o.contentPreset != 0) 0 else 1)
+        }
+        button("hudMask", Box(1288, 478, 184, 48), "HUD 隔离", on = o.hudMask, size = 19) {
+            ui.host.act(Action.HUD_MASK, if (o.hudMask) 0 else 1)
+        }
         line("空间深度", 808, 542, 22, 160, sub, true)
         line("${o.spaceDepth}%", 968, 542, 22, 120, accent, true)
         button("decoupledDepth", Box(1180, 532, 140, 54), "60fps 解耦", on = o.decoupledDepth, size = 19) { ui.host.act(Action.DECOUPLED_DEPTH, if (o.decoupledDepth) 0 else 1) }

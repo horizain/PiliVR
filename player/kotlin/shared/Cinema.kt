@@ -16,7 +16,7 @@ data class NowPlaying @JvmOverloads constructor(val title:String, val elapsed:Lo
                       val fadeStrength:Float=0.16f,val playlistOpen:Boolean=false,val stereoFormat:Int=0,
                       val audioOffsetMs:Int=0, val playbackRate:Float=1.0f, val danmakuEnabled:Boolean=true,
                       val danmakuArea:Float=0.50f, val isLive:Boolean=false, val passthroughMode:Boolean=false,
-                      val ldiMode:Int=0)
+                      val ldiMode:Int=0, val contentPreset:Int=0, val hudMask:Boolean=false)
 
 object Cinema {
     const val PLAY=5
@@ -33,6 +33,8 @@ object Cinema {
     const val SPACE_DEPTH=150
     const val INTERPOLATE=160
     const val LDI_MODE=165
+    const val CONTENT_PRESET = 167
+    const val HUD_MASK = 168
     const val CAPTIONS=170
     const val REWIND=141
     const val FORWARD=142
@@ -360,10 +362,10 @@ object Cinema {
             pill(Box(10+i*204,477,196,40),name,(if(state.interpolate)1 else 0)==i,INTERPOLATE+i)
         }
 
-        label("双层轮廓 (LDI 灰度)",534)
-        interpLabels.forEachIndexed { i,name ->
-            pill(Box(10+i*204,540,196,40),name,(if(state.ldiMode!=0)1 else 0)==i,LDI_MODE+i)
-        }
+        label("画质增强 (灰度)",534)
+        pill(Box(10,540,126,40),"双层 LDI",state.ldiMode!=0,LDI_MODE)
+        pill(Box(147,540,126,40),"动漫优化",state.contentPreset!=0,CONTENT_PRESET)
+        pill(Box(284,540,126,40),"HUD 隔离",state.hudMask,HUD_MASK)
 
         label("字幕处理",597)
         val capLabels=listOf("关闭","硬字幕","内封")
@@ -399,7 +401,7 @@ object Cinema {
         if(!theater)return navigate(open,current,key,strength)
         val rows=if(open)listOf(listOf(OPTIONS),List(4){STRENGTH+it},depths,
             List(5){STEREO_FORMAT_BASE+it},List(5){PLAYBACK_RATE_BASE+it},List(4){DANMAKU_AREA_BASE+it},
-            List(3){INSPECT+it},listOf(INTERPOLATE,INTERPOLATE+1),listOf(LDI_MODE,LDI_MODE+1),List(3){CAPTIONS+it},
+            List(3){INSPECT+it},listOf(INTERPOLATE,INTERPOLATE+1),listOf(LDI_MODE,CONTENT_PRESET,HUD_MASK),List(3){CAPTIONS+it},
             listOf(AUDIO_OFFSET_LESS,AUDIO_OFFSET_MORE),listOf(CALIBRATE))
             else listOf(listOf(DOCK_HOME,DOCK_TOGGLE_LIST,DOCK_EDGE_GLASS,DOCK_EDGE_FADE,
                 DOCK_PASSTHROUGH,DOCK_LOCAL,FLAT,DOCK_DANMAKU,MAP,OPTIONS,DOCK_FOCUS,PLAY))

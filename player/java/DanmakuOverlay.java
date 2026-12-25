@@ -47,6 +47,7 @@ public final class DanmakuOverlay {
     private volatile boolean playing, isLive, activeMedia, shutdown, loggedFirstDraw, loggedDrawErr;
     private volatile boolean useHardwareCanvas = true;
     private volatile float playbackRate = 1.0f;
+    private volatile long displayDelayMs = 0L;
     private volatile long activeCid;
     private long anchorVideoMs, anchorUptimeMs, lastRawVideoMs, lastSmoothMs;
     private boolean smoothClockValid;
@@ -145,8 +146,10 @@ public final class DanmakuOverlay {
         smoothClockValid = false;
     }
 
+    public void setDisplayDelayMs(long delayMs) { displayDelayMs = Math.max(0L, Math.min(300L, delayMs)); }
+
     private long smoothVodTimeMs() {
-        long raw = timeSource != null ? timeSource.nowMs() : 0L;
+        long raw = Math.max(0L, (timeSource != null ? timeSource.nowMs() : 0L) - displayDelayMs);
         long up = SystemClock.uptimeMillis();
         float rate = playbackRate;
         boolean jumped = false;
