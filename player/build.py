@@ -1,4 +1,4 @@
-"""Reproducible local debug APK. DA2 R3 Response 1234 518 and E4 448 by default. Use --model for the legacy build."""
+"""Reproducible local debug APK. DA2 R4 518 and E4 448 by default. Use --model for the legacy build."""
 import argparse
 import hashlib
 from pathlib import Path
@@ -204,7 +204,7 @@ if __name__=="__main__":
     variants=args.add_mutually_exclusive_group()
     variants.add_argument("--e4-trial",choices=["raw","shared",*E4_TILE_HASHES],
                           help="Isolated 30 fps demo with pinned E4 448 and selected 518 context")
-    variants.add_argument("--da2", choices=["e4","u8","mp","qat","a16","e5","e6","e7","e8"], help="Default a16 contexts: E4 448 and R3 Response 1234 518 (e7 uses E6 weights, e8 adds motion)")
+    variants.add_argument("--da2", choices=["e4","u8","mp","qat","a16","e5","e6","e7","e8"], help="Default a16 contexts: E4 448 and R4 518 (e7 uses E6 weights, e8 adds motion)")
     variants.add_argument("--model",choices=["stock","edge01","dance160","final_temporal"],help="Opt into the legacy model set")
     opts=args.parse_args()
     TRIAL=opts.e4_trial
