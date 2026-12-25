@@ -117,6 +117,8 @@ struct Zip {
     ActiveFrameRect lastActiveRect{};
     GLuint small=0,depth=0,priorDepthTex=0;
     GLuint overlayMaskTex = 0;
+    GLuint ldiBgTex=0, ldiFgTex=0, ldiRangeTex=0;
+    bool ldiReady=false;
     GLuint prevSmall=0, propDepth[2]{};
     std::vector<uint8_t> rgba;
     std::vector<float> smooth,lastLuma,previousDepth,previousLuma,motFwdF,motRevF;
@@ -182,7 +184,8 @@ struct Zip {
         LOGI("ZipDepth %dx%d %s ready %.0f ms",w,h,usingQnn?"QNN-HTP-V69":"Vulkan",millis(t));
     }
     ~Zip(){glDeleteTextures(1,&small);glDeleteTextures(1,&depth);glDeleteTextures(1,&priorDepthTex);
-        glDeleteTextures(1,&prevSmall);glDeleteTextures(2,propDepth);glDeleteTextures(1,&overlayMaskTex);}
+        glDeleteTextures(1,&prevSmall);glDeleteTextures(2,propDepth);glDeleteTextures(1,&overlayMaskTex);
+        glDeleteTextures(1,&ldiBgTex);glDeleteTextures(1,&ldiFgTex);glDeleteTextures(1,&ldiRangeTex);}
     void retainMotionPrior(){
         // Normal stabilization owns its history. A valid midpoint also needs
         // the previous maps while normalization overwrites both current maps.
@@ -203,7 +206,20 @@ struct Zip {
         if(!overlayMaskTex)overlayMaskTex=makeTexture(w,h,GL_R8);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D,overlayMaskTex);
+        glPixelStorei(GL_UNPACK_ALIGNMENT,1);
         glTexSubImage2D(GL_TEXTURE_2D,0,0,0,w,h,GL_RED,GL_UNSIGNED_BYTE,data);
+        glPixelStorei(GL_UNPACK_ALIGNMENT,4);
+    }
+    void ensureLdiTextures(){
+        if(!ldiBgTex) ldiBgTex=makeTexture(w,h,GL_RGBA8);
+        if(!ldiFgTex) ldiFgTex=makeTexture(w,h,GL_RGBA8);
+        if(!ldiRangeTex){
+            ldiRangeTex=makeTexture(w,h,GL_RGBA8);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D,ldiRangeTex);
+            glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+        }
     }
     static float luma709(const uint8_t* p){
         return (0.2126f*p[0]+0.7152f*p[1]+0.0722f*p[2])*(1.f/255.f);
@@ -489,6 +505,7 @@ struct Movie {
     GLint stereoTransform=-1,stereoMovie=-1,stereoDepth=-1,stereoOffset=-1;
     GLint stereo2dMovie=-1,stereo2dDepth=-1,stereo2dOffset=-1,stereo2dConv=-1,stereo2dSbs=-1,stereo2dEye=-1,stereo2dRect=-1,stereo2dEyeOrigin=-1;
     GLint stereo2dInvMovieSize=-1,stereo2dEdgeMode=-1,stereo2dFadeStrength=-1;
+    GLint stereo2dBandRange=-1,stereo2dBgFilled=-1,stereo2dFgClean=-1,stereo2dLdiEnabled=-1;
     GLint intermediateMid=-1,intermediateOffset=-1,intermediateConv=-1,intermediateEye=-1,intermediateEyeOrigin=-1;
     GLint intermediateInvMovieSize=-1,intermediateInvFlowSize=-1,intermediateEdgeMode=-1,intermediateFadeStrength=-1,intermediateRect=-1;
     GLint stereo2dHeadParallax=-1,intermediateHeadParallax=-1;
@@ -828,6 +845,8 @@ void main(){vec3 c=texture(src,uv).rgb;color=vec4(vec3(dot(c,vec3(.2126,.7152,.0
         stereo2d=program(R"glsl(#version 300 es
 precision highp float;
 uniform highp sampler2D movie,depthMap;
+uniform highp sampler2D uBandRange,uBgFilled,uFgClean;
+uniform int uLdiEnabled;
 uniform float offset,convBase;
 uniform int sbs,eye;
 uniform vec4 sourceRect;
@@ -955,6 +974,150 @@ float sampleDepthJbu(vec2 q, float absOff){
     return mix(dV0, dV1, f.x);
 }
 
+vec4 fetchLdiCtrlVert(int col, int y0, int y1, float fy){
+    vec4 a = texelFetch(depthMap, ivec2(col, y0), 0);
+    if(y0 == y1) return a;
+    vec4 b = texelFetch(depthMap, ivec2(col, y1), 0);
+    bool aOn = a.a >= 0.03;
+    bool bOn = b.a >= 0.03;
+    if(aOn && bOn) return mix(a, b, fy);
+    if(aOn) return vec4(mix(a.r, b.r, fy), a.g, a.b, a.a * (1.0 - fy));
+    if(bOn) return vec4(mix(a.r, b.r, fy), b.g, b.b, b.a * fy);
+    return vec4(mix(a.r, b.r, fy), a.g, a.b, 0.0);
+}
+
+// Pruned source-space continuous-interval two-layer LDI evaluator.
+// Out-of-band pixels (rMin == 0 on both bracket rows, ~85%+) return sampleAdaptive(baseUv).
+vec3 evalLocalLdiOrBase(vec2 p, vec2 baseUv, float s, float absOff, float hpY){
+    ivec2 dSize = textureSize(depthMap, 0);
+    vec2 fSize = vec2(max(dSize, ivec2(1)));
+    int dx = clamp(int(p.x * fSize.x), 0, dSize.x - 1);
+    float fyFull = clamp(p.y * fSize.y - 0.5, 0.0, fSize.y - 1.001);
+    int y0 = int(floor(fyFull));
+    int y1 = min(y0 + 1, dSize.y - 1);
+    float fy = fyFull - float(y0);
+
+    ivec4 rng0 = ivec4(floor(texelFetch(uBandRange, ivec2(dx, y0), 0) * 255.0 + 0.5));
+    ivec4 rng1 = (y1 != y0) ? ivec4(floor(texelFetch(uBandRange, ivec2(dx, y1), 0) * 255.0 + 0.5)) : rng0;
+    int rMin0 = (eye == 0) ? rng0.r : rng0.b;
+    int rMax0 = (eye == 0) ? rng0.g : rng0.a;
+    int rMin1 = (eye == 0) ? rng1.r : rng1.b;
+    int rMax1 = (eye == 0) ? rng1.g : rng1.a;
+    if(rMin0 == 0 && rMin1 == 0) return sampleAdaptive(baseUv);
+    int rMin = (rMin0 == 0) ? rMin1 : ((rMin1 == 0) ? rMin0 : min(rMin0, rMin1));
+    int rMax = max(rMax0, rMax1);
+
+    int uLo = clamp(dx + rMin - 128, 0, dSize.x - 2);
+    int uHi = clamp(dx + rMax - 128, uLo, dSize.x - 2);
+    int maxEnd = min(uHi, uLo + 16);
+
+    float targetX = p.x * fSize.x;
+    float bestFgD = -1e5, fgU = p.x, fgConf = 0.0;
+    vec4 bestFgTap = vec4(0.0);
+    bool fgHit = false, fgConflict = false;
+    float bestBgD = -1e5, bgU = p.x, bgConf = 0.0;
+    bool bgHit = false;
+
+    vec4 c0 = fetchLdiCtrlVert(uLo, y0, y1, fy);
+    for(int k = uLo; k <= maxEnd; ++k){
+        vec4 c1 = fetchLdiCtrlVert(k + 1, y0, y1, fy);
+        float u0 = float(k) + 0.5;
+        float u1 = float(k + 1) + 0.5;
+        if(max(c0.a, c1.a) >= 0.03){
+            // [1] Foreground continuous interval intersection (nearest-layer wins; premultiplied alpha).
+            if(abs(c1.g - c0.g) <= 0.12){
+                float x0 = u0 - s * fSize.x * comfortableDisp(c0.g - 0.5 - convBase, absOff);
+                float x1 = u1 - s * fSize.x * comfortableDisp(c1.g - 0.5 - convBase, absOff);
+                float lo = min(x0, x1), hi = max(x0, x1);
+                if(targetX >= lo && targetX <= hi){
+                    float denom = x1 - x0;
+                    float t = (abs(denom) > 1e-5) ? clamp((targetX - x0) / denom, 0.0, 1.0) : 0.5;
+                    float dHit = mix(c0.g, c1.g, t);
+                    float uCand = clamp(mix(u0, u1, t) / fSize.x, 0.0, 1.0);
+                    float yCand = clamp(p.y - hpY * comfortableDisp(dHit - 0.5 - convBase, absOff), 0.0, 1.0);
+                    vec4 fgTap = texture(uFgClean, vec2(uCand, yCand));
+                    if(fgTap.a > 0.01){
+                        if(fgHit && abs(dHit - bestFgD) > 0.06) fgConflict = true;
+                        if(dHit > bestFgD){
+                            bestFgD = dHit;
+                            fgU = uCand;
+                            fgConf = mix(c0.a, c1.a, t);
+                            bestFgTap = fgTap;
+                            fgHit = true;
+                        }
+                    }
+                }
+            }
+            // [2] Background continuous interval intersection (un-dragged BG + unified hidden BG).
+            if(abs(c1.b - c0.b) <= 0.12){
+                float x0 = u0 - s * fSize.x * comfortableDisp(c0.b - 0.5 - convBase, absOff);
+                float x1 = u1 - s * fSize.x * comfortableDisp(c1.b - 0.5 - convBase, absOff);
+                float lo = min(x0, x1), hi = max(x0, x1);
+                if(targetX >= lo && targetX <= hi){
+                    float denom = x1 - x0;
+                    float t = (abs(denom) > 1e-5) ? clamp((targetX - x0) / denom, 0.0, 1.0) : 0.5;
+                    float dHit = mix(c0.b, c1.b, t);
+                    if(dHit > bestBgD){
+                        bestBgD = dHit;
+                        bgU = clamp(mix(u0, u1, t) / fSize.x, 0.0, 1.0);
+                        bgConf = mix(c0.a, c1.a, t);
+                        bgHit = true;
+                    }
+                }
+            }
+        }
+        c0 = c1;
+    }
+
+    if(fgConflict || (!fgHit && !bgHit)) return sampleAdaptive(baseUv);
+
+    // Depth-buffer Z-test: if hidden dBg from a nearby cliff projected underneath solid
+    // out-of-band foreground (outside R_FG), the nearer solid foreground occludes that BG.
+    if(!fgHit && bgHit){
+        vec4 baseCtrl = texture(depthMap, baseUv);
+        if(baseCtrl.a < 0.30 && baseCtrl.r > bestBgD + 0.035){
+            return sampleAdaptive(baseUv);
+        }
+    }
+
+    float fgA = fgHit ? clamp(bestFgTap.a, 0.0, 1.0) : 0.0;
+    vec3 fgPremul = vec3(0.0);
+    if(fgHit){
+        float fgY = clamp(p.y - hpY * comfortableDisp(bestFgD - 0.5 - convBase, absOff), 0.0, 1.0);
+        float coreBlend = smoothstep(0.68, 0.92, fgA);
+        if(coreBlend <= 0.001){
+            fgPremul = bestFgTap.rgb;
+        }else if(coreBlend >= 0.999){
+            fgPremul = sampleAdaptive(vec2(fgU, fgY)) * fgA;
+        }else{
+            fgPremul = mix(bestFgTap.rgb, sampleAdaptive(vec2(fgU, fgY)) * fgA, coreBlend);
+        }
+    }
+
+    vec3 bgCol = vec3(0.0);
+    if(fgA < 0.995){
+        if(bgHit){
+            float bgY = clamp(p.y - hpY * comfortableDisp(bestBgD - 0.5 - convBase, absOff), 0.0, 1.0);
+            vec2 uvBg = vec2(bgU, bgY);
+            vec4 bgFill = texture(uBgFilled, uvBg);
+            if(bgFill.a <= 0.005){
+                bgCol = sampleAdaptive(uvBg);
+            }else if(bgFill.a >= 0.995){
+                bgCol = bgFill.rgb;
+            }else{
+                bgCol = mix(sampleAdaptive(uvBg), bgFill.rgb, bgFill.a);
+            }
+        }else{
+            bgCol = sampleAdaptive(baseUv);
+        }
+    }
+
+    vec3 ldiCol = clamp(fgPremul + (1.0 - fgA) * bgCol, 0.0, 1.0);
+    float wLdi = clamp(max(fgConf, bgConf), 0.0, 1.0);
+    if(wLdi >= 0.999) return ldiCol;
+    return mix(sampleAdaptive(baseUv), ldiCol, wLdi);
+}
+
 void main(){
     float y=1.-uv.y;
     if(sbs==1||sbs==2){
@@ -1002,7 +1165,12 @@ void main(){
     }
     float clampedX = clamp(finalX, rect.x, rect.x + rect.z);
     float clampedY = clamp(finalY, rect.y, rect.y + rect.w);
-    vec3 fg=sampleAdaptive(vec2(clampedX, clampedY));
+    vec3 fg;
+    if(uLdiEnabled!=0 && rect.z>=0.999 && rect.w>=0.999){
+        fg=evalLocalLdiOrBase(p, vec2(clampedX, clampedY), s, offset, hpY);
+    }else{
+        fg=sampleAdaptive(vec2(clampedX, clampedY));
+    }
 
     // Dynamic Cinema Floating Stereo Window: prevent VR Stereo Window Violation
     // on near-protruding foreground touching outer eye borders without rubber squeezing.
@@ -1249,6 +1417,10 @@ void main(){
         stereo2dEdgeMode=uniform(stereo2d,"edgeMode");
         stereo2dFadeStrength=uniform(stereo2d,"fadeStrength");
         stereo2dHeadParallax=uniform(stereo2d,"headParallax");
+        stereo2dBandRange=uniform(stereo2d,"uBandRange");
+        stereo2dBgFilled=uniform(stereo2d,"uBgFilled");
+        stereo2dFgClean=uniform(stereo2d,"uFgClean");
+        stereo2dLdiEnabled=uniform(stereo2d,"uLdiEnabled");
         const char* samplerNames[]={"A","B","DA","DB","F","R"};
         for(int i=0;i<6;i++) intermediateSamplers[i]=uniform(intermediate,samplerNames[i]);
         intermediateMid=uniform(intermediate,"mid");intermediateOffset=uniform(intermediate,"offset");
@@ -1547,9 +1719,14 @@ void main(){
         diag.begin("disp",zip.w);
 #endif
         const DisparityPreset preset = DisparityPreset::fromInt(app.contentPreset.load());
+        const bool ldiReq = app.ldiMode.load() != 0 && !useMotion && effectiveShift > 0.f && disparityGpu.init() && disparityGpu.hasLdi;
+        if (ldiReq) zip.ensureLdiTextures();
         const bool gpuOk=disparityGpu.run(zip.smooth.data(),zip.small,zip.depth,zip.w,zip.h,effectiveShift,aspect,
                              runGpuTemp ? &zip.lastTempParams : nullptr,
-                             pending.reproject ? motionMap[0] : 0, pending.reproject ? motionMap[1] : 0, true,preset);
+                             pending.reproject ? motionMap[0] : 0, pending.reproject ? motionMap[1] : 0, true,preset,
+                             ldiReq, overlayMaskPtr ? zip.overlayMaskTex : 0,
+                             ldiReq ? zip.ldiBgTex : 0, ldiReq ? zip.ldiFgTex : 0);
+        zip.ldiReady = gpuOk && ldiReq;
 #if PILI_TEST
         diag.end(gpuOk);
         gpuSurface=gpuOk;
@@ -1628,7 +1805,31 @@ void main(){
         glUniform1f(stereo2dConv,safeConv);
         glUniform1i(stereo2dSbs,sbs);
         const bool hpOn = app.headParallax.load() && !sbs && !inspection && shift > 0.f;
-        glUniform2f(stereo2dHeadParallax, hpOn ? app.headParallaxX.load() : 0.f, hpOn ? app.headParallaxY.load() : 0.f);
+        const float hpRawX = hpOn ? app.headParallaxX.load() : 0.f;
+        const float hpRawY = hpOn ? app.headParallaxY.load() : 0.f;
+        glUniform2f(stereo2dHeadParallax, hpRawX, hpRawY);
+        const float maxHpX = std::min(shift * 0.32f, std::max(0.f, 0.036f - shift));
+        const float hpXClamped = hpOn ? std::clamp(hpRawX, -maxHpX, maxHpX) : 0.f;
+        bool ldiUse = false;
+        if(app.ldiMode.load() != 0 && !sbs && !inspection && !useCover && shift > 0.f &&
+           captured && captured->ldiReady && depthTex == captured->depth &&
+           captured->ldiBgTex && captured->ldiFgTex && captured->ldiRangeTex){
+            ldiUse = disparityGpu.buildLdiBandRange(captured->ldiRangeTex, captured->ldiFgTex,
+                                                    captured->w, captured->h, shift, safeConv, hpXClamped);
+            glUseProgram(stereo2d);
+            glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, source);
+            glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, depthTex);
+        }
+        glUniform1i(stereo2dLdiEnabled, ldiUse ? 1 : 0);
+        if(ldiUse){
+            glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, captured->ldiRangeTex);
+            glUniform1i(stereo2dBandRange, 2);
+            glActiveTexture(GL_TEXTURE3); glBindTexture(GL_TEXTURE_2D, captured->ldiBgTex);
+            glUniform1i(stereo2dBgFilled, 3);
+            glActiveTexture(GL_TEXTURE4); glBindTexture(GL_TEXTURE_2D, captured->ldiFgTex);
+            glUniform1i(stereo2dFgClean, 4);
+            glActiveTexture(GL_TEXTURE0);
+        }
         const float dstAspect=float(w)/float(h);
         const float sa=std::max(aspect,0.01f);
         if(useCover){
@@ -1644,6 +1845,10 @@ void main(){
             glUniform2f(stereo2dEyeOrigin,float(vx),float(vy));
             glUniform1f(stereo2dOffset,shift);
             glDrawArrays(GL_TRIANGLES,0,3);
+        }
+        if(ldiUse){
+            for(int u=4;u>=2;--u){ glActiveTexture(GL_TEXTURE0+u); glBindTexture(GL_TEXTURE_2D,0); }
+            glActiveTexture(GL_TEXTURE0);
         }
         if(!inspection){
             if(!sbs && depthTex && captionBox && captured){
@@ -1859,7 +2064,7 @@ void main(){
     }
     void run() {
         int lastStream=-1,lastEpoch=-1,lastStrength=-1,lastMode=-1,lastBaseline=-1,lastSpaceDepth=-1,lastWidth=-1,lastInspect=-1,lastVideoSbs=-1;
-        int lastConvBias=0;
+        int lastConvBias=0,lastLdiMode=-1;
         uint64_t count=0,got=0,serial=0;
         int64_t timestamp=0,previousPts=0,sourcePeriod=0;
         bool latched=false,havePrevious=false,lastInterpolation=false;
@@ -1954,9 +2159,10 @@ void main(){
             bool videoSbs=stereoModeNow!=0;
             bool sourceChanged=stream!=lastStream||epoch!=lastEpoch;
             const int captionsNow=app.captionMode.load();
+            const int ldiModeNow=app.ldiMode.load();
             bool reset=sourceChanged||captionsNow!=lastCaptionMode||mode!=lastMode||strength!=lastStrength||
                 baseline!=lastBaseline||spaceDepth!=lastSpaceDepth||convBias!=lastConvBias||W!=lastWidth||
-                interpolation!=lastInterpolation||stereoModeNow!=lastVideoSbs;
+                interpolation!=lastInterpolation||stereoModeNow!=lastVideoSbs||ldiModeNow!=lastLdiMode;
             if(interpolation!=lastInterpolation)
                 LOGI("INTERPOLATE active=%d requested=%d capability=%d",interpolation?1:0,app.interpolate?1:0,motionReady?1:0);
             int inspect=app.inspection;
@@ -1985,7 +2191,7 @@ void main(){
 #if PILI_TEST
                 diag.reset();
 #endif
-                auto resetZip=[](std::unique_ptr<Zip>& z){ if(z){ z->history=false; z->stabilizer.reset(); z->lastTempParams=pilivr::TemporalFrameParams{}; } };
+                auto resetZip=[](std::unique_ptr<Zip>& z){ if(z){ z->history=false; z->ldiReady=false; z->stabilizer.reset(); z->lastTempParams=pilivr::TemporalFrameParams{}; } };
                 resetZip(z320); resetZip(z384); resetZip(z512); resetZip(z448); resetZip(z518);
                 disparityGpu.resetTemporal();
                 frames=inferred=skips=pboMiss=pboWaits=prefetched=0;inferTotal=ncnnTotal=motionTotal=dispTotal=work=maxMs=0;stats=Clock::now();
@@ -2022,7 +2228,7 @@ void main(){
             lastDanmakuEnabled=danmakuNow;
             lastStream=stream;lastEpoch=epoch;lastMode=mode;lastStrength=strength;
             lastBaseline=baseline;lastSpaceDepth=spaceDepth;lastConvBias=convBias;lastWidth=W;lastInterpolation=interpolation;
-            lastVideoSbs=stereoModeNow;
+            lastVideoSbs=stereoModeNow;lastLdiMode=ldiModeNow;
             const bool coverFit=app.coverFit.load();
             const int edgeMode=app.edgeMode.load();
             const float fadeStrength=app.fadeStrength.load();

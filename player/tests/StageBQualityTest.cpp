@@ -405,6 +405,33 @@ int main() {
         std::cout << "PASS [10] uOverlayMask, contentPreset/hudMask JNI & exclusion wiring\n";
     }
 
-    std::cout << "ALL 10 STAGE B COMMERCIAL-GRADE QUALITY & SYMMETRY TESTS PASSED\n";
+    // -------------------------------------------------------------------------
+    // [11] Source-space local two-layer LDI gray-release toggle & shader wiring
+    // -------------------------------------------------------------------------
+    {
+        auto readText = [](const char* path) {
+            std::ifstream in(path);
+            if (!in) in.open(std::string("../") + path);
+            std::ostringstream ss;
+            ss << in.rdbuf();
+            return ss.str();
+        };
+        const std::string commonCode = readText("player/native/common.h");
+        const std::string playerCode = readText("player/native/player.cpp");
+        const std::string videoCode  = readText("player/native/video.h");
+        const std::string gpuCode    = readText("player/native/disparity_gpu.h");
+        assert(commonCode.find("std::atomic<int> ldiMode{0};") != std::string::npos);
+        assert(playerCode.find("JNI_FN(ldiMode)") != std::string::npos);
+        assert(videoCode.find("uBandRange") != std::string::npos);
+        assert(videoCode.find("uLdiEnabled") != std::string::npos);
+        assert(videoCode.find("evalLocalLdiOrBase") != std::string::npos);
+        assert(videoCode.find("ensureLdiTextures") != std::string::npos);
+        assert(gpuCode.find("buildLdiBandRange") != std::string::npos);
+        assert(gpuCode.find("pLdiDecompose") != std::string::npos);
+        assert(gpuCode.find("pLdiBgFg") != std::string::npos);
+        std::cout << "PASS [11] Local LDI default-OFF toggle (ldiMode=0), JNI & GLES 3.1 wiring\n";
+    }
+
+    std::cout << "ALL 11 STAGE B COMMERCIAL-GRADE QUALITY & SYMMETRY TESTS PASSED\n";
     return 0;
 }

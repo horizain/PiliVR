@@ -354,6 +354,14 @@ JNI_FN(hudMask)(JNIEnv* env,jobject self,jboolean enabled){
         app->refresh();
     }
 }
+JNI_FN(ldiMode)(JNIEnv* env,jobject self,jint mode){
+    if(auto app=get(env,self)){
+        const int clamped=std::clamp(int(mode),0,1);
+        app->ldiMode=clamped;
+        LOGI("LDI_MODE=%d",clamped);
+        app->refresh();
+    }
+}
 JNI_FN(theaterLayout)(JNIEnv* env,jobject self,jboolean dualPane,jboolean playlistOpen,jboolean settingsOpen,jboolean dockOpen,jboolean coverFit){
     if(auto app=get(env,self)){
         {
