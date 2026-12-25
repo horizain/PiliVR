@@ -48,6 +48,8 @@ TIER_L2 = 3
 CLIFF_CUT_D = 0.08
 POOL_AGE_INF = 100000
 BAND_RADIUS = 7
+BAND_RADIUS_BG = 9
+BAND_RADIUS_FG = 5
 
 
 def _proj_disp_px(d_surf, w_out, shift, conv_base, eye):
@@ -260,14 +262,16 @@ class Frontend:
         self.conv_state = 0.14
         self.has_history = False
         self.prev_d_pre = None
+        self.prev_gray518 = None
 
     def reset(self):
         self.lo_state = self.hi_state = None
         self.has_history = False
         self.prev_d_pre = None
+        self.prev_gray518 = None
         self.conv_state = 0.14
 
-    def process(self, raw_depth, overlay_518, scene_cut):
+    def process(self, raw_depth, overlay_518, scene_cut, gray518=None):
         raw = np.asarray(raw_depth, 'f4')
         if raw.shape != (DH, DW):
             raw = _resize(raw, DW, DH, cv.INTER_LINEAR).astype('f4')
@@ -292,12 +296,19 @@ class Frontend:
             ind = distance_transform_edt(overlay_518, return_indices=True, return_distances=False)
             d_norm = d_norm[ind[0], ind[1]].astype('f4')
         if not scene_cut and self.has_history and self.prev_d_pre is not None:
-            close = np.abs(d_norm - self.prev_d_pre) < 0.06
-            d_pre = np.where(close, 0.85 * d_norm + 0.15 * self.prev_d_pre, d_norm).astype('f4')
+            d_diff = np.abs(d_norm - self.prev_d_pre)
+            if gray518 is not None and self.prev_gray518 is not None:
+                g_diff = np.abs(gray518.astype('f4') - self.prev_gray518.astype('f4'))
+                static_rgb = (g_diff < 8.0) & (d_diff < 0.06)
+                w_new = np.where(static_rgb, 0.30, np.where(d_diff < 0.05, 0.75, 1.0)).astype('f4')
+            else:
+                w_new = np.where(d_diff < 0.06, 0.65, 1.0).astype('f4')
+            d_pre = (w_new * d_norm + (1.0 - w_new) * self.prev_d_pre).astype('f4')
         else:
             d_pre = d_norm
         had_history = self.has_history
         self.prev_d_pre = d_pre.copy()
+        self.prev_gray518 = gray518.copy() if gray518 is not None else None
         self.has_history = True
         vals = d_pre[valid] if valid.any() else d_pre.ravel()
         p45, p80 = np.percentile(vals, [45.0, 80.0])
@@ -391,10 +402,10 @@ def source_visible_bg_mask(d_pre, ov518):
     far_local = cv.erode(d_pre, cv.getStructuringElement(cv.MORPH_ELLIPSE, (15, 15)))
     local_span = cv.dilate(d_pre, cv.getStructuringElement(cv.MORPH_ELLIPSE, (11, 11))) - \
         cv.erode(d_pre, cv.getStructuringElement(cv.MORPH_ELLIPSE, (11, 11)))
-    cliff = (grad > 0.016) & (local_span > 0.08)
+    cliff = (grad > 0.018) & (local_span > 0.09)
     valid = ~ov518
-    p65 = float(np.percentile(d_pre[valid], 65)) if valid.any() else 1.0
-    clean = (d_pre <= far_local + 0.04) & (d_pre <= p65 + 0.10) & ~_dilate(cliff, 5) & ~ov518
+    p75 = float(np.percentile(d_pre[valid], 75)) if valid.any() else 1.0
+    clean = (d_pre <= far_local + 0.06) & (d_pre <= p75 + 0.10) & ~_dilate(cliff, 2) & ~ov518
     return clean
 
 
@@ -408,7 +419,7 @@ def decompose_band(d_pre, ov518, flow_pair=None, prev_geom=None, scene_cut=False
     k11 = cv.getStructuringElement(cv.MORPH_ELLIPSE, (11, 11))
     span = cv.dilate(d_pre, k11) - cv.erode(d_pre, k11)
     ov_seed_excl = _dilate(ov518, 9)
-    cliff_seed = (grad > 0.024) & (span > 0.15) & ~ov_seed_excl
+    cliff_seed = (grad > 0.018) & (span > 0.12) & ~ov_seed_excl
 
     nx = gx / (grad + 1e-6)
     ny = gy / (grad + 1e-6)
@@ -469,8 +480,7 @@ def decompose_band(d_pre, ov518, flow_pair=None, prev_geom=None, scene_cut=False
             gconf = seed_conf[good]
             seed_bin = np.zeros((DH, DW), bool)
             seed_bin[gy_s, gx_s] = True
-            _, inds = distance_transform_edt(~seed_bin, return_indices=True)
-            band_zone = _dilate(seed_bin, BAND_RADIUS) & ~_dilate(ov518, 2)
+            dist_to_seed, inds = distance_transform_edt(~seed_bin, return_indices=True)
 
             seed_dfg = np.zeros((DH, DW), 'f4')
             seed_dbg = np.zeros((DH, DW), 'f4')
@@ -478,9 +488,35 @@ def decompose_band(d_pre, ov518, flow_pair=None, prev_geom=None, scene_cut=False
             seed_dfg[gy_s, gx_s] = near_med[good]
             seed_dbg[gy_s, gx_s] = far_med[good]
             seed_cnf[gy_s, gx_s] = gconf
-            d_fg_raw[band_zone] = seed_dfg[inds[0], inds[1]][band_zone]
-            d_bg_raw[band_zone] = seed_dbg[inds[0], inds[1]][band_zone]
-            conf_raw[band_zone] = seed_cnf[inds[0], inds[1]][band_zone]
+            dfg_prop = seed_dfg[inds[0], inds[1]]
+            dbg_prop = seed_dbg[inds[0], inds[1]]
+            cnf_prop = seed_cnf[inds[0], inds[1]]
+
+            # Asymmetric support covering the full ~30px 1080p dragged Lipschitz BG skirt
+            # (R_BG=9 at 518 -> ~17px at 960) and tighter FG skirt (R_FG=5 at 518),
+            # keeping a full 1.0 plateau inside the skirt and tapering ONLY at the outer seam.
+            is_fg_side = d_pre > 0.5 * (dfg_prop + dbg_prop)
+            band_zone = (((is_fg_side & (dist_to_seed <= BAND_RADIUS_FG)) |
+                          (~is_fg_side & (dist_to_seed <= BAND_RADIUS_BG))) &
+                         ~_dilate(ov518, 2))
+
+            # Seamless outer-seam depth continuity: outside the 2px rim, let d_bg / d_fg
+            # gently rejoin true un-dragged d_pre so the outer taper meets d_base with zero step.
+            bg_join = smoothstep(2.0, 5.0, dist_to_seed)
+            fg_join = smoothstep(2.0, 4.0, dist_to_seed)
+            dbg_seamless = np.where(
+                ~is_fg_side,
+                (1.0 - bg_join) * dbg_prop + bg_join * np.minimum(d_pre, dbg_prop + 0.05),
+                dbg_prop,
+            )
+            dfg_seamless = np.where(
+                is_fg_side,
+                (1.0 - fg_join) * dfg_prop + fg_join * np.maximum(d_pre, dfg_prop - 0.05),
+                dfg_prop,
+            )
+            d_fg_raw[band_zone] = dfg_seamless[band_zone]
+            d_bg_raw[band_zone] = dbg_seamless[band_zone]
+            conf_raw[band_zone] = cnf_prop[band_zone]
 
             # 2D depth normals propagated from seeds over full band for smooth direction.
             nx_map = np.zeros((DH, DW), 'f4')
@@ -490,22 +526,26 @@ def decompose_band(d_pre, ov518, flow_pair=None, prev_geom=None, scene_cut=False
             nx_full[band_zone] = nx_map[inds[0], inds[1]][band_zone]
             ny_full[band_zone] = ny_map[inds[0], inds[1]][band_zone]
 
-            dist_to_seed = distance_transform_edt(~seed_bin)
-            taper = smoothstep(0.0, 1.0, 1.0 - np.minimum(dist_to_seed, BAND_RADIUS) / float(BAND_RADIUS))
-            conf_raw = (conf_raw * taper).astype('f4')
+            taper_fg = 1.0 - smoothstep(BAND_RADIUS_FG - 2.0, float(BAND_RADIUS_FG), dist_to_seed)
+            taper_bg = 1.0 - smoothstep(BAND_RADIUS_BG - 2.5, float(BAND_RADIUS_BG), dist_to_seed)
+            taper = np.where(is_fg_side, taper_fg, taper_bg).astype('f4')
+            # Boost strong silhouettes to full plateau weight inside the skirt so there is
+            # no mid-skirt double-exposure blending with dragged d_base.
+            plateau_conf = smoothstep(0.12, 0.35, conf_raw)
+            conf_raw = (plateau_conf * taper).astype('f4')
             conf_raw = np.where(band_zone, conf_raw, 0.0).astype('f4')
             conf_raw = np.where((d_fg_raw - d_bg_raw) > 0.06, conf_raw, 0.0).astype('f4')
 
             # 3-layer / incompatible-layer crossing gate in source space.
-            mid_low = d_bg_raw + 0.045
-            mid_high = d_fg_raw - 0.045
+            mid_low = dbg_prop + 0.045
+            mid_high = dfg_prop - 0.045
             mid_band = (d_pre > mid_low) & (d_pre < mid_high) & valid
             mid_frac = cv.boxFilter(mid_band.astype('f4'), -1, (15, 15), normalize=True,
                                    borderType=cv.BORDER_REPLICATE)
             mid_plateau = mid_band & (grad < 0.012) & ~ov518
             mid_plat_near = cv.boxFilter(mid_plateau.astype('f4'), -1, (13, 13), normalize=True,
                                         borderType=cv.BORDER_REPLICATE)
-            conflict = band_zone & ((mid_frac > 0.34) | (mid_plat_near > 0.10))
+            conflict = band_zone & ((mid_frac > 0.42) | (mid_plat_near > 0.22))
             conflict = _dilate(conflict, 2) & band_zone
         else:
             band_zone = np.zeros((DH, DW), bool)
@@ -519,6 +559,28 @@ def decompose_band(d_pre, ov518, flow_pair=None, prev_geom=None, scene_cut=False
     conf = np.where(cand_band, conf_raw, 0.0).astype('f4')
     d_fg, d_bg = d_fg_raw.copy(), d_bg_raw.copy()
 
+    # Vertical silhouette coherence smoothing (P4-style dy in {-2..+2} edge stabilization):
+    # kills row-to-row depth staircase jitter without crossing unrelated depth layers.
+    if cand_band.any():
+        w_sum = np.where(cand_band, 1.0, 0.0).astype('f4')
+        fg_acc = d_fg * w_sum
+        bg_acc = d_bg * w_sum
+        for dy, wy in ((-2, 0.25), (-1, 0.65), (1, 0.65), (2, 0.25)):
+            sh_fg = np.roll(d_fg, -dy, axis=0)
+            sh_bg = np.roll(d_bg, -dy, axis=0)
+            sh_ok = np.roll(cand_band, -dy, axis=0)
+            if dy < 0:
+                sh_ok[:-dy, :] = False
+            else:
+                sh_ok[DH - dy:, :] = False
+            same_layer = sh_ok & cand_band & (np.abs(sh_fg - d_fg) < 0.08) & (np.abs(sh_bg - d_bg) < 0.08)
+            w_n = np.where(same_layer, wy, 0.0).astype('f4')
+            fg_acc += w_n * sh_fg
+            bg_acc += w_n * sh_bg
+            w_sum += w_n
+        d_fg = np.where(cand_band, fg_acc / np.maximum(w_sum, 1.0), d_fg).astype('f4')
+        d_bg = np.where(cand_band, bg_acc / np.maximum(w_sum, 1.0), d_bg).astype('f4')
+
     if (flow_pair is not None and flow_pair.has_motion and prev_geom is not None and not scene_cut):
         rev518 = _resize(flow_pair.rev, DW, DH, cv.INTER_LINEAR) * np.array([DW / LW, DH / LH], 'f4')
         fb518 = _resize(flow_pair.fb_err, DW, DH, cv.INTER_LINEAR)
@@ -528,12 +590,27 @@ def decompose_band(d_pre, ov518, flow_pair=None, prev_geom=None, scene_cut=False
         pd_fg = _remap(prev_geom['d_fg'], mx, my)
         pd_bg = _remap(prev_geom['d_bg'], mx, my)
         pconf = _remap(prev_geom['band_conf'], mx, my)
-        ok = ((fb518 < 2.5) & (pconf > 0.05) & (np.abs(pd_fg - d_fg) < 0.08) &
-              (np.abs(pd_bg - d_bg) < 0.10) & cand_band & ~conflict & ~ov_band_zero &
-              (mx >= 0) & (mx < DW - 1) & (my >= 0) & (my < DH - 1))
-        d_fg = np.where(ok, 0.55 * d_fg + 0.45 * pd_fg, d_fg).astype('f4')
-        d_bg = np.where(ok, 0.55 * d_bg + 0.45 * pd_bg, d_bg).astype('f4')
-        conf = np.where(ok, 0.70 * conf + 0.30 * pconf, conf).astype('f4')
+        inb_t = (mx >= 0) & (mx < DW - 1) & (my >= 0) & (my < DH - 1)
+        w_fb = 1.0 - smoothstep(1.5, 4.5, fb518)
+        w_dfg = 1.0 - smoothstep(0.04, 0.12, np.abs(pd_fg - d_fg))
+        w_dbg = 1.0 - smoothstep(0.05, 0.14, np.abs(pd_bg - d_bg))
+        ok = (inb_t & (pconf > 0.05) & cand_band & ~conflict & ~ov_band_zero &
+              (w_fb > 0.02) & (w_dfg > 0.02) & (w_dbg > 0.02))
+        a_fg = np.where(ok, 0.60 * w_fb * w_dfg, 0.0).astype('f4')
+        a_bg = np.where(ok, 0.60 * w_fb * w_dbg, 0.0).astype('f4')
+        a_cf = np.where(ok, 0.55 * w_fb * np.minimum(w_dfg, w_dbg), 0.0).astype('f4')
+        d_fg = ((1.0 - a_fg) * d_fg + a_fg * pd_fg).astype('f4')
+        d_bg = ((1.0 - a_bg) * d_bg + a_bg * pd_bg).astype('f4')
+        conf = ((1.0 - a_cf) * conf + a_cf * pconf).astype('f4')
+        # Hysteresis carry-over when a noisy depth edge momentarily drops below seed
+        # threshold for 1 frame, preventing 0.90 -> 0.00 -> 0.90 halo blinking.
+        hold = ((~cand_band) & inb_t & (fb518 < 2.2) & (pconf > 0.18) & ((pd_fg - pd_bg) > 0.08) &
+                (~conflict) & (~ov_band_zero))
+        if hold.any():
+            d_fg = np.where(hold, pd_fg, d_fg).astype('f4')
+            d_bg = np.where(hold, pd_bg, d_bg).astype('f4')
+            conf = np.where(hold, 0.55 * pconf, conf).astype('f4')
+            cand_band = cand_band | hold
 
     conf[conflict | ov_band_zero] = 0.0
     conf[~cand_band] = 0.0
@@ -636,11 +713,17 @@ def _tile_sum(arr, tile):
 
 
 def dynamic_background_guard(cur_rgb, prev_bg_rgb, prev_photo_var, visible_bg_960,
-                             prev_pool_valid, tile_size=20, diff_thresh=22.0,
-                             frac_thresh=0.45, std_thresh=16.0):
-    """Detect tiles whose visible background photometry changes or has high variance."""
+                             prev_pool_valid, tile_size=20, diff_thresh=24.0,
+                             frac_thresh=0.45, std_thresh=18.0):
+    """Detect tiles whose visible background photometry changes or has high variance.
+
+    Uses a light 3x3 pre-blur on RGB diff so sub-pixel camera pans on sharp static
+    textures do not falsely trip the guard while flashing LEDs / moving crowds still do.
+    """
     elig = visible_bg_960 & prev_pool_valid
-    chg = np.mean(np.abs(cur_rgb.astype('f4') - prev_bg_rgb.astype('f4')), axis=2)
+    cur_s = cv.GaussianBlur(cur_rgb.astype('f4'), (3, 3), 0.7)
+    prev_s = cv.GaussianBlur(prev_bg_rgb.astype('f4'), (3, 3), 0.7)
+    chg = np.mean(np.abs(cur_s - prev_s), axis=2)
     chg_e = np.where(elig, chg, 0.0).astype('f4')
     var_e = np.where(elig, prev_photo_var.astype('f4'), 0.0).astype('f4')
     cnt = _tile_sum(elig.astype('f4'), tile_size)
@@ -652,7 +735,6 @@ def dynamic_background_guard(cur_rgb, prev_bg_rgb, prev_photo_var, visible_bg_96
     min_cnt = max(6.0, tile_size * tile_size / 32.0)
     dyn_tiles = (cnt >= min_cnt) & ((frac_chg > frac_thresh) | (mean_chg > diff_thresh * 0.85) |
                                     (tile_std > std_thresh))
-    th, tw = dyn_tiles.shape
     dyn_960 = np.repeat(np.repeat(dyn_tiles, tile_size, axis=0), tile_size, axis=1)[:cur_rgb.shape[0], :cur_rgb.shape[1]]
     return dyn_960, dyn_tiles
 
@@ -689,8 +771,9 @@ class BackgroundPool:
             pack_a = np.empty((SH, SW, 4), 'u1')
             pack_a[..., :3] = self.bg_rgb
             pack_a[..., 3] = np.where(self.bg_obs_cnt > 0, 255, 0).astype('u1')
-            pack_a_w = cv.warpPerspective(pack_a, M, (SW, SH),
-                                          flags=cv.INTER_NEAREST | cv.WARP_INVERSE_MAP,
+            is_ident = float(np.max(np.abs(M - np.eye(3)))) < 1e-3
+            rgb_flag = (cv.INTER_NEAREST if is_ident else cv.INTER_LINEAR) | cv.WARP_INVERSE_MAP
+            pack_a_w = cv.warpPerspective(pack_a, M, (SW, SH), flags=rgb_flag,
                                           borderMode=cv.BORDER_CONSTANT)
             prev_rgb = pack_a_w[..., :3]
             prev_obs = inb & (pack_a_w[..., 3] > 250)
@@ -756,78 +839,95 @@ class BackgroundPool:
 
 
 def _directional_l2(rgb_src_f, visible_bg_960, nx, ny, x_idx, y_idx):
-    """Same-frame background-side directional extrapolation along -normal (zero NN)."""
-    out = np.zeros((len(x_idx), 3), 'f4')
-    filled = np.zeros(len(x_idx), bool)
-    bg_f = visible_bg_960.astype('f4')
-    for t in (6.0, 10.0, 15.0, 21.0, 29.0, 40.0):
-        rem = ~filled
-        if not rem.any():
-            break
-        xx = np.clip(x_idx[rem] - t * nx[y_idx[rem], x_idx[rem]], 0.0, SW - 1.001)
-        yy = np.clip(y_idx[rem] - t * ny[y_idx[rem], x_idx[rem]], 0.0, SH - 1.001)
-        ok = _remap(bg_f, xx, yy, border=cv.BORDER_CONSTANT) > 0.95
-        col = _remap(rgb_src_f, xx, yy)[ok]
-        target = np.flatnonzero(rem)[ok]
-        out[target] = col
-        filled[target] = True
-    if not filled.all():
-        bg_any = visible_bg_960 if visible_bg_960.any() else np.ones((SH, SW), bool)
-        ind = distance_transform_edt(~bg_any, return_indices=True, return_distances=False)
-        rem_idx = np.flatnonzero(~filled)
-        yy = y_idx[rem_idx]
-        xx = x_idx[rem_idx]
-        ny_i = np.clip(ind[0, yy, xx], 0, SH - 1)
-        nx_i = np.clip(ind[1, yy, xx], 0, SW - 1)
-        out[rem_idx] = rgb_src_f[ny_i, nx_i]
-    return out
+    """Stable same-layer background-only horizontal-first extrapolation (zero NN).
+
+    Prefers same-row horizontal background continuation (along -sign(nx)) on vertical
+    silhouettes so horizontal structures (shirts, bags, pavement bands) extend cleanly
+    behind foreground limbs without vertical smearing, falling back to 2D nearest safe
+    background on horizontal edges.
+    """
+    safe_bg = _erode(visible_bg_960, 2)
+    if not safe_bg.any():
+        safe_bg = visible_bg_960 if visible_bg_960.any() else np.ones((SH, SW), bool)
+    w_bg = safe_bg.astype('f4')
+    w_sm = cv.GaussianBlur(w_bg, (5, 5), 1.2)
+    rgb_sm = cv.GaussianBlur(rgb_src_f * w_bg[..., None], (5, 5), 1.2)
+    bg_clean = np.where((w_sm > 1e-3)[..., None], rgb_sm / np.maximum(w_sm, 1e-3)[..., None], rgb_src_f)
+
+    # 1) Nearest safe background pixel to the LEFT and RIGHT on the EXACT same scanline y
+    cols = np.broadcast_to(np.arange(SW, dtype='i4')[None, :], (SH, SW))
+    last_l = np.maximum.accumulate(np.where(safe_bg, cols, -1), axis=1)
+    rev_safe = safe_bg[:, ::-1]
+    rev_cols = cols[:, ::-1]
+    last_r = np.maximum.accumulate(np.where(rev_safe, rev_cols, -1), axis=1)[:, ::-1]
+
+    nx_p = nx[y_idx, x_idx]
+    xl = last_l[y_idx, x_idx]
+    xr = last_r[y_idx, x_idx]
+    # Background lies in direction -nx: if nx > 0, BG is to the LEFT (xl); if nx < 0, BG is RIGHT (xr)
+    go_left = nx_p >= 0.0
+    x_pref = np.where(go_left, xl, xr)
+    x_alt = np.where(go_left, xr, xl)
+    # Use preferred same-row BG side when within 36 px and silhouette has horizontal normal component
+    horiz_ok = (np.abs(nx_p) >= 0.25) & (x_pref >= 0) & (np.abs(x_idx - x_pref) <= 36)
+    x_h = np.where(horiz_ok, x_pref, np.where((x_alt >= 0) & (np.abs(x_idx - x_alt) <= 24) & (np.abs(nx_p) >= 0.25), x_alt, -1))
+
+    out = np.empty((len(x_idx), 3), 'f4')
+    use_h = x_h >= 0
+    if use_h.any():
+        out[use_h] = bg_clean[y_idx[use_h], x_h[use_h]]
+    if (~use_h).any():
+        ind = distance_transform_edt(~safe_bg, return_indices=True, return_distances=False)
+        rem = ~use_h
+        ny_i = np.clip(ind[0, y_idx[rem], x_idx[rem]], 0, SH - 1)
+        nx_i = np.clip(ind[1, y_idx[rem], x_idx[rem]], 0, SW - 1)
+        out[rem] = bg_clean[ny_i, nx_i]
+    return out.astype('f4')
 
 
-def _future_flow_maps(cur_luma536, fut_luma536):
-    """Flow from current frame to future frame for L1a sampling at current coords."""
+def _homography_to_map(H_cur_to_fut):
+    """Map current 960x540 background coordinates into future frame via homography H."""
+    H = np.asarray(H_cur_to_fut, 'f8')
+    xx = np.broadcast_to(np.arange(SW, dtype='f4')[None, :], (SH, SW))
+    yy = np.broadcast_to(np.arange(SH, dtype='f4')[:, None], (SH, SW))
+    denom = H[2, 0] * xx + H[2, 1] * yy + H[2, 2]
+    denom = np.where(np.abs(denom) > 1e-8, denom, 1.0)
+    mx = ((H[0, 0] * xx + H[0, 1] * yy + H[0, 2]) / denom).astype('f4')
+    my = ((H[1, 0] * xx + H[1, 1] * yy + H[1, 2]) / denom).astype('f4')
+    inb = (mx >= 0.0) & (mx <= SW - 1.001) & (my >= 0.0) & (my <= SH - 1.001)
+    return mx, my, inb
+
+
+def _future_flow_maps(cur_luma536, fut_luma536, fut_depth=None, fut_mask=None):
+    """Background-locked mapping from current frame to future frame for L1a lookup.
+
+    Uses background-only motion registration (NOT foreground pixel flow) so query
+    coordinates stay locked on occluded background behind moving foreground objects.
+    """
     pair = block_flow_pair(cur_luma536, fut_luma536)
-    dx = _resize(pair.fwd[..., 0], SW, SH, cv.INTER_LINEAR)
-    dy = _resize(pair.fwd[..., 1], SW, SH, cv.INTER_LINEAR) * (SH / LH)
-    mx = np.broadcast_to(np.arange(SW, dtype='f4')[None, :] + dx, (SH, SW)).astype('f4')
-    my = np.broadcast_to(np.arange(SH, dtype='f4')[:, None] + dy, (SH, SW)).astype('f4')
-    fb = _resize(pair.fb_err, SW, SH, cv.INTER_LINEAR)
-    ones = np.ones((SH, SW), 'f4')
-    inb = _remap(ones, mx, my, border=cv.BORDER_CONSTANT) > 0.999
-    return mx, my, (fb < 2.5) & inb
+    f_ov518 = (np.asarray(fut_mask) >= 128) if fut_mask is not None else np.zeros((DH, DW), bool)
+    if fut_depth is not None:
+        d_f = _stateless_d_pre(fut_depth, f_ov518)
+        vis_bg_f = source_visible_bg_mask(d_f, f_ov518)
+    else:
+        vis_bg_f = ~f_ov518
+    H_fut_to_cur, _, _, _, _ = estimate_registration(pair, vis_bg_f, f_ov518)
+    try:
+        H_cur_to_fut = np.linalg.inv(H_fut_to_cur)
+        if not np.isfinite(H_cur_to_fut).all():
+            H_cur_to_fut = np.eye(3, dtype='f8')
+    except np.linalg.LinAlgError:
+        H_cur_to_fut = np.eye(3, dtype='f8')
+    return _homography_to_map(H_cur_to_fut)
 
 
-def compose_future_maps(adj_flows, t, max_k):
-    """Compose cached adjacent block flows t->t+1->... for k=1..max_k (cut-bounded by caller)."""
-    gy_b, gx_b = np.meshgrid(np.arange(BH, dtype='f4') * 8.0 + 3.5,
-                            np.arange(BW, dtype='f4') * 8.0 + 3.5, indexing='ij')
-    px = gx_b.copy()
-    py = gy_b.copy()
-    cx540_b = (gx_b + 0.5) * (SW / LW) - 0.5
-    cy540_b = (gy_b + 0.5) * (SH / LH) - 0.5
+def compose_future_maps(adj_h_fwd, t, max_k):
+    """Compose background-only forward homographies t->t+1->... for k=1..max_k."""
     out = []
-    prev_ok_960 = np.ones((SH, SW), bool)
+    H_acc = np.eye(3, dtype='f8')
     for k in range(1, max_k + 1):
-        step_f = adj_flows[t + k - 1].fwd
-        step_fb = adj_flows[t + k - 1].fb_err
-        gx_s = np.clip((px - 3.5) / 8.0, 0.0, BW - 1.001)
-        gy_s = np.clip((py - 3.5) / 8.0, 0.0, BH - 1.001)
-        step_ok = (_remap(step_fb, gx_s, gy_s, border=cv.BORDER_CONSTANT, border_value=999.0) < 2.5) & \
-                  (px >= 3.5) & (px <= LW - 4.5) & (py >= 3.5) & (py <= LH - 4.5)
-        vx = _remap(step_f[..., 0], gx_s, gy_s, border=cv.BORDER_REPLICATE)
-        vy = _remap(step_f[..., 1], gx_s, gy_s, border=cv.BORDER_REPLICATE)
-        px = px + vx
-        py = py + vy
-        fx540 = (px + 0.5) * (SW / LW) - 0.5
-        fy540 = (py + 0.5) * (SH / LH) - 0.5
-        dx540 = _resize(fx540 - cx540_b, SW, SH, cv.INTER_LINEAR)
-        dy540 = _resize(fy540 - cy540_b, SW, SH, cv.INTER_LINEAR)
-        mx = np.broadcast_to(np.arange(SW, dtype='f4')[None, :] + dx540, (SH, SW)).astype('f4')
-        my = np.broadcast_to(np.arange(SH, dtype='f4')[:, None] + dy540, (SH, SW)).astype('f4')
-        ok = (_resize(step_ok.astype('f4'), SW, SH, cv.INTER_LINEAR) > 0.99) & prev_ok_960
-        prev_ok_960 = ok
-        ones = np.ones((SH, SW), 'f4')
-        inb = _remap(ones, mx, my, border=cv.BORDER_CONSTANT) > 0.999
-        out.append((mx, my, ok & inb))
+        H_acc = adj_h_fwd[t + k - 1] @ H_acc
+        out.append(_homography_to_map(H_acc))
     return out
 
 
@@ -898,20 +998,26 @@ def decontaminate_fg(rgb_src_f, d_pre_960, band_conf_960, d_fg_960, d_bg_960,
         alpha_col = np.clip(alpha_proj, 0.0, 1.0)
         dfg_a, dbg_a = d_fg_960[ys_a, xs_a], d_bg_960[ys_a, xs_a]
         alpha_geo = np.clip((d_pre_960[ys_a, xs_a] - dbg_a) / np.maximum(dfg_a - dbg_a, 1e-3), 0.0, 1.0)
-        core_mask = smoothstep(0.75, 0.95, alpha_geo)
-        w_col = sep_conf * line_conf * (1.0 - core_mask)
-        alpha = np.clip(w_col * alpha_col + (1.0 - w_col) * alpha_geo, 0.0, 1.0)
-        pure_fg = d_pre_960[ys_a, xs_a] >= dfg_a - 0.018
-        pure_bg = d_pre_960[ys_a, xs_a] <= dbg_a + 0.018
-        alpha = np.where(pure_fg, 1.0, np.where(pure_bg, 0.0, alpha)).astype('f4')
+        # Strict rim-only decontamination with C1-smooth matte ramp:
+        # opaque foreground core (alpha_geo >= 0.78) keeps alpha=1.0 and untouched rgb_src
+        # (zero speckles on car mirrors/pillars), while smoothstep + 3x3 AA avoids hard
+        # 1-pixel staircase cutouts on bokeh-blurred foreground arms.
+        rim_weight = smoothstep(0.10, 0.28, alpha_geo) * (1.0 - smoothstep(0.62, 0.78, alpha_geo))
+        w_col = sep_conf * line_conf * rim_weight
+        alpha_col_safe = np.clip(alpha_col, alpha_geo - 0.22, alpha_geo + 0.22)
+        alpha_mix = np.clip(w_col * alpha_col_safe + (1.0 - w_col) * alpha_geo, 0.0, 1.0)
+        alpha = smoothstep(0.08, 0.78, alpha_mix).astype('f4')
+        pure_fg = alpha_geo >= 0.78
 
         f_unmix = (rgb_src_f[ys_a, xs_a] - (1.0 - alpha)[:, None] * b_ref) / np.maximum(alpha, 0.25)[:, None]
-        inv_gate = smoothstep(0.15, 0.65, alpha) * sep_conf * line_conf
+        inv_gate = smoothstep(0.18, 0.65, alpha) * w_col
         fg_est = np.clip(inv_gate[:, None] * f_unmix + (1.0 - inv_gate)[:, None] * f_ref, 0.0, 255.0)
-        fg_clean = np.clip(sep_conf[:, None] * fg_est + (1.0 - sep_conf)[:, None] * rgb_src_f[ys_a, xs_a],
-                           0.0, 255.0).astype('f4')
+        fg_clean = np.where(
+            pure_fg[:, None],
+            rgb_src_f[ys_a, xs_a],
+            np.clip(w_col[:, None] * fg_est + (1.0 - w_col)[:, None] * rgb_src_f[ys_a, xs_a], 0.0, 255.0),
+        ).astype('f4')
         alpha_full[ys_a, xs_a] = alpha
-        premul_full[ys_a, xs_a] = fg_clean * alpha[:, None]
         fg_full[ys_a, xs_a] = fg_clean
         f_ref_full[ys_a, xs_a] = f_ref
         b_ref_full[ys_a, xs_a] = b_ref
@@ -919,12 +1025,18 @@ def decontaminate_fg(rgb_src_f, d_pre_960, band_conf_960, d_fg_960, d_bg_960,
         line_full[ys_a, xs_a] = line_conf
         q_full[ys_a, xs_a] = w_col
 
-    tile = 20
-    stat_mask = (active & ~ov960).astype('f4')
-    cnt = _tile_sum(stat_mask, tile)
-    q_mean = _tile_sum(q_full, tile) / np.maximum(cnt, 1.0)
-    low_tiles = (cnt >= 12.0) & (q_mean < 0.12)
-    low_conf_960 = np.repeat(np.repeat(low_tiles, tile, axis=0), tile, axis=1)[:SH, :SW]
+    # Light 3x3 anti-aliasing on the matte strictly inside the active band so bokeh edges
+    # stay silky smooth while solid foreground core (alpha==1) and clean BG (alpha==0) stay pure.
+    if len(xs_a):
+        alpha_aa = cv.GaussianBlur(alpha_full, (3, 3), 0.75, borderType=cv.BORDER_REPLICATE)
+        alpha_full[ys_a, xs_a] = np.where(alpha_full[ys_a, xs_a] >= 0.999, 1.0,
+                                          np.where(alpha_full[ys_a, xs_a] <= 0.001, 0.0,
+                                                   alpha_aa[ys_a, xs_a])).astype('f4')
+        premul_full[ys_a, xs_a] = fg_full[ys_a, xs_a] * alpha_full[ys_a, xs_a, None]
+
+    # Low color separation already blends fg_clean back to rgb_src smoothly without
+    # punching blinking 20x20 fallback holes through valid two-layer silhouette geometry.
+    low_conf_960 = np.zeros((SH, SW), bool)
 
     return dict(fg_clean_premul=premul_full, alpha=alpha_full, fg_clean=fg_full,
                 f_ref=f_ref_full, b_ref=b_ref_full, sep_conf=sep_full,
@@ -932,16 +1044,18 @@ def decontaminate_fg(rgb_src_f, d_pre_960, band_conf_960, d_fg_960, d_bg_960,
 
 
 def _bg_texel_at_points(d_bg_e, disp_bg_e, xs_px, ys_px, w_out, h_out):
-    """Integer source texel indices of BG_filled for given eye pixel positions."""
+    """Continuous & integer source texel coordinates in BG_filled for given eye pixels."""
     jx = xs_px.astype('f4')
     jy = ys_px.astype('f4')
     xe = jx.copy()
     for _ in range(4):
         d_at = _remap(disp_bg_e, np.clip(xe, -2.0, w_out + 2.0), jy)
         xe = jx - d_at
-    u_idx = np.clip(np.rint((xe + 0.5) * (SW / w_out) - 0.5).astype('i4'), 0, SW - 1)
-    v_idx = np.clip(np.rint((jy + 0.5) * (SH / h_out) - 0.5).astype('i4'), 0, SH - 1)
-    return u_idx, v_idx
+    u_f = np.clip((xe + 0.5) * (SW / w_out) - 0.5, 0.0, SW - 1.001).astype('f4')
+    v_f = np.clip((jy + 0.5) * (SH / h_out) - 0.5, 0.0, SH - 1.001).astype('f4')
+    u_idx = np.clip(np.rint(u_f).astype('i4'), 0, SW - 1)
+    v_idx = np.clip(np.rint(v_f).astype('i4'), 0, SH - 1)
+    return u_f, v_f, u_idx, v_idx
 
 
 def _project_eye(eye, rgb, d_base, d_bg_960, d_fg_960, fg_clean_premul, alpha_src,
@@ -959,8 +1073,12 @@ def _project_eye(eye, rgb, d_base, d_bg_960, d_fg_960, fg_clean_premul, alpha_sr
     premul_e = _resize(fg_clean_premul, w_out, h_out, cv.INTER_LINEAR)
     alpha_e = _resize(alpha_src, w_out, h_out, cv.INTER_LINEAR)
 
-    # 1) Project foreground layer ONLY for active pixels carrying foreground (alpha > 0.02)
-    fg_flat = np.flatnonzero((active_e & (alpha_e > 0.02)).ravel())
+    # 1) True continuous-interval foreground projection [x0, x1] between adjacent active FG
+    # pixels (cuts across depth cliffs |d(u+1)-d(u)| > CLIFF_CUT_D). Eliminates point-splat
+    # sub-pixel cracks even when foreground disparity stretches > 1.0x!
+    fg_active_2d = active_e & (alpha_e > 0.02)
+    disp_fg_map = _proj_disp_px(disp_remap(d_fg_e), w_out, shift, conv_base, eye)
+    fg_flat = np.flatnonzero(fg_active_2d.ravel())
     cov_w = np.zeros(n, 'f4')
     w_fg_num = np.zeros(n, 'f4')
     cov_a = np.zeros(n, 'f4')
@@ -969,60 +1087,83 @@ def _project_eye(eye, rgb, d_base, d_bg_960, d_fg_960, fg_clean_premul, alpha_sr
     if len(fg_flat):
         ys_a = (fg_flat // w_out).astype('i4')
         xs_a = (fg_flat % w_out).astype('i4')
-        u_f = xs_a.astype('f4')
-        d_fg_u = d_fg_e[ys_a, xs_a]
-        disp_u = _proj_disp_px(disp_remap(d_fg_u), w_out, shift, conv_base, eye)
-        lo = u_f + disp_u
-        j0 = np.floor(lo).astype('i4')
-        frac = np.clip(lo - j0, 0.0, 1.0).astype('f4')
-        w0 = 1.0 - frac
-        w1 = frac
-        m0 = (j0 >= 0) & (j0 < w_out)
-        m1 = (j0 + 1 >= 0) & (j0 + 1 < w_out)
-        i0 = np.where(m0, ys_a * w_out + np.clip(j0, 0, w_out - 1), n).astype('i4')
-        i1 = np.where(m1, ys_a * w_out + np.clip(j0 + 1, 0, w_out - 1), n).astype('i4')
-        z_front = np.full(n + 1, -1.0, 'f4')
-        np.maximum.at(z_front, i0, d_fg_u)
-        np.maximum.at(z_front, i1, d_fg_u)
-        nw0 = np.where(m0, w0 * np.exp(-np.maximum(z_front[i0] - d_fg_u, 0.0) / 0.04), 0.0).astype('f4')
-        nw1 = np.where(m1, w1 * np.exp(-np.maximum(z_front[i1] - d_fg_u, 0.0) / 0.04), 0.0).astype('f4')
-        a_u = alpha_e[ys_a, xs_a]
-        b_u = w_src_e[ys_a, xs_a]
-        cov_w = (np.bincount(i0, weights=nw0, minlength=n + 1) +
-                 np.bincount(i1, weights=nw1, minlength=n + 1))[:n].astype('f4')
-        w_fg_num = (np.bincount(i0, weights=nw0 * b_u, minlength=n + 1) +
-                    np.bincount(i1, weights=nw1 * b_u, minlength=n + 1))[:n].astype('f4')
-        cov_a = (np.bincount(i0, weights=nw0 * a_u, minlength=n + 1) +
-                 np.bincount(i1, weights=nw1 * a_u, minlength=n + 1))[:n].astype('f4')
-        p_u = premul_e[ys_a, xs_a]
-        for c in range(3):
-            sum_pre[:, c] = (np.bincount(i0, weights=nw0 * p_u[:, c], minlength=n + 1) +
-                             np.bincount(i1, weights=nw1 * p_u[:, c], minlength=n + 1))[:n]
+        xs_n = np.minimum(xs_a + 1, w_out - 1)
+        d0 = d_fg_e[ys_a, xs_a]
+        d1 = d_fg_e[ys_a, xs_n]
+        can_conn = (xs_a < w_out - 1) & fg_active_2d[ys_a, xs_n] & (np.abs(d1 - d0) <= CLIFF_CUT_D)
+        x0 = xs_a.astype('f4') + disp_fg_map[ys_a, xs_a]
+        x1 = np.where(can_conn, xs_n.astype('f4') + disp_fg_map[ys_a, xs_n], x0 + 1.0)
+        seg_lo = np.minimum(x0, x1)
+        seg_hi = np.minimum(np.maximum(x0, x1), seg_lo + 2.99)
+        j_base = np.floor(seg_lo).astype('i4')
+        a0 = alpha_e[ys_a, xs_a]
+        a1 = np.where(can_conn, alpha_e[ys_a, xs_n], a0)
+        b0 = w_src_e[ys_a, xs_a]
+        b1 = np.where(can_conn, w_src_e[ys_a, xs_n], b0)
+        p0 = premul_e[ys_a, xs_a]
+        p1 = np.where(can_conn[:, None], premul_e[ys_a, xs_n], p0)
+        denom_x = np.where(np.abs(x1 - x0) > 1e-4, x1 - x0, 1.0)
 
-    # 2) Project background band envelope at d_bg so disoccluded pixels also receive unified BG_filled
+        z_front = np.full(n + 1, -1.0, 'f4')
+        idx_list, ov_list, t_list, dm_list = [], [], [], []
+        for m_off in (0, 1, 2):
+            jm = j_base + m_off
+            ov_m = np.clip(np.minimum(jm.astype('f4') + 1.0, seg_hi) - np.maximum(jm.astype('f4'), seg_lo),
+                           0.0, 1.0).astype('f4')
+            ok_m = (jm >= 0) & (jm < w_out) & (ov_m > 1e-4)
+            im = np.where(ok_m, ys_a * w_out + np.clip(jm, 0, w_out - 1), n).astype('i4')
+            mid_x = 0.5 * (np.maximum(jm.astype('f4'), seg_lo) + np.minimum(jm.astype('f4') + 1.0, seg_hi))
+            tm = np.clip((mid_x - x0) / denom_x, 0.0, 1.0).astype('f4')
+            dm = ((1.0 - tm) * d0 + tm * d1).astype('f4')
+            np.maximum.at(z_front, im, np.where(ok_m, dm, -1.0))
+            idx_list.append((im, ok_m))
+            ov_list.append(ov_m)
+            t_list.append(tm)
+            dm_list.append(dm)
+
+        for (im, ok_m), ov_m, tm, dm in zip(idx_list, ov_list, t_list, dm_list):
+            nw = np.where(ok_m, ov_m * np.exp(-np.maximum(z_front[im] - dm, 0.0) / 0.04), 0.0).astype('f4')
+            am = (1.0 - tm) * a0 + tm * a1
+            bm = (1.0 - tm) * b0 + tm * b1
+            pm = (1.0 - tm)[:, None] * p0 + tm[:, None] * p1
+            cov_w += np.bincount(im, weights=nw, minlength=n + 1)[:n].astype('f4')
+            w_fg_num += np.bincount(im, weights=nw * bm, minlength=n + 1)[:n].astype('f4')
+            cov_a += np.bincount(im, weights=nw * am, minlength=n + 1)[:n].astype('f4')
+            for c in range(3):
+                sum_pre[:, c] += np.bincount(im, weights=nw * pm[:, c], minlength=n + 1)[:n]
+
+    # 2) Continuous-interval background band envelope at d_bg (crack-free w_bg)
+    disp_bg_map = _proj_disp_px(disp_remap(d_bg_e), w_out, shift, conv_base, eye)
     bg_flat = np.flatnonzero(active_e.ravel())
     cov_bg = np.zeros(n, 'f4')
     w_bg_num = np.zeros(n, 'f4')
     if len(bg_flat):
         ys_b = (bg_flat // w_out).astype('i4')
         xs_b = (bg_flat % w_out).astype('i4')
-        u_b = xs_b.astype('f4')
-        d_bg_u = d_bg_e[ys_b, xs_b]
-        disp_bg_u = _proj_disp_px(disp_remap(d_bg_u), w_out, shift, conv_base, eye)
-        lo_b = u_b + disp_bg_u
-        jb0 = np.floor(lo_b).astype('i4')
-        fb = np.clip(lo_b - jb0, 0.0, 1.0).astype('f4')
-        mb0 = (jb0 >= 0) & (jb0 < w_out)
-        mb1 = (jb0 + 1 >= 0) & (jb0 + 1 < w_out)
-        ib0 = np.where(mb0, ys_b * w_out + np.clip(jb0, 0, w_out - 1), n).astype('i4')
-        ib1 = np.where(mb1, ys_b * w_out + np.clip(jb0 + 1, 0, w_out - 1), n).astype('i4')
-        wb0 = np.where(mb0, 1.0 - fb, 0.0).astype('f4')
-        wb1 = np.where(mb1, fb, 0.0).astype('f4')
-        bb_u = w_src_e[ys_b, xs_b]
-        cov_bg = (np.bincount(ib0, weights=wb0, minlength=n + 1) +
-                  np.bincount(ib1, weights=wb1, minlength=n + 1))[:n].astype('f4')
-        w_bg_num = (np.bincount(ib0, weights=wb0 * bb_u, minlength=n + 1) +
-                    np.bincount(ib1, weights=wb1 * bb_u, minlength=n + 1))[:n].astype('f4')
+        xs_bn = np.minimum(xs_b + 1, w_out - 1)
+        db0 = d_bg_e[ys_b, xs_b]
+        db1 = d_bg_e[ys_b, xs_bn]
+        can_b = (xs_b < w_out - 1) & active_e[ys_b, xs_bn] & (np.abs(db1 - db0) <= CLIFF_CUT_D)
+        xb0 = xs_b.astype('f4') + disp_bg_map[ys_b, xs_b]
+        xb1 = np.where(can_b, xs_bn.astype('f4') + disp_bg_map[ys_b, xs_bn], xb0 + 1.0)
+        sb_lo = np.minimum(xb0, xb1)
+        sb_hi = np.minimum(np.maximum(xb0, xb1), sb_lo + 2.99)
+        jb_base = np.floor(sb_lo).astype('i4')
+        bb0 = w_src_e[ys_b, xs_b]
+        bb1 = np.where(can_b, w_src_e[ys_b, xs_bn], bb0)
+        denom_xb = np.where(np.abs(xb1 - xb0) > 1e-4, xb1 - xb0, 1.0)
+        for m_off in (0, 1, 2):
+            jm = jb_base + m_off
+            ov_m = np.clip(np.minimum(jm.astype('f4') + 1.0, sb_hi) - np.maximum(jm.astype('f4'), sb_lo),
+                           0.0, 1.0).astype('f4')
+            ok_m = (jm >= 0) & (jm < w_out) & (ov_m > 1e-4)
+            im = np.where(ok_m, ys_b * w_out + np.clip(jm, 0, w_out - 1), n).astype('i4')
+            mid_x = 0.5 * (np.maximum(jm.astype('f4'), sb_lo) + np.minimum(jm.astype('f4') + 1.0, sb_hi))
+            tm = np.clip((mid_x - xb0) / denom_xb, 0.0, 1.0).astype('f4')
+            wb = np.where(ok_m, ov_m, 0.0).astype('f4')
+            bm = (1.0 - tm) * bb0 + tm * bb1
+            cov_bg += np.bincount(im, weights=wb, minlength=n + 1)[:n].astype('f4')
+            w_bg_num += np.bincount(im, weights=wb * bm, minlength=n + 1)[:n].astype('f4')
 
     cov_w = cov_w.reshape(h_out, w_out)
     w_fg_num = w_fg_num.reshape(h_out, w_out)
@@ -1048,6 +1189,8 @@ def _project_eye(eye, rgb, d_base, d_bg_960, d_fg_960, fg_clean_premul, alpha_sr
     out_u8 = base_u8.copy()
     u_idx = np.zeros((h_out, w_out), 'i4')
     v_idx = np.zeros((h_out, w_out), 'i4')
+    u_flt = np.zeros((h_out, w_out), 'f4')
+    v_flt = np.zeros((h_out, w_out), 'f4')
     bg_shared = np.zeros((h_out, w_out, 3), 'f4')
     alpha_eff_full = np.zeros((h_out, w_out), 'f4')
     fg_pre_full = np.zeros((h_out, w_out, 3), 'f4')
@@ -1063,8 +1206,10 @@ def _project_eye(eye, rgb, d_base, d_bg_960, d_fg_960, fg_clean_premul, alpha_sr
             0.0,
         ).astype('f4')
         disp_bg_e = _proj_disp_px(disp_remap(d_bg_e), w_out, shift, conv_base, eye)
-        u_m, v_m = _bg_texel_at_points(d_bg_e, disp_bg_e, xs_m, ys_m, w_out, h_out)
-        bg_m = bg_filled[v_m, u_m]
+        uf_m, vf_m, u_m, v_m = _bg_texel_at_points(d_bg_e, disp_bg_e, xs_m, ys_m, w_out, h_out)
+        # Sub-pixel bilinear sampling of unified source-space BG_filled eliminates
+        # 1px nearest-neighbor snap hops and matches stereo2d's sub-pixel crispness.
+        bg_m = _remap(bg_filled, uf_m, vf_m, interp=cv.INTER_LINEAR, border=cv.BORDER_REPLICATE)
         layer_m = fg_pre_m + (1.0 - alpha_m)[:, None] * bg_m
         w_m = w_ldi[ys_m, xs_m]
         blended = np.clip(layer_m * w_m[:, None] + (1.0 - w_m)[:, None] * base_u8[ys_m, xs_m].astype('f4'),
@@ -1072,43 +1217,104 @@ def _project_eye(eye, rgb, d_base, d_bg_960, d_fg_960, fg_clean_premul, alpha_sr
         out_u8[ys_m, xs_m] = np.floor(blended + 0.5).astype('u1')
         u_idx[ys_m, xs_m] = u_m
         v_idx[ys_m, xs_m] = v_m
+        u_flt[ys_m, xs_m] = uf_m
+        v_flt[ys_m, xs_m] = vf_m
         bg_shared[ys_m, xs_m] = bg_m
         alpha_eff_full[ys_m, xs_m] = alpha_m
         fg_pre_full[ys_m, xs_m] = fg_pre_m
     return dict(out=out_u8, base=base_u8, dilated_band=dilated_band, w_ldi=w_ldi.astype('f4'),
                 alpha_eff=alpha_eff_full, active_proj=active_proj, bg_shared=bg_shared,
-                bg_u=u_idx, bg_v=v_idx, fg_pre=fg_pre_full)
+                bg_u=u_idx, bg_v=v_idx, bg_uf=u_flt, bg_vf=v_flt, fg_pre=fg_pre_full)
 
 
-def _bg_drag_metric(src_gray, out_gray, ring_eye, d_bg_960, eye, shift, conv_base, max_pts=360):
-    h_out, w_out = out_gray.shape
-    ys = np.arange(0, h_out, max(4, h_out // 90))
-    xs = np.arange(0, w_out, max(4, w_out // 150))
-    gy, gx = np.meshgrid(ys, xs, indexing='ij')
-    sel = ring_eye[gy, gx]
-    if int(sel.sum()) < 8:
-        return 0.0
-    px = gx[sel].astype('f4')
-    py = gy[sel].astype('f4')
-    if len(px) > max_pts:
-        stride = int(math.ceil(len(px) / max_pts))
-        px, py = px[::stride], py[::stride]
-    pts = np.stack([px, py], axis=1).astype('f4').reshape(-1, 1, 2)
+def _bg_drag_pair(src_rgb, src_gray, base_rgb, base_gray, sldi_rgb, sldi_gray,
+                  ring_eye, alpha_eff_eye, d_bg_960, d_base, eye, shift, conv_base, max_pts=400):
+    """Paired 1D horizontal sub-pixel BG drag (px) & visible-BG MAE on textured eye-visible BG."""
+    h_out, w_out = src_gray.shape
     d_bg_e = _resize(d_bg_960, w_out, h_out, cv.INTER_LINEAR)
-    s_eye = -shift if eye == 0 else shift
+    d_base_e = _resize(d_base, w_out, h_out, cv.INTER_LINEAR)
     bg_dx_map = _proj_disp_px(disp_remap(d_bg_e), w_out, shift, conv_base, eye)
-    bg_dx = _remap(bg_dx_map, px, py)
-    target = np.stack([px + bg_dx, py], axis=1).astype('f4')
-    init = target.reshape(-1, 1, 2).copy()
-    q, status, _ = cv.calcOpticalFlowPyrLK(
-        src_gray, out_gray, pts, init, winSize=(13, 13), maxLevel=2,
-        criteria=(cv.TERM_CRITERIA_EPS | cv.TERM_CRITERIA_COUNT, 15, 0.05),
-        flags=cv.OPTFLOW_USE_INITIAL_FLOW)
-    ok = status.ravel() > 0
-    if not ok.any():
-        return 0.0
-    drift = np.linalg.norm(q.reshape(-1, 2)[ok] - target[ok], axis=1)
-    return float(np.mean(drift))
+    ba_dx_map = _proj_disp_px(d_base_e, w_out, shift, conv_base, eye)
+
+    # Evaluate on visible background pixels inside the dragged silhouette ramp
+    drag_cand = ring_eye & (np.abs(ba_dx_map - bg_dx_map) > 0.25)
+    if int(drag_cand.sum()) < 24:
+        drag_cand = ring_eye
+    ys_all, xs_all = np.nonzero(drag_cand)
+    if len(ys_all) < 8:
+        return 0.0, 0.0, 0.0, 0.0
+
+    xe_all = xs_all.astype('f4') + bg_dx_map[ys_all, xs_all]
+    thw = max(3, int(round(4.0 * w_out / 960.0)))
+    search = max(5, int(round(7.0 * w_out / 960.0)))
+    margin = thw + search + 2
+    inb = (xs_all >= margin) & (xs_all < w_out - margin) & (xe_all >= margin) & (xe_all < w_out - margin)
+    if not inb.any():
+        return 0.0, 0.0, 0.0, 0.0
+    ys_v, xs_v, xe_v = ys_all[inb], xs_all[inb], xe_all[inb]
+    a_vis = _remap(alpha_eff_eye, xe_v, ys_v.astype('f4')) < 0.05
+    if int(a_vis.sum()) < 8:
+        return 0.0, 0.0, 0.0, 0.0
+    ys_v, xs_v, xe_v = ys_v[a_vis], xs_v[a_vis], xe_v[a_vis]
+
+    # 1) Exact visible-background RGB MAE at true rigid BG position (x + disp_bg)
+    src_v = src_rgb[ys_v, xs_v].astype('f4')
+    base_v = _remap(base_rgb.astype('f4'), xe_v, ys_v.astype('f4'))
+    sldi_v = _remap(sldi_rgb.astype('f4'), xe_v, ys_v.astype('f4'))
+    mae_base = float(np.mean(np.abs(base_v - src_v)))
+    mae_sldi = float(np.mean(np.abs(sldi_v - src_v)))
+
+    # 2) Paired 1D horizontal sub-pixel SSD drag strictly on unoccluded textured BG windows.
+    # Require the entire [xe - thw .. xe + thw] window in the eye to be free of shifted FG
+    # (prevents shifted FG edges from corrupting background patch alignment) and use SSD
+    # (same-frame stereo preserves brightness, avoiding gain-invariant NCC ramp false matches).
+    gx_abs = np.abs(cv.Sobel(src_gray.astype('f4'), cv.CV_32F, 1, 0, ksize=3)) * 0.25
+    tex = gx_abs[ys_v, xs_v] >= 5.0
+    ys_t, xs_t, xe_t = ys_v[tex], xs_v[tex], xe_v[tex]
+    if len(ys_t) < 8:
+        return 0.0, 0.0, mae_base, mae_sldi
+
+    offs = np.arange(-thw, thw + 1, dtype='i4')
+    xc_eye = np.rint(xe_t).astype('i4')
+    win_cols_0 = np.clip(xc_eye[:, None] + offs[None, :], 0, w_out - 1)
+    a_win_max = np.max(alpha_eff_eye[ys_t[:, None], win_cols_0], axis=1)
+    clean_win = a_win_max < 0.05
+    ys_t, xs_t, xe_t, xc_eye = ys_t[clean_win], xs_t[clean_win], xe_t[clean_win], xc_eye[clean_win]
+    if len(ys_t) < 8:
+        return 0.0, 0.0, mae_base, mae_sldi
+    if len(ys_t) > max_pts:
+        take = np.linspace(0, len(ys_t) - 1, max_pts).astype('i4')
+        ys_t, xs_t, xe_t, xc_eye = ys_t[take], xs_t[take], xe_t[take], xc_eye[take]
+
+    shifts = np.arange(-search, search + 1, dtype='i4')
+    tcols = np.clip(xs_t[:, None] + offs[None, :], 0, w_out - 1)
+    tmpl = src_gray[ys_t[:, None], tcols].astype('f4')
+    cols = np.clip(xc_eye[:, None, None] + shifts[None, :, None] + offs[None, None, :], 0, w_out - 1)
+
+    def match_1d_ssd(eye_gray):
+        win = eye_gray[ys_t[:, None, None], cols].astype('f4')
+        diff = win - tmpl[:, None, :]
+        ssd = np.mean(diff * diff, axis=2)
+        best = np.argmin(ssd, axis=1)
+        idx_n = np.arange(len(ys_t))
+        rmse = np.sqrt(ssd[idx_n, best])
+        valid = (best > 0) & (best < ssd.shape[1] - 1)
+        b1 = np.clip(best - 1, 0, ssd.shape[1] - 1)
+        b2 = np.clip(best + 1, 0, ssd.shape[1] - 1)
+        y0, y1, y2 = ssd[idx_n, b1], ssd[idx_n, best], ssd[idx_n, b2]
+        denom = np.maximum(y0 - 2.0 * y1 + y2, 1e-6)
+        sub = np.where(valid, np.clip(0.5 * (y0 - y2) / denom, -0.5, 0.5), 0.0)
+        pos = xc_eye.astype('f4') + shifts[best].astype('f4') + sub
+        return pos, rmse
+
+    pb, rb = match_1d_ssd(base_gray)
+    ps, rs = match_1d_ssd(sldi_gray)
+    ok = (rb < 14.0) & (rs < 14.0)
+    if int(ok.sum()) < 4:
+        return 0.0, 0.0, mae_base, mae_sldi
+    return (float(np.mean(np.abs(pb[ok] - xe_t[ok]))),
+            float(np.mean(np.abs(ps[ok] - xe_t[ok]))),
+            mae_base, mae_sldi)
 
 
 def _ncc_positions(gray, y_rows, xc, thw, search):
@@ -1229,6 +1435,7 @@ class SLDI:
         self.prev_rgb_eye = None
         self.prev_out_l = self.prev_out_r = None
         self.prev_base_l = self.prev_base_r = None
+        self.prev_alpha_l = self.prev_alpha_r = None
         self.prev_contours = None
 
     def reset(self):
@@ -1279,7 +1486,7 @@ class SLDI:
                 fut_list.append((frgb, fdepth, fmask, fgray))
                 prev_t = fthumb
             if fut_list:
-                fut_maps = [_future_flow_maps(gray536, it[3]) for it in fut_list]
+                fut_maps = [_future_flow_maps(gray536, it[3], it[1], it[2]) for it in fut_list]
         return self._step_core(rgb, depth, overlay_mask, scene_cut, gray536, motion_pair,
                                fut_list, fut_maps, thumb)
 
@@ -1305,11 +1512,29 @@ class SLDI:
         dummy = MotionPair(np.zeros((BH, BW, 2), 'f4'), np.zeros((BH, BW, 2), 'f4'),
                            np.zeros((BH, BW), 'f4'), False)
         adj_flows = []
+        adj_h_fwd = []
         for t in range(n - 1):
             if cuts[t + 1]:
                 adj_flows.append(dummy)
+                adj_h_fwd.append(np.eye(3, dtype='f8'))
             else:
-                adj_flows.append(block_flow_pair(lumas[t], lumas[t + 1]))
+                mp = block_flow_pair(lumas[t], lumas[t + 1])
+                adj_flows.append(mp)
+                if self.lookahead_k > 0:
+                    m_next = _resolve_mask(overlay_masks, t + 1)
+                    ov_n = (np.asarray(m_next) >= 128) if m_next is not None else np.zeros((DH, DW), bool)
+                    d_n = _stateless_d_pre(depths[t + 1], ov_n)
+                    vis_n = source_visible_bg_mask(d_n, ov_n)
+                    H_back, _, _, _, _ = estimate_registration(mp, vis_n, ov_n)
+                    try:
+                        H_fwd = np.linalg.inv(H_back)
+                        if not np.isfinite(H_fwd).all():
+                            H_fwd = np.eye(3, dtype='f8')
+                    except np.linalg.LinAlgError:
+                        H_fwd = np.eye(3, dtype='f8')
+                    adj_h_fwd.append(H_fwd)
+                else:
+                    adj_h_fwd.append(np.eye(3, dtype='f8'))
 
         audits, results = [], []
         t_start = time.time()
@@ -1330,7 +1555,7 @@ class SLDI:
                     fut_list.append((frames[j], depths[j], _resolve_mask(overlay_masks, j), fgray))
                     prev_t = fthumb
                 if fut_list:
-                    fut_maps = compose_future_maps(adj_flows, t, len(fut_list))
+                    fut_maps = compose_future_maps(adj_h_fwd, t, len(fut_list))
             thumb = cv.resize(lumas[t], (64, 36), interpolation=cv.INTER_AREA).astype('f4')
             res = self._step_core(frames[t], depths[t], _resolve_mask(overlay_masks, t),
                                   cut, lumas[t], motion_pair, fut_list, fut_maps, thumb)
@@ -1352,7 +1577,8 @@ class SLDI:
             self.pool.reset()
             self.prev_band = None
 
-        d_pre, d_base, conv_base, norm_anchor = self.frontend.process(depth, ov518, scene_cut)
+        gray518 = _resize(gray536, DW, DH, cv.INTER_AREA)
+        d_pre, d_base, conv_base, norm_anchor = self.frontend.process(depth, ov518, scene_cut, gray518=gray518)
 
         # ---- Stage 2: source-space narrow band + geometry-only tracking ----
         band = decompose_band(d_pre, ov518, flow_pair=motion_pair,
@@ -1369,25 +1595,39 @@ class SLDI:
         ov_pool_960 = _resize(_dilate(ov518, 3).astype('f4'), SW, SH, cv.INTER_LINEAR) > 0.02
 
         vis_bg_518 = source_visible_bg_mask(d_pre, ov518)
-        band_zone_excl_518 = _dilate(band['band_zone'], 2)
+        band_zone_excl_518 = _dilate(band['band_zone'], 1)
         clean_for_reg_518 = vis_bg_518 & ~band_zone_excl_518 & ~_dilate(ov518, 2)
         H_reg, reg_model, reg_errors, reg_bg_blocks, blk_resid = estimate_registration(
             motion_pair, clean_for_reg_518, ov518)
         res_flow_960 = _resize(blk_resid, SW, SH, cv.INTER_LINEAR)
-        visible_bg_960 = (_resize(vis_bg_518.astype('f4'), SW, SH, cv.INTER_LINEAR) > 0.65) & ~ov960
         grad_960 = _resize(band['grad'], SW, SH, cv.INTER_LINEAR)
-        write_ok_base = (visible_bg_960 &
-                         (_resize((~band_zone_excl_518).astype('f4'), SW, SH) > 0.95) &
-                         (res_flow_960 < 3.0) & (grad_960 < 0.025))
-
-        pool_info = self.pool.update(rgb_src, d_pre_960, H_reg, write_ok_base,
-                                     visible_bg_960, ov_pool_960)
-        dyn_mask = pool_info['dynamic_mask']
 
         active518 = band['band_conf'] > 0
         gate960 = _resize(active518.astype('u1'), SW, SH, cv.INTER_NEAREST) > 0
         band_conf_960_pre = _resize(band['band_conf'], SW, SH, cv.INTER_LINEAR) * gate960
-        bg_hidden = (band_conf_960_pre > 0) & ~visible_bg_960
+
+        # Strictly separate CURRENTLY VISIBLE background (~src_fg_pad_960) from GENUINELY
+        # OCCLUDED foreground footprint (src_fg_pad_960): visible background ALWAYS keeps
+        # its exact current-frame real rgb_src and is NEVER overwritten by L1/L2!
+        # Use a tight 0.10 threshold + 2px pad so bokeh-blurred FG skirts never leak into
+        # visible_bg right next to the limb edge.
+        fg_thresh = d_bg_960 + 0.10 * np.maximum(d_fg_960 - d_bg_960, 0.04)
+        src_fg_960 = (band_conf_960_pre > 0) & (d_pre_960 > fg_thresh)
+        src_fg_pad_960 = _dilate(src_fg_960, 2)
+        visible_bg_now_960 = (~src_fg_pad_960) & (~ov960)
+
+        # Background pool writes use tight 2px safety margin outside foreground so newly
+        # uncovered real background behind moving people is immediately harvested.
+        vis_bg_pool_960 = ((_resize(vis_bg_518.astype('f4'), SW, SH, cv.INTER_LINEAR) > 0.50) |
+                           (~_dilate(src_fg_pad_960, 2) & (grad_960 < 0.032))) & (~ov960)
+        write_ok_base = (vis_bg_pool_960 & (~_dilate(src_fg_pad_960, 2)) &
+                         (res_flow_960 < 2.8) & (grad_960 < 0.035))
+
+        pool_info = self.pool.update(rgb_src, d_pre_960, H_reg, write_ok_base,
+                                     vis_bg_pool_960, ov_pool_960)
+        dyn_mask = pool_info['dynamic_mask']
+
+        bg_hidden = (band_conf_960_pre > 0) & src_fg_pad_960 & (~ov960)
 
         bg_filled = rgb_src_f.copy()
         bg_tier = np.full((SH, SW), TIER_NONE, 'u1')
@@ -1413,19 +1653,24 @@ class SLDI:
                 f_ov518 = (np.asarray(fmask) >= 128) if fmask is not None else np.zeros((DH, DW), bool)
                 f_ov960 = _resize(f_ov518.astype('f4'), SW, SH, cv.INTER_LINEAR) > 0.01
                 d_pre_f = _stateless_d_pre(fdepth, f_ov518)
-                vis_bg_f518 = source_visible_bg_mask(d_pre_f, f_ov518) & ~_dilate(f_ov518, 2)
-                vis_bg_f960 = _resize(vis_bg_f518.astype('f4'), SW, SH, cv.INTER_LINEAR) > 0.90
+                d_sm_f = cv.GaussianBlur(d_pre_f, (5, 5), 1.0)
+                fgx = cv.Sobel(d_sm_f, cv.CV_32F, 1, 0, ksize=3) / 8.0
+                fgy = cv.Sobel(d_sm_f, cv.CV_32F, 0, 1, ksize=3) / 8.0
+                fgrad960 = _resize(np.hypot(fgx, fgy).astype('f4'), SW, SH, cv.INTER_LINEAR)
                 d_pre_f960 = _resize(d_pre_f, SW, SH, cv.INTER_LINEAR)
                 rgb_f960 = _resize(frgb if frgb.dtype == np.uint8 else frgb.astype('u1'),
                                    SW, SH, cv.INTER_AREA)
 
                 cand_rgb = _remap(rgb_f960, mx, my, interp=cv.INTER_NEAREST, border=cv.BORDER_CONSTANT)
-                cand_bg_ok = _remap(vis_bg_f960.astype('f4'), mx, my,
-                                   interp=cv.INTER_NEAREST, border=cv.BORDER_CONSTANT) > 0.5
+                cand_grad = _remap(fgrad960, mx, my, interp=cv.INTER_LINEAR, border=cv.BORDER_CONSTANT,
+                                   border_value=1.0)
                 cand_ov = _remap(f_ov960.astype('f4'), mx, my, interp=cv.INTER_NEAREST,
                                  border=cv.BORDER_CONSTANT, border_value=1.0) < 0.5
                 cand_d = _remap(d_pre_f960, mx, my, interp=cv.INTER_NEAREST, border=cv.BORDER_CONSTANT)
-                l1a_ok = (pending & ok_path & cand_bg_ok & cand_ov & ~dyn_mask &
+                # Future pixel is clean background if its depth matches our background layer
+                # and it is not sitting directly on a sharp future depth cliff.
+                l1a_ok = (pending & ok_path & cand_ov & ~dyn_mask &
+                          (cand_grad < 0.032) & (cand_d <= d_bg_960 + 0.08) &
                           (np.abs(cand_d - d_bg_960) < 0.16))
                 if l1a_ok.any():
                     bg_filled[l1a_ok] = cand_rgb[l1a_ok]
@@ -1435,7 +1680,8 @@ class SLDI:
                     pending[l1a_ok] = False
 
         l1b_ok = (pending & pool_info['pool_borrow_mask'] &
-                  (np.abs(self.pool.bg_depth - d_bg_960) < 0.17))
+                  (self.pool.bg_depth <= d_bg_960 + 0.08) &
+                  (np.abs(self.pool.bg_depth - d_bg_960) < 0.18))
         if l1b_ok.any():
             ages = self.pool.bg_age[l1b_ok].astype('f4')
             bg_filled[l1b_ok] = self.pool.bg_rgb[l1b_ok].astype('f4')
@@ -1446,13 +1692,23 @@ class SLDI:
 
         if pending.any():
             ys_p, xs_p = np.nonzero(pending)
-            l2_cols = _directional_l2(rgb_src_f, visible_bg_960 & ~ov960,
+            l2_cols = _directional_l2(rgb_src_f, visible_bg_now_960,
                                       nx=_resize(band['nx'], SW, SH),
                                       ny=_resize(band['ny'], SW, SH), x_idx=xs_p, y_idx=ys_p)
             bg_filled[ys_p, xs_p] = l2_cols
             bg_tier[ys_p, xs_p] = TIER_L2
             bg_src_offset[ys_p, xs_p] = 0
             bg_fill_conf[ys_p, xs_p] = 0.45
+
+        # Feather the seam between filled hidden background (bg_hidden) and current-frame
+        # visible background over 2px so revealed BG never shows a hard 1-pixel cutout line
+        # where L1a/L1b/L2 meets rgb_src_f (while interior src_fg_960 stays 100% pure fill).
+        if bg_hidden.any():
+            seam_w = cv.GaussianBlur(bg_hidden.astype('f4'), (5, 5), 1.1, borderType=cv.BORDER_REPLICATE)
+            seam_w = np.where(src_fg_960, 1.0, np.where(bg_hidden, np.maximum(seam_w, 0.35), 0.0)).astype('f4')
+            bg_filled = (seam_w[..., None] * bg_filled + (1.0 - seam_w)[..., None] * rgb_src_f).astype('f4')
+
+        visible_bg_960 = visible_bg_now_960
 
         # ---- Stage 4: 2D-normal FG color decontamination ----
         nx_band960 = _resize(band['nx'], SW, SH, cv.INTER_LINEAR)
@@ -1461,8 +1717,13 @@ class SLDI:
                                nx_band960, ny_band960, bg_filled, bg_fill_conf, ov960)
 
         low518 = _resize(dec['low_conf_960'].astype('f4'), DW, DH, cv.INTER_LINEAR) > 0.25
+        zero_gate = low518 | band['conflict_mask'] | _dilate(ov518, 2)
         final_conf_518 = band['band_conf'].copy()
-        final_conf_518[low518 | band['conflict_mask'] | _dilate(ov518, 2)] = 0.0
+        final_conf_518[zero_gate] = 0.0
+        # Smooth vertical feather approaching conflict/band boundaries eliminates 1-row shear notches
+        # while keeping zero_gate (conflict + overlay) strictly 0.0 in source space for paired fallback.
+        final_conf_518 = cv.GaussianBlur(final_conf_518, (3, 15), 0.0, borderType=cv.BORDER_REPLICATE)
+        final_conf_518[zero_gate | (band['band_conf'] <= 0)] = 0.0
         final_conf_518 = np.clip(final_conf_518, 0.0, 1.0).astype('f4')
         final_active_518 = final_conf_518 > 0
         gate960_f = _resize(final_active_518.astype('u1'), SW, SH, cv.INTER_NEAREST) > 0
@@ -1496,35 +1757,45 @@ class SLDI:
         cand_n = int(np.count_nonzero(band['cand_band']))
         fb_n = int(np.count_nonzero(band['cand_band'] & (final_conf_518 == 0)))
 
-        # Quality proxies on rendered RGB (pre-encoding).
+        # Quality proxies on rendered RGB (pre-encoding) inside the silhouette-adjacent
+        # visible background band (matching P4's dragged-background & static_delta protocol).
         src_gray_eye = _to_gray(rgb)
-        ring518 = _dilate(active518, 12) & ~_dilate(active518, 3) & vis_bg_518
-        ring_eye = _resize(ring518.astype('u1'), w_out, h_out, cv.INTER_NEAREST) > 0
+        ring_src_960 = (active_960_f & (~_dilate(src_fg_pad_960, 4)) & visible_bg_now_960)
+        ring_eye = _resize(ring_src_960.astype('u1'), w_out, h_out, cv.INTER_NEAREST) > 0
         gl_l, gl_r = _to_gray(out_l['out']), _to_gray(out_r['out'])
         bl_l, bl_r = _to_gray(out_l['base']), _to_gray(out_r['base'])
-        drag_base = 0.5 * (_bg_drag_metric(src_gray_eye, bl_l, ring_eye, d_bg_960, 0, self.shift, conv_base) +
-                           _bg_drag_metric(src_gray_eye, bl_r, ring_eye, d_bg_960, 1, self.shift, conv_base))
-        drag_sldi = 0.5 * (_bg_drag_metric(src_gray_eye, gl_l, ring_eye, d_bg_960, 0, self.shift, conv_base) +
-                           _bg_drag_metric(src_gray_eye, gl_r, ring_eye, d_bg_960, 1, self.shift, conv_base))
+        db_l, ds_l, mb_l, ms_l = _bg_drag_pair(
+            rgb, src_gray_eye, out_l['base'], bl_l, out_l['out'], gl_l,
+            ring_eye, out_l['alpha_eff'], d_bg_960, d_base, 0, self.shift, conv_base)
+        db_r, ds_r, mb_r, ms_r = _bg_drag_pair(
+            rgb, src_gray_eye, out_r['base'], bl_r, out_r['out'], gl_r,
+            ring_eye, out_r['alpha_eff'], d_bg_960, d_base, 1, self.shift, conv_base)
+        drag_base = 0.5 * (db_l + db_r)
+        drag_sldi = 0.5 * (ds_l + ds_r)
+        vis_bg_mae_base = 0.5 * (mb_l + mb_r)
+        vis_bg_mae_sldi = 0.5 * (ms_l + ms_r)
 
-        halo518 = _dilate(active518, 5)
-        halo_eye = _resize(halo518.astype('u1'), w_out, h_out, cv.INTER_NEAREST) > 0
-        if self.prev_rgb_eye is not None and self.prev_src_static is not None and not scene_cut:
+        # Static eye-visible background frame-to-frame stability in the silhouette halo (P4 static_delta).
+        halo_src_960 = (active_960_f & (~_dilate(src_fg_pad_960, 2)) & visible_bg_now_960)
+        halo_eye = _resize(halo_src_960.astype('u1'), w_out, h_out, cv.INTER_NEAREST) > 0
+        if (self.prev_rgb_eye is not None and self.prev_src_static is not None and
+                self.prev_alpha_l is not None and not scene_cut):
             src_diff = np.max(np.abs(rgb.astype('i2') - self.prev_rgb_eye.astype('i2')), axis=2)
             src_static = src_diff < 6
-            stat_mask = halo_eye & src_static & self.prev_src_static
+            stat_l = halo_eye & src_static & self.prev_src_static & (out_l['alpha_eff'] < 0.05) & (self.prev_alpha_l < 0.05)
+            stat_r = halo_eye & src_static & self.prev_src_static & (out_r['alpha_eff'] < 0.05) & (self.prev_alpha_r < 0.05)
         else:
             src_static = np.ones((h_out, w_out), bool)
-            stat_mask = np.zeros((h_out, w_out), bool)
-        if int(stat_mask.sum()) >= 50:
-            osc_sldi = 0.25 * (float(np.mean(np.abs(out_l['out'][stat_mask].astype('f4') -
-                                                      self.prev_out_l[stat_mask].astype('f4')))) +
-                               float(np.mean(np.abs(out_r['out'][stat_mask].astype('f4') -
-                                                      self.prev_out_r[stat_mask].astype('f4')))))
-            osc_base = 0.25 * (float(np.mean(np.abs(out_l['base'][stat_mask].astype('f4') -
-                                                       self.prev_base_l[stat_mask].astype('f4')))) +
-                               float(np.mean(np.abs(out_r['base'][stat_mask].astype('f4') -
-                                                       self.prev_base_r[stat_mask].astype('f4')))))
+            stat_l = stat_r = np.zeros((h_out, w_out), bool)
+        if int(stat_l.sum()) >= 50 and int(stat_r.sum()) >= 50:
+            osc_sldi = 0.5 * (float(np.mean(np.abs(out_l['out'][stat_l].astype('f4') -
+                                                   self.prev_out_l[stat_l].astype('f4')))) +
+                              float(np.mean(np.abs(out_r['out'][stat_r].astype('f4') -
+                                                   self.prev_out_r[stat_r].astype('f4')))))
+            osc_base = 0.5 * (float(np.mean(np.abs(out_l['base'][stat_l].astype('f4') -
+                                                   self.prev_base_l[stat_l].astype('f4')))) +
+                              float(np.mean(np.abs(out_r['base'][stat_r].astype('f4') -
+                                                   self.prev_base_r[stat_r].astype('f4')))))
         else:
             osc_sldi = osc_base = 0.0
 
@@ -1535,6 +1806,7 @@ class SLDI:
         self.prev_src_static = src_static
         self.prev_out_l, self.prev_out_r = out_l['out'].copy(), out_r['out'].copy()
         self.prev_base_l, self.prev_base_r = out_l['base'].copy(), out_r['base'].copy()
+        self.prev_alpha_l, self.prev_alpha_r = out_l['alpha_eff'].copy(), out_r['alpha_eff'].copy()
         self.prev_contours = contour_store
         self.prev_gray536 = gray536
         self.prev_thumb = thumb
@@ -1549,6 +1821,8 @@ class SLDI:
             paired_fallback_pct=float(100.0 * fb_n / cand_n) if cand_n else 0.0,
             bg_drag_base_px=float(drag_base),
             bg_drag_sldi_px=float(drag_sldi),
+            vis_bg_mae_base=float(vis_bg_mae_base),
+            vis_bg_mae_sldi=float(vis_bg_mae_sldi),
             static_halo_osc_base=float(osc_base),
             static_halo_osc_sldi=float(osc_sldi),
             contour_jump_base=float(cjump_base),
@@ -1582,6 +1856,8 @@ class SLDI:
             bg_shared_left=out_l['bg_shared'], bg_shared_right=out_r['bg_shared'],
             bg_u_left=out_l['bg_u'], bg_v_left=out_l['bg_v'],
             bg_u_right=out_r['bg_u'], bg_v_right=out_r['bg_v'],
+            bg_uf_left=out_l['bg_uf'], bg_vf_left=out_l['bg_vf'],
+            bg_uf_right=out_r['bg_uf'], bg_vf_right=out_r['bg_vf'],
             pool=self.pool, audit=audit,
         )
 
@@ -1666,6 +1942,7 @@ def main():
                   f"fallback={s['paired_fallback_pct']:.1f}% "
                   f"L1a/L1b/L2={s['fill_l1a_pct']:.1f}/{s['fill_l1b_pct']:.1f}/{s['fill_l2_pct']:.1f}% "
                   f"drag {s['bg_drag_base_px']:.3f}->{s['bg_drag_sldi_px']:.3f} "
+                  f"visMAE {s['vis_bg_mae_base']:.2f}->{s['vis_bg_mae_sldi']:.2f} "
                   f"halo {s['static_halo_osc_base']:.3f}->{s['static_halo_osc_sldi']:.3f} "
                   f"jump {s['contour_jump_base']:.3f}->{s['contour_jump_sldi']:.3f}", flush=True)
         base_key = str(args.lookahead)
