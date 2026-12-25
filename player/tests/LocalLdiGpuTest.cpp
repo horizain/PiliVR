@@ -9,6 +9,7 @@
 #include <GLES3/gl31.h>
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -153,6 +154,27 @@ void uploadR8(GLuint tex, int w, int h, const std::vector<uint8_t>& r8) {
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RED, GL_UNSIGNED_BYTE, r8.data());
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
     checkGl("uploadR8");
+}
+
+void uploadRgba16f(GLuint tex, int w, int h, const std::vector<float>& rgba) {
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_FLOAT, rgba.data());
+    checkGl("uploadRgba16f");
+}
+
+std::vector<float> readPoolB(const DisparityGpu& gpu) {
+    GLuint buf = gpu.bBgPoolB[gpu.bgPoolSlot ^ 1]; // pool slot read as "prev" by the last dispatch
+    size_t floatsCount = size_t(gpu.ldiAllocW) * size_t(gpu.ldiAllocH) * 2;
+    std::vector<float> out(floatsCount, 0.f);
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buf);
+    void* ptr = glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, GLsizeiptr(floatsCount * sizeof(float)), GL_MAP_READ_BIT);
+    require(ptr != nullptr, "Failed to map prevPoolB");
+    std::memcpy(out.data(), ptr, floatsCount * sizeof(float));
+    glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    checkGl("readPoolB");
+    return out;
 }
 
 std::vector<uint8_t> readTexRgba8(GLuint tex, int w, int h) {
@@ -842,6 +864,373 @@ int main(int argc, char** argv) {
                     maxConfMasked, maxConfUnmasked);
     }
 
+    // -------------------------------------------------------------------------
+    // [7] QCOM bidirectional flow-aligned L1b pool: aged pool entries (age > 4)
+    //     recover true panned BG under +2 px/frame pan; corrupt FB flow rejected.
+    // -------------------------------------------------------------------------
+    {
+        const float dx518 = 2.0f; // +2 px/frame scene pan in 518-space
+        const float rv960 = -dx518 * (960.0f / float(DW));
+        const float fv960 = +dx518 * (960.0f / float(DW));
+        const int fgL = 200, fgR = 340;
+        const int yTop = DH * 15 / 100, yBot = DH * 85 / 100;
+
+        auto panBgRgb = [](float wx, float y) -> std::array<float, 3> {
+            float r = 128.f + 70.f * std::sin(wx * 0.23f) + 25.f * std::cos(y * 0.11f);
+            float g = 128.f + 65.f * std::sin(wx * 0.37f + 1.2f) + 20.f * std::cos(wx * 0.13f + y * 0.07f);
+            float b = 128.f + 70.f * std::cos(wx * 0.29f + 0.5f) + 20.f * std::sin(wx * 0.53f);
+            return {std::clamp(r, 0.f, 255.f), std::clamp(g, 0.f, 255.f), std::clamp(b, 0.f, 255.f)};
+        };
+        auto buildPanFrame = [&](int t, std::vector<uint8_t>& rgba, std::vector<float>& dep) {
+            rgba.assign(size_t(DW) * size_t(DH) * 4, 255);
+            dep.assign(size_t(DW) * size_t(DH), 0.14f);
+            for (int y = 0; y < DH; ++y) {
+                for (int x = 0; x < DW; ++x) {
+                    size_t i = size_t(y) * size_t(DW) + size_t(x);
+                    bool fg = (x >= fgL && x <= fgR && y >= yTop && y <= yBot);
+                    if (fg) {
+                        rgba[i * 4 + 0] = 218; rgba[i * 4 + 1] = 92; rgba[i * 4 + 2] = 58;
+                        dep[i] = 0.88f;
+                    } else {
+                        auto c = panBgRgb(float(x) - float(t) * dx518, float(y));
+                        rgba[i * 4 + 0] = uint8_t(std::lround(c[0]));
+                        rgba[i * 4 + 1] = uint8_t(std::lround(c[1]));
+                        rgba[i * 4 + 2] = uint8_t(std::lround(c[2]));
+                    }
+                }
+            }
+        };
+        auto makeFlowData = [](float fx, float fy) {
+            std::vector<float> v(size_t(120) * 67 * 4, 0.f);
+            for (int i = 0; i < 120 * 67; ++i) { v[i * 4 + 0] = fx; v[i * 4 + 1] = fy; v[i * 4 + 3] = 1.f; }
+            return v;
+        };
+        GLuint revFlowTex = makeStorageTex(120, 67, GL_RGBA16F, GL_LINEAR);
+        GLuint fwdFlowTex = makeStorageTex(120, 67, GL_RGBA16F, GL_LINEAR);
+        GLuint fwdBadTex = makeStorageTex(120, 67, GL_RGBA16F, GL_LINEAR);
+        auto revData = makeFlowData(rv960, 0.f);
+        auto fwdData = makeFlowData(fv960, 0.f);
+        auto fwdBadData = makeFlowData(rv960, 0.f); // FB-inconsistent: fv == rv -> rv + fv = 2*rv
+        uploadRgba16f(revFlowTex, 120, 67, revData);
+        uploadRgba16f(fwdFlowTex, 120, 67, fwdData);
+        uploadRgba16f(fwdBadTex, 120, 67, fwdBadData);
+
+        std::vector<uint8_t> rgba;
+        std::vector<float> dep;
+
+        // Clean FB-consistent flow run across 9 frames (0..8).
+        gpu.resetTemporal();
+        for (int t = 0; t <= 8; ++t) {
+            buildPanFrame(t, rgba, dep);
+            uploadRgba8(guideTex, DW, DH, rgba);
+            require(gpu.run(dep.data(), guideTex, depthLdiTex, DW, DH, shift, 16.f / 9.f,
+                            nullptr, fwdFlowTex, revFlowTex, true, DisparityPreset::standard(),
+                            true, 0, bgTex, fgTex), "test7 clean run");
+        }
+        auto cleanBg = readTexRgba8(bgTex, DW, DH);
+        auto cleanCtrl = readTexRgba16f(depthLdiTex, DW, DH);
+        auto prevPoolB = readPoolB(gpu);
+
+        double cleanMae = 0.0, ageSum = 0.0;
+        int cleanCnt = 0, agedCnt = 0;
+        for (int y = yTop + 20; y < yBot - 20; ++y) {
+            for (int x = fgL + 9; x <= fgL + 11; ++x) {
+                size_t i = size_t(y) * size_t(DW) + size_t(x);
+                if (cleanCtrl[i * 4 + 3] < 0.03f || cleanBg[i * 4 + 3] < 100) continue;
+                auto gt = panBgRgb(float(x) - 8.f * dx518, float(y));
+                double err = (std::abs(int(cleanBg[i * 4 + 0]) - int(std::lround(gt[0]))) +
+                              std::abs(int(cleanBg[i * 4 + 1]) - int(std::lround(gt[1]))) +
+                              std::abs(int(cleanBg[i * 4 + 2]) - int(std::lround(gt[2])))) / (3.0 * 255.0);
+                cleanMae += err;
+                ++cleanCnt;
+                // L1b samples prevPool at flow-warped pCoord = x + rv*(W/960) = x - 2 px.
+                int wx = std::clamp(x - 2, 0, DW - 1);
+                float poolAge = prevPoolB[(size_t(y) * size_t(DW) + size_t(wx)) * 2 + 0];
+                ageSum += poolAge;
+                if (poolAge > 4.0f && poolAge < 50.0f) ++agedCnt;
+            }
+        }
+        cleanMae /= std::max(1, cleanCnt);
+        double meanAge = ageSum / std::max(1, cleanCnt);
+
+        // Corrupt FB-inconsistent flow run: flowOk must be false -> L1b disabled -> L2 fallback.
+        gpu.resetTemporal();
+        for (int t = 0; t <= 8; ++t) {
+            buildPanFrame(t, rgba, dep);
+            uploadRgba8(guideTex, DW, DH, rgba);
+            require(gpu.run(dep.data(), guideTex, depthLdiTex, DW, DH, shift, 16.f / 9.f,
+                            nullptr, fwdBadTex, revFlowTex, true, DisparityPreset::standard(),
+                            true, 0, bgTex, fgTex), "test7 corrupt flow run");
+        }
+        auto badBg = readTexRgba8(bgTex, DW, DH);
+        auto badCtrl = readTexRgba16f(depthLdiTex, DW, DH);
+        double badMae = 0.0;
+        int badCnt = 0;
+        for (int y = yTop + 20; y < yBot - 20; ++y) {
+            for (int x = fgL + 9; x <= fgL + 11; ++x) {
+                size_t i = size_t(y) * size_t(DW) + size_t(x);
+                if (badCtrl[i * 4 + 3] < 0.03f || badBg[i * 4 + 3] < 100) continue;
+                auto gt = panBgRgb(float(x) - 8.f * dx518, float(y));
+                badMae += (std::abs(int(badBg[i * 4 + 0]) - int(std::lround(gt[0]))) +
+                           std::abs(int(badBg[i * 4 + 1]) - int(std::lround(gt[1]))) +
+                           std::abs(int(badBg[i * 4 + 2]) - int(std::lround(gt[2])))) / (3.0 * 255.0);
+                ++badCnt;
+            }
+        }
+        badMae /= std::max(1, badCnt);
+        std::printf("INFO [7] cleanMAE=%.4f (n=%d, meanPoolAge=%.2f agedFrac=%.2f), badFB-MAE=%.4f (n=%d)\n",
+                    cleanMae, cleanCnt, meanAge, double(agedCnt) / std::max(1, cleanCnt), badMae, badCnt);
+        require(cleanCnt > 100 && cleanMae < 0.04, "L1b flow-aligned pool failed MAE < 0.04");
+        require(meanAge > 4.0 && double(agedCnt) / std::max(1, cleanCnt) > 0.5,
+                "L1b pool entries were not aged > 4 frames");
+        require(badCnt > 100 && badMae > 0.08 && badMae > 3.0 * cleanMae,
+                "Corrupt FB-inconsistent flow was not rejected");
+        std::printf("PASS [7] QCOM flow-aligned L1b: aged-pool MAE=%.4f (meanAge=%.2f > 4), corrupt FB MAE=%.4f (rejected)\n",
+                    cleanMae, meanAge, badMae);
+        glDeleteTextures(1, &revFlowTex);
+        glDeleteTextures(1, &fwdFlowTex);
+        glDeleteTextures(1, &fwdBadTex);
+    }
+
+    // -------------------------------------------------------------------------
+    // [8] VOD L1a future lookahead recovery of a Frame-0 hidden stripe (zero L1b
+    //     history) + dynamic-BG photometric guard rejecting future BG flash.
+    // -------------------------------------------------------------------------
+    {
+        const int stripeX0 = 190, stripeX1 = 214;
+        const int fgX0 = 188, fgX1 = 278, fgY0 = 30, fgY1 = DH - 30;
+        const int stepX = 20; // future FG shifts right by 20 px per future frame
+        auto stripeRgb = [](int x, int y, uint8_t out[3]) {
+            (void)x;
+            out[0] = 232;
+            out[1] = uint8_t(std::clamp(int(60.f + 25.f * std::sin(float(y) * 0.08f)), 0, 255));
+            out[2] = 210;
+        };
+        const uint8_t cVis[3] = {36, 64, 168};
+        auto buildFuture = [&](int j, bool flash, std::vector<uint8_t>& rgba, std::vector<float>& dep) {
+            rgba.assign(size_t(DW) * size_t(DH) * 4, 255);
+            dep.assign(size_t(DW) * size_t(DH), 0.14f);
+            const int fL = fgX0 + stepX * (j + 1), fR = fgX1 + stepX * (j + 1);
+            for (int y = 0; y < DH; ++y) {
+                for (int x = 0; x < DW; ++x) {
+                    size_t i = size_t(y) * size_t(DW) + size_t(x);
+                    uint8_t rgb[3];
+                    if (x >= fL && x <= fR && y >= fgY0 && y <= fgY1) {
+                        rgb[0] = 215; rgb[1] = 95; rgb[2] = 65;
+                        dep[i] = 0.88f;
+                    } else if (flash) {
+                        rgb[0] = 235; rgb[1] = 225; rgb[2] = 40; // strong global BG flash (>0.18 change)
+                    } else if (x >= stripeX0 && x <= stripeX1) {
+                        stripeRgb(x, y, rgb);
+                    } else {
+                        rgb[0] = cVis[0]; rgb[1] = cVis[1]; rgb[2] = cVis[2];
+                    }
+                    rgba[i * 4 + 0] = rgb[0]; rgba[i * 4 + 1] = rgb[1]; rgba[i * 4 + 2] = rgb[2];
+                }
+            }
+        };
+
+        GLuint futGuideTex[3], futPreDepthTex[3];
+        for (int j = 0; j < 3; ++j) {
+            futGuideTex[j] = makeStorageTex(DW, DH, GL_RGBA8, GL_LINEAR);
+            futPreDepthTex[j] = makeStorageTex(DW, DH, GL_RGBA16F, GL_LINEAR);
+        }
+
+        std::vector<uint8_t> f0Rgba;
+        std::vector<float> f0Depth;
+        // Frame 0: FG covers the entire colorful stripe [190..214] inside [188..278].
+        f0Rgba.assign(size_t(DW) * size_t(DH) * 4, 255);
+        f0Depth.assign(size_t(DW) * size_t(DH), 0.14f);
+        for (int y = 0; y < DH; ++y) {
+            for (int x = 0; x < DW; ++x) {
+                size_t i = size_t(y) * size_t(DW) + size_t(x);
+                uint8_t rgb[3];
+                if (x >= fgX0 && x <= fgX1 && y >= fgY0 && y <= fgY1) {
+                    rgb[0] = 215; rgb[1] = 95; rgb[2] = 65;
+                    f0Depth[i] = 0.88f;
+                } else if (x >= stripeX0 && x <= stripeX1) {
+                    stripeRgb(x, y, rgb);
+                } else {
+                    rgb[0] = cVis[0]; rgb[1] = cVis[1]; rgb[2] = cVis[2];
+                }
+                f0Rgba[i * 4 + 0] = rgb[0]; f0Rgba[i * 4 + 1] = rgb[1]; f0Rgba[i * 4 + 2] = rgb[2];
+            }
+        }
+
+        LdiLookaheadInputs look;
+        look.count = 3;
+        for (int j = 0; j < 3; ++j) {
+            std::vector<uint8_t> fRgba;
+            std::vector<float> fDep;
+            buildFuture(j, false, fRgba, fDep);
+            uploadRgba8(futGuideTex[j], DW, DH, fRgba);
+            require(gpu.computePreDepth(fDep.data(), futGuideTex[j], futPreDepthTex[j],
+                                        DW, DH, shift, 16.f / 9.f), "computePreDepth L1a future failed");
+            look.guideTex[j] = futGuideTex[j];
+            look.preDepthTex[j] = futPreDepthTex[j];
+            look.fwdFlowTex[j] = 0; // static flow -> chain stays at (x, y)
+        }
+
+        // Baseline without lookahead: Frame 0 L1b has zero history -> L2 fill only.
+        uploadRgba8(guideTex, DW, DH, f0Rgba);
+        gpu.resetTemporal();
+        require(gpu.run(f0Depth.data(), guideTex, depthLdiTex, DW, DH, shift, 16.f / 9.f,
+                        nullptr, 0, 0, true, DisparityPreset::standard(), true, 0, bgTex, fgTex),
+                "test8 baseline run");
+        auto baseBg = readTexRgba8(bgTex, DW, DH);
+        auto ctrl = readTexRgba16f(depthLdiTex, DW, DH);
+
+        auto measureStripe = [&](const std::vector<uint8_t>& bgImg, const uint8_t* targetRgb, bool useGtStripe) {
+            double mae = 0.0;
+            int cnt = 0;
+            for (int y = fgY0 + 25; y < fgY1 - 25; ++y) {
+                for (int x = stripeX0 + 1; x <= stripeX0 + 6; ++x) {
+                    size_t i = size_t(y) * size_t(DW) + size_t(x);
+                    if (ctrl[i * 4 + 3] < 0.03f || bgImg[i * 4 + 3] < 120) continue;
+                    uint8_t gt[3];
+                    if (useGtStripe) stripeRgb(x, y, gt);
+                    else { gt[0] = targetRgb[0]; gt[1] = targetRgb[1]; gt[2] = targetRgb[2]; }
+                    mae += (std::abs(int(bgImg[i * 4 + 0]) - int(gt[0])) +
+                            std::abs(int(bgImg[i * 4 + 1]) - int(gt[1])) +
+                            std::abs(int(bgImg[i * 4 + 2]) - int(gt[2]))) / (3.0 * 255.0);
+                    ++cnt;
+                }
+            }
+            return std::make_pair(mae / std::max(1, cnt), cnt);
+        };
+        auto baseStat = measureStripe(baseBg, nullptr, true);
+
+        // Run Frame 0 WITH L1a lookahead (L1b still has zero history after resetTemporal).
+        uploadRgba8(guideTex, DW, DH, f0Rgba);
+        gpu.resetTemporal();
+        require(gpu.run(f0Depth.data(), guideTex, depthLdiTex, DW, DH, shift, 16.f / 9.f,
+                        nullptr, 0, 0, true, DisparityPreset::standard(), true, 0, bgTex, fgTex, &look),
+                "test8 L1a run");
+        auto l1aBg = readTexRgba8(bgTex, DW, DH);
+        ctrl = readTexRgba16f(depthLdiTex, DW, DH);
+        auto l1aStat = measureStripe(l1aBg, nullptr, true);
+        require(l1aStat.second > 60 && l1aStat.first < 0.03, "L1a failed to recover hidden Frame-0 stripe (MAE < 0.03)");
+        require(baseStat.second > 60 && baseStat.first > 0.15, "Test8 baseline L2 unexpectedly matched hidden stripe");
+
+        // Flashing dynamic BG in future guides: depth criteria unchanged, photometric guard must reject L1a.
+        for (int j = 0; j < 3; ++j) {
+            std::vector<uint8_t> fRgba;
+            std::vector<float> fDep;
+            buildFuture(j, true, fRgba, fDep);
+            uploadRgba8(futGuideTex[j], DW, DH, fRgba);
+        }
+        uploadRgba8(guideTex, DW, DH, f0Rgba);
+        gpu.resetTemporal();
+        require(gpu.run(f0Depth.data(), guideTex, depthLdiTex, DW, DH, shift, 16.f / 9.f,
+                        nullptr, 0, 0, true, DisparityPreset::standard(), true, 0, bgTex, fgTex, &look),
+                "test8 flash run");
+        auto flashBg = readTexRgba8(bgTex, DW, DH);
+        ctrl = readTexRgba16f(depthLdiTex, DW, DH);
+        const uint8_t cFlash[3] = {235, 225, 40};
+        auto flashToCurVis = measureStripe(flashBg, cVis, false);
+        auto flashToFlashCol = measureStripe(flashBg, cFlash, false);
+        require(flashToCurVis.second > 60 && flashToCurVis.first < 0.06 && flashToFlashCol.first > 0.35,
+                "Dynamic-BG guard failed to reject flashed L1a color");
+
+        std::printf("PASS [8] VOD L1a lookahead: stripe MAE=%.4f (vs L2-only %.4f), flash guard curVisMAE=%.4f vs flashMAE=%.4f\n",
+                    l1aStat.first, baseStat.first, flashToCurVis.first, flashToFlashCol.first);
+        for (int j = 0; j < 3; ++j) {
+            glDeleteTextures(1, &futGuideTex[j]);
+            glDeleteTextures(1, &futPreDepthTex[j]);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // [9] computePreDepth() stateless isolation: no change to temporal/fgScale/
+    //     LDI/pool state, bOutLast, or subsequent run() output.
+    // -------------------------------------------------------------------------
+    {
+        DisparityGpu refGpu, testGpu;
+        require(refGpu.init() && testGpu.init(), "test9 init failed");
+        GLuint outA = makeStorageTex(DW, DH, GL_RGBA16F, GL_LINEAR);
+        GLuint outB = makeStorageTex(DW, DH, GL_RGBA16F, GL_LINEAR);
+        GLuint bgA = makeStorageTex(DW, DH, GL_RGBA8, GL_LINEAR);
+        GLuint bgB = makeStorageTex(DW, DH, GL_RGBA8, GL_LINEAR);
+        GLuint fgA = makeStorageTex(DW, DH, GL_RGBA8, GL_LINEAR);
+        GLuint fgB = makeStorageTex(DW, DH, GL_RGBA8, GL_LINEAR);
+        GLuint preOut = makeStorageTex(DW, DH, GL_RGBA16F, GL_LINEAR);
+        pilivr::TemporalDepthStabilizer stabA(DW, DH, pilivr::TemporalDepthConfig::forViTW8A8());
+        std::vector<uint8_t> rgba, rgbaB;
+        std::vector<float> dep, depB;
+
+        for (int f = 0; f < 3; ++f) {
+            buildSynthScene(DW, DH, 0.32f + 0.02f * f, 0.58f + 0.02f * f, 0.15f, 0.85f, rgba, dep);
+            uploadRgba8(guideTex, DW, DH, rgba);
+            auto tpA = stabA.estimateParamsRGBA(dep.data(), rgba.data(), f == 0, 0, 0, DW, DH);
+            require(refGpu.run(dep.data(), guideTex, outA, DW, DH, shift, 16.f / 9.f,
+                               &tpA, 0, 0, true, DisparityPreset::standard(), true, 0, bgA, fgA), "test9 ref warmup");
+            require(testGpu.run(dep.data(), guideTex, outB, DW, DH, shift, 16.f / 9.f,
+                                &tpA, 0, 0, true, DisparityPreset::standard(), true, 0, bgB, fgB), "test9 test warmup");
+        }
+        require(testGpu.tempHasHistory && testGpu.ldiHasHistory, "test9 expected warm temporal & LDI history");
+
+        const bool sTempHas = testGpu.tempHasHistory;
+        const int sTempSlot = testGpu.tempSlot;
+        const float sFgScale = testGpu.fgScaleState;
+        const bool sFgHas = testGpu.fgScaleHasHistory;
+        const bool sLdiHas = testGpu.ldiHasHistory;
+        const int sLdiSlot = testGpu.ldiSlot;
+        const int sPoolSlot = testGpu.bgPoolSlot;
+        const GLuint sBOutLast = testGpu.bOutLast;
+        std::vector<float> bOutBefore;
+        require(testGpu.readback(bOutBefore, DW, DH), "test9 readback before");
+
+        // Multiple stateless pre-depth computations (different frames and preset).
+        for (int k = 0; k < 3; ++k) {
+            buildSynthScene(DW, DH, 0.40f + 0.03f * k, 0.66f + 0.03f * k, 0.15f, 0.85f, rgbaB, depB);
+            uploadRgba8(guideTex, DW, DH, rgbaB);
+            require(testGpu.computePreDepth(depB.data(), guideTex, preOut, DW, DH, shift, 16.f / 9.f,
+                                            k == 1 ? DisparityPreset::anime() : DisparityPreset::standard()),
+                    "test9 computePreDepth failed");
+        }
+        auto preCheck = readTexRgba16f(preOut, DW, DH);
+        double meanR = 0.0;
+        for (int i = 0; i < DW * DH; ++i) meanR += preCheck[i * 4];
+        meanR /= double(DW * DH);
+        require(meanR > 0.45 && meanR < 0.65, "computePreDepth output looks invalid");
+
+        std::vector<float> bOutAfter;
+        require(testGpu.readback(bOutAfter, DW, DH), "test9 readback after");
+        require(testGpu.tempHasHistory == sTempHas && testGpu.tempSlot == sTempSlot &&
+                testGpu.fgScaleState == sFgScale && testGpu.fgScaleHasHistory == sFgHas &&
+                testGpu.ldiHasHistory == sLdiHas && testGpu.ldiSlot == sLdiSlot &&
+                testGpu.bgPoolSlot == sPoolSlot && testGpu.bOutLast == sBOutLast,
+                "computePreDepth mutated protected state members");
+        require(bOutBefore == bOutAfter, "computePreDepth mutated bOutLast contents");
+
+        // Next real run on both GPUs must produce identical outputs.
+        buildSynthScene(DW, DH, 0.38f, 0.64f, 0.15f, 0.85f, rgba, dep);
+        auto tpNext = stabA.estimateParamsRGBA(dep.data(), rgba.data(), false, 0, 0, DW, DH);
+        uploadRgba8(guideTex, DW, DH, rgba);
+        require(refGpu.run(dep.data(), guideTex, outA, DW, DH, shift, 16.f / 9.f,
+                           &tpNext, 0, 0, true, DisparityPreset::standard(), true, 0, bgA, fgA), "test9 ref run");
+        require(testGpu.run(dep.data(), guideTex, outB, DW, DH, shift, 16.f / 9.f,
+                            &tpNext, 0, 0, true, DisparityPreset::standard(), true, 0, bgB, fgB), "test9 test run");
+        auto dA = readTexRgba16f(outA, DW, DH), dB = readTexRgba16f(outB, DW, DH);
+        auto bA = readTexRgba8(bgA, DW, DH), bB = readTexRgba8(bgB, DW, DH);
+        float maxCtrlDiff = 0.f;
+        for (size_t i = 0; i < dA.size(); ++i) maxCtrlDiff = std::max(maxCtrlDiff, std::abs(dA[i] - dB[i]));
+        int maxBgByteDiff = 0;
+        for (size_t i = 0; i < bA.size(); ++i) maxBgByteDiff = std::max(maxBgByteDiff, std::abs(int(bA[i]) - int(bB[i])));
+        require(maxCtrlDiff < 1e-4f && maxBgByteDiff == 0,
+                "computePreDepth altered subsequent run() output");
+        std::printf("PASS [9] computePreDepth stateless isolation: state & bOutLast untouched, next run maxCtrlDiff=%.2e bgByteDiff=%d\n",
+                    maxCtrlDiff, maxBgByteDiff);
+
+        glDeleteTextures(1, &outA);
+        glDeleteTextures(1, &outB);
+        glDeleteTextures(1, &bgA);
+        glDeleteTextures(1, &bgB);
+        glDeleteTextures(1, &fgA);
+        glDeleteTextures(1, &fgB);
+        glDeleteTextures(1, &preOut);
+    }
+
     glDeleteTextures(1, &guideTex);
     glDeleteTextures(1, &movieTex);
     glDeleteTextures(1, &depthBaseTex);
@@ -851,6 +1240,6 @@ int main(int argc, char** argv) {
     glDeleteTextures(1, &rangeTex);
     glDeleteTextures(1, &overlayTex);
 
-    std::printf("ALL 6 LOCAL LDI GLES 3.1 GPU TESTS PASSED\n");
+    std::printf("ALL 9 LOCAL LDI GLES 3.1 GPU TESTS PASSED\n");
     return 0;
 }

@@ -358,9 +358,22 @@ JNI_FN(ldiMode)(JNIEnv* env,jobject self,jint mode){
     if(auto app=get(env,self)){
         const int clamped=std::clamp(int(mode),0,1);
         app->ldiMode=clamped;
+        if(clamped==0) app->ldiLookaheadDelayMs=0;
         LOGI("LDI_MODE=%d",clamped);
         app->refresh();
     }
+}
+JNI_FN(streamLive)(JNIEnv* env,jobject self,jboolean isLive){
+    if(auto app=get(env,self)){
+        app->isLiveStream=isLive;
+        if(isLive) app->ldiLookaheadDelayMs=0;
+        LOGI("STREAM_LIVE=%d",isLive?1:0);
+        app->refresh();
+    }
+}
+extern "C" JNIEXPORT jint JNICALL Java_dev_pilivr_zipplayer_MainActivity_lookaheadDelayMs(JNIEnv* env,jobject self){
+    if(auto app=get(env,self)) return jint(app->ldiLookaheadDelayMs.load());
+    return 0;
 }
 JNI_FN(theaterLayout)(JNIEnv* env,jobject self,jboolean dualPane,jboolean playlistOpen,jboolean settingsOpen,jboolean dockOpen,jboolean coverFit){
     if(auto app=get(env,self)){

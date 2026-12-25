@@ -1,0 +1,318 @@
+#include "vod_lookahead_ring.h"
+
+#include <cstdint>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+
+using pilivr::VodEmitDecision;
+using pilivr::VodLookaheadRing;
+using pilivr::VodRingSlot;
+
+int g_failures = 0;
+
+void check(bool cond, const std::string& msg) {
+    if (!cond) {
+        ++g_failures;
+        std::cerr << "FAIL: " << msg << '\n';
+    }
+}
+
+constexpr int64_t kFramePeriodNs = 33333333LL;
+
+int pushFrame(VodLookaheadRing& ring, int64_t ptsNs, bool sceneCut, VodEmitDecision& out) {
+    const int s = ring.acquireWriteSlot();
+    out = ring.commitPush(s, ptsNs, sceneCut, !sceneCut);
+    return s;
+}
+
+void testLiveMode() {
+    VodLookaheadRing ring;
+    ring.configure(3, true);
+    check(ring.targetK() == 0, "live mode forces targetK=0 even when 3 requested");
+    check(!ring.isActive(), "live mode isActive() is false");
+    check(ring.expectedDelayMs(33333333LL) == 0, "live mode expectedDelayMs is 0");
+
+    int prevRender = -1;
+    for (int i = 0; i < 20; ++i) {
+        VodEmitDecision d;
+        const int s = pushFrame(ring, i * kFramePeriodNs, false, d);
+        check(s != prevRender, "live acquire never clobbers last emitted slot");
+        check(d.emitReady && d.renderSlot == s, "live mode emits immediately on written slot");
+        check(d.futureCount == 0 && !d.cutTruncated && d.effectiveK == 0, "live decision has zero lookahead");
+        check(d.futureSlots[0] == -1 && d.futureSlots[1] == -1 && d.futureSlots[2] == -1,
+              "live futureSlots stay -1");
+        check(ring.pendingCount() == 0, "live mode buffers nothing");
+        prevRender = d.renderSlot;
+    }
+
+    ring.configure(5, false);
+    check(ring.targetK() == VodLookaheadRing::kMaxK, "targetK clamps to kMaxK");
+    ring.configure(-4, false);
+    check(ring.targetK() == 0, "negative targetK clamps to 0");
+    ring.configure(2, true);
+    check(ring.targetK() == 0, "isLive overrides non-zero targetK");
+}
+
+void testVodWarmupAndSteadyState() {
+    VodLookaheadRing ring;
+    ring.configure(3, false);
+    check(ring.targetK() == 3 && ring.isActive(), "VOD K=3 active");
+
+    std::vector<int64_t> emittedPts;
+    int lastRender = -1;
+
+    for (int f = 0; f < 20; ++f) {
+        const int s = ring.acquireWriteSlot();
+        check(s >= 0 && s < VodLookaheadRing::kCapacity, "acquire returns valid slot index");
+        check(s != lastRender, "acquireWriteSlot never returns lastEmittedSlot (frame " + std::to_string(f) + ")");
+
+        const VodEmitDecision d = ring.commitPush(s, f * kFramePeriodNs, false, true);
+        if (f == 0) {
+            check(d.emitReady && d.renderSlot == s, "frame 0 emits immediately with zero stall");
+            check(d.futureCount == 0 && !d.cutTruncated && d.effectiveK == 0,
+                  "frame 0 has futureCount=0 effectiveK=0");
+            emittedPts.push_back(ring.slot(d.renderSlot).ptsNs);
+            lastRender = d.renderSlot;
+        } else if (f <= 3) {
+            check(!d.emitReady && d.renderSlot == -1, "frames 1..3 buffer without emitting");
+            check(ring.pendingCount() == f, "pendingCount grows during warm-up");
+        } else {
+            check(d.emitReady && d.effectiveK == 3, "steady state emits with effectiveK=3");
+            check(d.futureCount == 3 && !d.cutTruncated, "steady state provides 3 future slots");
+            emittedPts.push_back(ring.slot(d.renderSlot).ptsNs);
+            lastRender = d.renderSlot;
+            for (int j = 0; j < d.futureCount; ++j) {
+                const int fs = d.futureSlots[j];
+                check(fs >= 0 && fs != d.renderSlot, "future slot valid and distinct from render slot");
+                check(ring.slot(fs).ptsNs == (f - 2 + j) * kFramePeriodNs,
+                      "future slot chronological PTS order");
+            }
+        }
+    }
+
+    check(emittedPts.size() == 17, "f0..f16 emitted (17 frames)");
+    for (size_t i = 0; i < emittedPts.size(); ++i) {
+        check(emittedPts[i] == static_cast<int64_t>(i) * kFramePeriodNs,
+              "emitted PTS strictly monotonic f" + std::to_string(i) + " with zero drops/duplicates");
+    }
+}
+
+void testNoOverwriteCollision() {
+    VodLookaheadRing ring;
+    ring.configure(3, false);
+    std::vector<int> slotFrame(VodLookaheadRing::kCapacity, -1);
+    std::vector<bool> frameRendered(30, false);
+    int lastRenderSlot = -1;
+
+    for (int f = 0; f < 30; ++f) {
+        for (int idx = 0; idx < VodLookaheadRing::kCapacity; ++idx) {
+            if (slotFrame[idx] >= 0 && !frameRendered[slotFrame[idx]]) {
+                check(ring.slot(idx).ptsNs == slotFrame[idx] * kFramePeriodNs,
+                      "unrendered frame PTS intact before acquire");
+            }
+        }
+
+        const int s = ring.acquireWriteSlot();
+        check(s != lastRenderSlot, "write slot != lastRenderSlot");
+        for (int idx = 0; idx < VodLookaheadRing::kCapacity; ++idx) {
+            if (idx == s && slotFrame[idx] >= 0) {
+                check(frameRendered[slotFrame[idx]] || idx == lastRenderSlot,
+                      "write slot never clobbers an unrendered or protected slot");
+            }
+        }
+
+        VodEmitDecision d = ring.commitPush(s, f * kFramePeriodNs, false, true);
+        slotFrame[s] = f;
+        if (d.emitReady) {
+            const int renderedFrame = static_cast<int>(ring.slot(d.renderSlot).ptsNs / kFramePeriodNs);
+            check(!frameRendered[renderedFrame], "frame rendered at most once");
+            frameRendered[renderedFrame] = true;
+            lastRenderSlot = d.renderSlot;
+            for (int j = 0; j < d.futureCount; ++j) {
+                const int futureFrame = static_cast<int>(ring.slot(d.futureSlots[j]).ptsNs / kFramePeriodNs);
+                check(!frameRendered[futureFrame], "future slot not already rendered");
+            }
+        }
+    }
+}
+
+void testSceneCutTruncation() {
+    const int cutPositions[3] = {0, 1, 2};
+    const int expectedCounts[3] = {0, 1, 2};
+
+    for (int caseIdx = 0; caseIdx < 3; ++caseIdx) {
+        VodLookaheadRing cutRing;
+        cutRing.configure(3, false);
+        VodEmitDecision d;
+        pushFrame(cutRing, 0, false, d);
+        pushFrame(cutRing, 1, false, d);
+        pushFrame(cutRing, 2, false, d);
+        pushFrame(cutRing, 3, false, d);
+        // Pending {f1,f2,f3}; push 4 renders f1 with futures {f2,f3,f4}.
+        for (int i = 0; i < VodLookaheadRing::kCapacity; ++i) {
+            if (cutRing.slot(i).occupied && cutRing.slot(i).ptsNs == (2 + cutPositions[caseIdx])) {
+                cutRing.slot(i).sceneCut = true;
+            }
+        }
+        pushFrame(cutRing, 4, cutPositions[caseIdx] == 2, d);
+        check(d.emitReady && d.renderSlot >= 0, "cut case emits render frame");
+        check(d.futureCount == expectedCounts[caseIdx],
+              "cut at j=" + std::to_string(cutPositions[caseIdx]) +
+                  " yields expected futureCount");
+        check(d.cutTruncated, "cutTruncated=true when lookahead shortened");
+        for (int j = 0; j < d.futureCount; ++j) {
+            check(cutRing.slot(d.futureSlots[j]).ptsNs == 2 + j, "pre-cut future slots are exact prefix");
+        }
+
+        bool recovered = false;
+        for (int64_t f = 5; f <= 12; ++f) {
+            pushFrame(cutRing, f, false, d);
+            if (d.emitReady && cutRing.slot(d.renderSlot).ptsNs > 2 + cutPositions[caseIdx]) {
+                if (d.futureCount == 3 && !d.cutTruncated) {
+                    recovered = true;
+                    break;
+                }
+            }
+        }
+        check(recovered, "futureCount recovers to 3 after scene cut passes");
+    }
+
+    VodLookaheadRing r2;
+    r2.configure(3, false);
+    VodEmitDecision d;
+    pushFrame(r2, 0, false, d);
+    pushFrame(r2, 1, false, d);
+    pushFrame(r2, 2, false, d);
+    pushFrame(r2, 3, true, d);
+    pushFrame(r2, 4, false, d);
+    check(d.futureCount == 1 && d.cutTruncated && d.futureSlots[0] >= 0 &&
+              r2.slot(d.futureSlots[0]).ptsNs == 2,
+          "commitPush sceneCut flag truncates at j=1");
+}
+
+void testFlushNext() {
+    VodLookaheadRing ring;
+    ring.configure(3, false);
+    VodEmitDecision d;
+    for (int64_t f = 0; f <= 5; ++f) {
+        pushFrame(ring, f, false, d);
+    }
+    check(ring.pendingCount() == 3, "before flush 3 frames remain buffered");
+
+    const int expectedFuture[3] = {2, 1, 0};
+    for (int i = 0; i < 3; ++i) {
+        const VodEmitDecision fd = ring.flushNext();
+        check(fd.emitReady, "flushNext emits remaining frame");
+        check(ring.slot(fd.renderSlot).ptsNs == (3 + i), "flushNext chronological order");
+        check(fd.futureCount == expectedFuture[i], "flushNext futureCount sequence 2,1,0");
+        check(!fd.cutTruncated, "no cut during clean flush");
+        for (int j = 0; j < fd.futureCount; ++j) {
+            check(ring.slot(fd.futureSlots[j]).ptsNs == 4 + i + j, "flush future PTS order");
+        }
+    }
+    check(ring.pendingCount() == 0, "ring empty after drain");
+    const VodEmitDecision end = ring.flushNext();
+    check(!end.emitReady && end.renderSlot == -1 && end.futureCount == 0,
+          "flushNext returns emitReady=false once empty");
+
+    VodLookaheadRing cutRing;
+    cutRing.configure(3, false);
+    pushFrame(cutRing, 0, false, d);
+    pushFrame(cutRing, 1, false, d);
+    pushFrame(cutRing, 2, false, d);
+    pushFrame(cutRing, 3, false, d);
+    pushFrame(cutRing, 4, true, d);
+    const VodEmitDecision f0 = cutRing.flushNext();
+    check(f0.emitReady && cutRing.slot(f0.renderSlot).ptsNs == 2, "cut flush first frame is f2");
+    check(f0.futureCount == 1 && f0.cutTruncated, "cut respected during flush");
+    const VodEmitDecision f1 = cutRing.flushNext();
+    check(f1.emitReady && cutRing.slot(f1.renderSlot).ptsNs == 3, "cut flush second frame is f3");
+    check(f1.futureCount == 0 && f1.cutTruncated, "cut frame itself excluded from lookahead of f3");
+}
+
+void testResetPreservesTextures() {
+    VodLookaheadRing ring;
+    ring.configure(3, false);
+    for (int i = 0; i < VodLookaheadRing::kCapacity; ++i) {
+        VodRingSlot& s = ring.slot(i);
+        s.occupied = true;
+        s.rgbTex = 100 + i;
+        s.smallTex = 200 + i;
+        s.preDepthTex = 300 + i;
+        s.fwdFlowTex = 400 + i;
+        s.revFlowTex = 500 + i;
+        s.overlayMaskTex = 600 + i;
+        s.hasOverlayMask = true;
+        s.smoothDepth = {1.0f, 2.0f};
+    }
+    VodEmitDecision d;
+    pushFrame(ring, 0, false, d);
+    pushFrame(ring, 1, false, d);
+    check(ring.pendingCount() == 1, "queue non-empty before reset");
+
+    ring.reset();
+    check(ring.pendingCount() == 0, "reset clears pending queue");
+    for (int i = 0; i < VodLookaheadRing::kCapacity; ++i) {
+        const VodRingSlot& s = ring.slot(i);
+        check(!s.occupied, "reset clears occupied flag");
+        check(s.rgbTex == static_cast<unsigned>(100 + i) &&
+                  s.smallTex == static_cast<unsigned>(200 + i) &&
+                  s.preDepthTex == static_cast<unsigned>(300 + i) &&
+                  s.fwdFlowTex == static_cast<unsigned>(400 + i) &&
+                  s.revFlowTex == static_cast<unsigned>(500 + i) &&
+                  s.overlayMaskTex == static_cast<unsigned>(600 + i),
+              "reset preserves all texture handle IDs");
+    }
+
+    pushFrame(ring, 999, false, d);
+    check(d.emitReady && d.futureCount == 0 && d.effectiveK == 0, "post-reset frame 0 immediate emit");
+
+    pushFrame(ring, 1000, false, d);
+    check(!d.emitReady, "second frame buffered again");
+    ring.configure(3, false);
+    check(ring.pendingCount() == 1, "same targetK configure preserves queue");
+    ring.configure(2, false);
+    check(ring.targetK() == 2 && ring.pendingCount() == 0, "changed targetK configure resets queue");
+}
+
+void testExpectedDelayMs() {
+    VodLookaheadRing ring;
+    ring.configure(3, false);
+    check(ring.expectedDelayMs(1000000000LL / 24) == 125, "24fps K=3 -> 125ms");
+    check(ring.expectedDelayMs(40000000LL) == 120, "25fps K=3 -> 120ms");
+    check(ring.expectedDelayMs(33333333LL) == 100, "30fps K=3 -> 100ms");
+    check(ring.expectedDelayMs(16666667LL) == 50, "60fps K=3 -> 50ms");
+    check(ring.expectedDelayMs(0) == 100, "unknown period (0) falls back to 33.333ms -> 100ms");
+    check(ring.expectedDelayMs(-1) == 100, "negative period falls back -> 100ms");
+    check(ring.expectedDelayMs(200000000LL) == 100, "out-of-range period falls back -> 100ms");
+    check(ring.expectedDelayMs(7999999LL) == 100, "just below 8ms bound falls back -> 100ms");
+    check(ring.expectedDelayMs(8000000LL) == 24, "8ms boundary accepted (3*8=24ms)");
+    check(ring.expectedDelayMs(100000000LL) == 150, "100ms boundary accepted and clamped to 150ms");
+
+    ring.configure(2, false);
+    check(ring.expectedDelayMs(33333333LL) == 67, "K=2 at 30fps rounds to 67ms");
+    ring.configure(0, false);
+    check(ring.expectedDelayMs(33333333LL) == 0, "K=0 expectedDelayMs is 0");
+}
+
+}  // namespace
+
+int main() {
+    testLiveMode();
+    testVodWarmupAndSteadyState();
+    testNoOverwriteCollision();
+    testSceneCutTruncation();
+    testFlushNext();
+    testResetPreservesTextures();
+    testExpectedDelayMs();
+
+    if (g_failures != 0) {
+        std::cerr << g_failures << " check(s) FAILED\n";
+        return 1;
+    }
+    std::cout << "All VodLookaheadRing tests PASSED\n";
+    return 0;
+}
