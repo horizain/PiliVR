@@ -39,9 +39,11 @@ final class Playback {
     boolean fullSbs=false;
     int stereoOverride=STEREO_AUTO;
     private boolean detectedFullSbs=false;
-    long baseAudioDelayUs=65000L;
+    long basePipelineDelayUs=65000L;
+    long lookaheadDelayUs=0L;
     int userAudioOffsetMs=0;
-    long spuLookaheadDelayUs=0L;
+    private long appliedAudioDelayUs=Long.MIN_VALUE;
+    private long appliedSpuDelayUs=Long.MIN_VALUE;
     int stream=0;
     long startAt=0,lastGoodTimeMs=0L;
     int audio=0;
@@ -57,7 +59,10 @@ final class Playback {
         Log.i(MainActivity.TAG,"LibVLC "+LibVLC.version());
     }
     void open(String newKey,boolean resume,Video content,Tracks tracks,long offsetMs) {
-        spuLookaheadDelayUs=0L;
+        basePipelineDelayUs=65000L;
+        lookaheadDelayUs=0L;
+        appliedAudioDelayUs=Long.MIN_VALUE;
+        appliedSpuDelayUs=Long.MIN_VALUE;
         close();
         key=newKey;
         item=content;network=tracks;buffering=network==null?100:0;
@@ -80,7 +85,7 @@ final class Playback {
         }
         detectedFullSbs=fullSbs;
         if(stereoOverride!=STEREO_AUTO)fullSbs=stereoOverride==STEREO_FULL_SBS;
-        baseAudioDelayUs=isActive3d()?65000L:0L;
+        basePipelineDelayUs=65000L;
         if(fullSbs)aspect*=.5f;
         int seq=stream;
         Media film=null;
@@ -137,10 +142,9 @@ final class Playback {
                         break;
                     case MediaPlayer.Event.Playing:
                         p.setRate(isLive?1.0f:playbackRate);
+                        applyMediaDelays(p,true);
                         if(!started) {
                             started=true;
-                            p.setAudioDelay(effectiveAudioDelayUs());
-                            p.setSpuDelay(spuLookaheadDelayUs);
                             if(!muted){
                                 if(network==null)library.prefs.edit().putString("last",key).apply();
                                 app.browser.record(item,startAt,duration(),false);
@@ -217,12 +221,8 @@ final class Playback {
                 " fps="+t.frameRateNum+"/"+t.frameRateDen+" length="+player.getLength()+
                 " audio="+player.getAudioTrack()+" total="+player.getAudioTracksCount());
         }
-        if(!isActive3d())spuLookaheadDelayUs=0L;
-        baseAudioDelayUs=isActive3d()?(65000L+spuLookaheadDelayUs):0L;
-        if(player!=null&&started){
-            player.setAudioDelay(effectiveAudioDelayUs());
-            player.setSpuDelay(spuLookaheadDelayUs);
-        }
+        if(!isActive3d())lookaheadDelayUs=0L;
+        applyMediaDelays(player,true);
     }
     void size(int w,int h,int sn,int sd){
         rawWidth=w;rawHeight=h;
@@ -313,27 +313,34 @@ final class Playback {
         audio=(ids.indexOf(player.getAudioTrack())+1)%ids.size();
         boolean changed=player.setAudioTrack(ids.get(audio));
         if(changed){
-            player.setAudioDelay(effectiveAudioDelayUs());
-            player.setSpuDelay(spuLookaheadDelayUs);
+            applyMediaDelays(player,true);
         }
         app.message(changed?"音轨 "+(audio+1)+" / "+ids.size():"音轨切换失败");
         Log.i(MainActivity.TAG,"AUDIO active="+player.getAudioTrack()+" index="+audio+" ok="+changed);
     }
     void setAudioSync(boolean active3d,int pipelineDelayMs,int userOffsetMs) {
-        setAudioSync(active3d,pipelineDelayMs,userOffsetMs,0);
+        int base=pipelineDelayMs>=65?65:pipelineDelayMs;
+        int la=pipelineDelayMs>65?(pipelineDelayMs-65):0;
+        setAudioSync(active3d,base,userOffsetMs,la);
     }
-    void setAudioSync(boolean active3d,int pipelineDelayMs,int userOffsetMs,int lookaheadDelayMs) {
-        int baseMs=pipelineDelayMs>=0?pipelineDelayMs:65;
-        baseAudioDelayUs=active3d?baseMs*1000L:0L;
+    void setAudioSync(boolean active3d,int basePipelineMs,int userOffsetMs,int lookaheadDelayMs) {
+        int baseMs=basePipelineMs>=0?basePipelineMs:65;
+        basePipelineDelayUs=active3d?baseMs*1000L:0L;
         userAudioOffsetMs=Math.max(-200,Math.min(200,userOffsetMs));
-        spuLookaheadDelayUs=(active3d&&!isLive)?Math.max(0,Math.min(200,lookaheadDelayMs))*1000L:0L;
-        if(player!=null&&started){
-            player.setAudioDelay(effectiveAudioDelayUs());
-            player.setSpuDelay(spuLookaheadDelayUs);
-        }
+        lookaheadDelayUs=(active3d&&!isLive)?Math.max(0,Math.min(200,lookaheadDelayMs))*1000L:0L;
+        if(player!=null&&started)applyMediaDelays(player,false);
     }
     long effectiveAudioDelayUs() {
-        return baseAudioDelayUs+userAudioOffsetMs*1000L;
+        return (isActive3d()?(basePipelineDelayUs+lookaheadDelayUs):0L)+userAudioOffsetMs*1000L;
+    }
+    long effectiveSpuDelayUs() {
+        return (isActive3d()&&!isLive)?lookaheadDelayUs:0L;
+    }
+    private void applyMediaDelays(MediaPlayer p,boolean force) {
+        if(p==null)return;
+        long a=effectiveAudioDelayUs(),s=effectiveSpuDelayUs();
+        if(force||a!=appliedAudioDelayUs){p.setAudioDelay(a);appliedAudioDelayUs=a;}
+        if(force||s!=appliedSpuDelayUs){p.setSpuDelay(s);appliedSpuDelayUs=s;}
     }
     boolean isActive3d(){
         return app.strength>0&&resolvedStereoMode()==0&&stereoOverride!=STEREO_2D;
@@ -350,12 +357,8 @@ final class Playback {
             aspect=layout.aspect*(fullSbs?.5f:1f);
             app.movie(stream,aspect,true);
         }
-        if(!isActive3d())spuLookaheadDelayUs=0L;
-        baseAudioDelayUs=isActive3d()?(65000L+spuLookaheadDelayUs):0L;
-        if(player!=null&&started){
-            player.setAudioDelay(effectiveAudioDelayUs());
-            player.setSpuDelay(spuLookaheadDelayUs);
-        }
+        if(!isActive3d())lookaheadDelayUs=0L;
+        applyMediaDelays(player,true);
         app.repaint();
     }
     int resolvedStereoMode() {
@@ -390,7 +393,10 @@ final class Playback {
             " video="+s.decodedVideo+" shown="+s.displayedPictures+" lost="+s.lostPictures);
     }
     void close(){
-        spuLookaheadDelayUs=0L;
+        basePipelineDelayUs=65000L;
+        lookaheadDelayUs=0L;
+        appliedAudioDelayUs=Long.MIN_VALUE;
+        appliedSpuDelayUs=Long.MIN_VALUE;
         save();
         app.movie(0,16f/9,true);
         app.streamLive(false);

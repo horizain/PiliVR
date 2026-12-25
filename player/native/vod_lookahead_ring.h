@@ -18,6 +18,7 @@ struct VodRingSlot {
     int w = 0, h = 0;
     unsigned rgbTex = 0, halfRgbTex = 0, smallTex = 0, preDepthTex = 0, fwdFlowTex = 0, revFlowTex = 0, overlayMaskTex = 0;
     bool hasOverlayMask = false;
+    int capL = 0, capT = 0, capR = 0, capB = 0, capW = 0, capH = 0;
     std::vector<float> smoothDepth;
 };
 
@@ -50,6 +51,7 @@ public:
         warmedUp_ = false;
         for (auto& s : slots_) {
             s.occupied = false;
+            s.capL = s.capT = s.capR = s.capB = s.capW = s.capH = 0;
         }
     }
 
@@ -108,7 +110,12 @@ public:
         if (pending_.empty()) {
             return VodEmitDecision{};
         }
-        return popAndCollect(targetK_ > 0);
+        VodEmitDecision out = popAndCollect(targetK_ > 0);
+        if (pending_.empty()) {
+            emittedFirst_ = false;
+            warmedUp_ = false;
+        }
+        return out;
     }
 
     int expectedDelayMs(int64_t sourcePeriodNs) const {
@@ -126,6 +133,8 @@ public:
     int targetK() const { return targetK_; }
     int pendingCount() const { return static_cast<int>(pending_.size()); }
     bool isActive() const { return targetK_ > 0; }
+    bool isWarmedUp() const { return warmedUp_; }
+    int activeDelayMs(int64_t sourcePeriodNs) const { return (targetK_ > 0 && warmedUp_) ? expectedDelayMs(sourcePeriodNs) : 0; }
 
 private:
     bool isProtected(int idx) const {

@@ -73,6 +73,7 @@ struct BgMotionFitConfig {
 };
 
 inline float bgMedianComponent(std::vector<float>& vals) {
+    if (vals.empty()) return 0.f;
     const size_t n = vals.size();
     const size_t mid = n / 2;
     std::nth_element(vals.begin(), vals.begin() + mid, vals.end());
@@ -103,6 +104,8 @@ inline bool solveBg3x3(double a[3][4]) {
     return true;
 }
 
+// flowPrimaryXY is src->dst flow in 960x536 px units, indexed at src pixel (x, y).
+// flowOppositeXY is dst->src flow indexed in dst coords, bilinearly sampled at the displaced target.
 inline BgAffine2D fitBgAffineFromFlow(const float* flowPrimaryXY,
                                      const float* flowOppositeXY,
                                      int fw, int fh,
@@ -158,9 +161,31 @@ inline BgAffine2D fitBgAffineFromFlow(const float* flowPrimaryXY,
             if (fmag > cfg.maxFlowPx) continue;
 
             if (flowOppositeXY != nullptr) {
-                const float ox = flowOppositeXY[fidx];
-                const float oy = flowOppositeXY[fidx + 1];
-                if (!std::isfinite(ox) || !std::isfinite(oy)) continue;
+                const float bx = (static_cast<float>(x) + 0.5f) + fx * (static_cast<float>(fw) / 960.f) - 0.5f;
+                const float by = (static_cast<float>(y) + 0.5f) + fy * (static_cast<float>(fh) / 536.f) - 0.5f;
+                if (bx < 0.f || by < 0.f || bx > static_cast<float>(fw - 1) || by > static_cast<float>(fh - 1)) continue;
+                const int x0 = static_cast<int>(std::floor(bx));
+                const int y0 = static_cast<int>(std::floor(by));
+                const int x1 = std::min(x0 + 1, fw - 1);
+                const int y1 = std::min(y0 + 1, fh - 1);
+                const float tx = bx - static_cast<float>(x0);
+                const float ty = by - static_cast<float>(y0);
+                const size_t i00 = (static_cast<size_t>(y0) * fw + x0) * 2;
+                const size_t i10 = (static_cast<size_t>(y0) * fw + x1) * 2;
+                const size_t i01 = (static_cast<size_t>(y1) * fw + x0) * 2;
+                const size_t i11 = (static_cast<size_t>(y1) * fw + x1) * 2;
+                const float ox00 = flowOppositeXY[i00], oy00 = flowOppositeXY[i00 + 1];
+                const float ox10 = flowOppositeXY[i10], oy10 = flowOppositeXY[i10 + 1];
+                const float ox01 = flowOppositeXY[i01], oy01 = flowOppositeXY[i01 + 1];
+                const float ox11 = flowOppositeXY[i11], oy11 = flowOppositeXY[i11 + 1];
+                if (!std::isfinite(ox00) || !std::isfinite(oy00) ||
+                    !std::isfinite(ox10) || !std::isfinite(oy10) ||
+                    !std::isfinite(ox01) || !std::isfinite(oy01) ||
+                    !std::isfinite(ox11) || !std::isfinite(oy11)) continue;
+                const float w00 = (1.f - tx) * (1.f - ty), w10 = tx * (1.f - ty);
+                const float w01 = (1.f - tx) * ty, w11 = tx * ty;
+                const float ox = w00 * ox00 + w10 * ox10 + w01 * ox01 + w11 * ox11;
+                const float oy = w00 * oy00 + w10 * oy10 + w01 * oy01 + w11 * oy11;
                 const float fbErr = std::hypot(fx + ox, fy + oy);
                 const float fbTol = cfg.fbMaxBasePx + cfg.fbMaxSlope * (fmag + std::hypot(ox, oy));
                 if (fbErr > fbTol) continue;
@@ -250,7 +275,9 @@ inline BgAffine2D fitBgAffineFromFlow(const float* flowPrimaryXY,
         result.tx = static_cast<float>(meanFx) / 960.f;
         result.ty = static_cast<float>(meanFy) / 536.f;
         result.rmsErrPx = rmsTrans;
+    }
 
+    if (inliers >= cfg.minAffineInliers) {
         double ata00 = static_cast<double>(inliers), ata01 = 0.0, ata02 = 0.0;
         double ata11 = 0.0, ata12 = 0.0, ata22 = 0.0;
         double atb0x = sumFx, atb1x = 0.0, atb2x = 0.0;
@@ -284,7 +311,8 @@ inline BgAffine2D fitBgAffineFromFlow(const float* flowPrimaryXY,
             const double tx = m0 / 960.0 - 0.5 * (a00 - 1.0 + a01);
             const double ty = m3 / 536.0 - 0.5 * (a10 + a11 - 1.0);
             const bool sane = std::fabs(a00 - 1.0) < 0.15 && std::fabs(a11 - 1.0) < 0.15 &&
-                              std::fabs(a01) < 0.10 && std::fabs(a10) < 0.10;
+                              std::fabs(a01) < 0.10 && std::fabs(a10) < 0.10 &&
+                              std::fabs(tx) < 0.25 && std::fabs(ty) < 0.25;
             if (sane) {
                 double sumSqAff = 0.0;
                 for (int i = 0; i < inliers; ++i) {
@@ -296,8 +324,7 @@ inline BgAffine2D fitBgAffineFromFlow(const float* flowPrimaryXY,
                     sumSqAff += ex * ex + ey * ey;
                 }
                 const float rmsAff = std::sqrt(static_cast<float>(sumSqAff * invN));
-                if (inliers >= cfg.minAffineInliers &&
-                    rmsAff < rmsTrans * cfg.affineImproveRatio - cfg.affineImproveMinPx) {
+                if (rmsAff < std::min(rmsId, rmsTrans) * cfg.affineImproveRatio - cfg.affineImproveMinPx) {
                     result.tier = 2;
                     result.a00 = static_cast<float>(a00);
                     result.a01 = static_cast<float>(a01);

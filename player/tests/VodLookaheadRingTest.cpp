@@ -116,6 +116,8 @@ void testNoOverwriteCollision() {
         }
 
         const int s = ring.acquireWriteSlot();
+        check(s >= 0 && s < VodLookaheadRing::kCapacity, "write slot in range");
+        if (s < 0) break;
         check(s != lastRenderSlot, "write slot != lastRenderSlot");
         for (int idx = 0; idx < VodLookaheadRing::kCapacity; ++idx) {
             if (idx == s && slotFrame[idx] >= 0) {
@@ -300,6 +302,70 @@ void testExpectedDelayMs() {
     check(ring.expectedDelayMs(33333333LL) == 0, "K=0 expectedDelayMs is 0");
 }
 
+void testFlushThenResume() {
+    VodLookaheadRing ring;
+    ring.configure(3, false);
+    check(ring.activeDelayMs(kFramePeriodNs) == 0 && !ring.isWarmedUp(),
+          "initial activeDelayMs is 0 before warm-up");
+
+    VodEmitDecision d;
+    for (int64_t f = 0; f <= 4; ++f) {
+        pushFrame(ring, f, false, d);
+    }
+    check(ring.isWarmedUp(), "steady state reached before flush");
+    check(ring.activeDelayMs(kFramePeriodNs) > 0 && ring.activeDelayMs(kFramePeriodNs) == 100,
+          "activeDelayMs > 0 at steady state");
+    check(d.emitReady && d.effectiveK == 3 && d.futureCount == 3,
+          "steady state decision before flush");
+
+    for (int i = 0; i < 3; ++i) {
+        check(ring.pendingCount() == 3 - i, "pending count before flush step");
+        const VodEmitDecision fd = ring.flushNext();
+        check(fd.emitReady, "flushNext emits buffered frame");
+        check(ring.pendingCount() == 2 - i, "pending count after flush step");
+    }
+    check(ring.pendingCount() == 0, "ring empty after 3rd flush");
+    check(!ring.isWarmedUp(), "isWarmedUp false after draining flush");
+    check(ring.activeDelayMs(kFramePeriodNs) == 0, "activeDelayMs drops to 0 once drained");
+
+    const int64_t base = 100;
+    pushFrame(ring, base, false, d);
+    check(d.emitReady && d.effectiveK == 0 && d.futureCount == 0,
+          "very first resumed frame emits immediately with effectiveK=0");
+    check(ring.activeDelayMs(kFramePeriodNs) == 0, "resumed frame 0 activeDelayMs is 0");
+
+    for (int64_t f = base + 1; f <= base + 3; ++f) {
+        pushFrame(ring, f, false, d);
+        check(!d.emitReady && d.renderSlot == -1, "resumed frames 1..3 buffer cleanly");
+        check(ring.pendingCount() == static_cast<int>(f - base), "resumed pendingCount grows");
+        check(ring.activeDelayMs(kFramePeriodNs) == 0, "activeDelayMs stays 0 during re-warm-up");
+    }
+
+    pushFrame(ring, base + 4, false, d);
+    check(d.emitReady && d.effectiveK == 3 && d.futureCount == 3,
+          "resumed frame 4 resumes steady-state effectiveK=3 futureCount=3");
+    check(ring.isWarmedUp() && ring.activeDelayMs(kFramePeriodNs) > 0,
+          "resumed steady-state isWarmedUp and activeDelayMs > 0");
+
+    for (int i = 0; i < VodLookaheadRing::kCapacity; ++i) {
+        ring.slot(i).capL = 10 + i;
+        ring.slot(i).capT = 20 + i;
+        ring.slot(i).capR = 30 + i;
+        ring.slot(i).capB = 40 + i;
+        ring.slot(i).capW = 50 + i;
+        ring.slot(i).capH = 60 + i;
+        ring.slot(i).rgbTex = 700 + i;
+    }
+    ring.reset();
+    for (int i = 0; i < VodLookaheadRing::kCapacity; ++i) {
+        const VodRingSlot& s = ring.slot(i);
+        check(s.capL == 0 && s.capT == 0 && s.capR == 0 && s.capB == 0 && s.capW == 0 && s.capH == 0,
+              "reset clears caption box fields");
+        check(s.rgbTex == static_cast<unsigned>(700 + i), "reset preserves rgbTex handle");
+    }
+    check(ring.activeDelayMs(kFramePeriodNs) == 0 && !ring.isWarmedUp(), "reset clears warm-up");
+}
+
 }  // namespace
 
 int main() {
@@ -308,6 +374,7 @@ int main() {
     testNoOverwriteCollision();
     testSceneCutTruncation();
     testFlushNext();
+    testFlushThenResume();
     testResetPreservesTextures();
     testExpectedDelayMs();
 

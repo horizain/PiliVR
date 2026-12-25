@@ -274,6 +274,131 @@ void testChainAndInvert() {
     require(!invertBgAffine(tinyDet).valid, "test5: |det| < 1e-6 must return invalid");
 }
 
+void testPureRotationZoomZeroPanWithFb() {
+    const float theta = 1.5f * 3.14159265358979323846f / 180.f;
+    const float s = 1.025f, c = std::cos(theta) * s, sn = std::sin(theta) * s;
+    BgAffine2D gt = BgAffine2D::identity();
+    gt.a00 = c;
+    gt.a01 = -sn * REF_H / REF_W;
+    gt.a10 = sn * REF_W / REF_H;
+    gt.a11 = c;
+    const float cx = 0.5f * REF_W, cy = 0.5f * REF_H;
+    gt.tx = (cx - gt.a00 * cx - gt.a01 * cy) / REF_W;
+    gt.ty = (cy - gt.a10 * cx - gt.a11 * cy) / REF_H;
+
+    std::vector<float> flow;
+    synthAffineFlow(gt, flow);
+    const BgAffine2D invGt = invertBgAffine(gt);
+    std::vector<float> flowO(static_cast<size_t>(FW) * FH * 2, 0.f);
+    for (int y = 0; y < FH; ++y) {
+        for (int x = 0; x < FW; ++x) {
+            const float u = (x + 0.5f) / FW, v = (y + 0.5f) / FH;
+            float su = 0.f, sv = 0.f;
+            applyBgAffine(invGt, u, v, su, sv);
+            const size_t i = (static_cast<size_t>(y) * FW + x) * 2;
+            flowO[i] = (su - u) * REF_W;
+            flowO[i + 1] = (sv - v) * REF_H;
+        }
+    }
+
+    // 20% fast foreground (leftmost 24 of 120 columns).
+    for (int y = 0; y < FH; ++y) {
+        for (int x = 0; x < 24; ++x) {
+            const size_t i = (static_cast<size_t>(y) * FW + x) * 2;
+            flow[i] += 18.f;
+            flow[i + 1] -= 9.f;
+        }
+    }
+
+    const BgAffine2D m = fitBgAffineFromFlow(flow.data(), flowO.data(), FW, FH, nullptr, 0, 0);
+    require(m.valid && m.tier == 2,
+            "test6: expected valid tier 2 for pure centered rot+zoom, got valid=" +
+            std::to_string(m.valid) + " tier=" + std::to_string(m.tier));
+
+    const float corners[][2] = {{0.f, 0.f}, {1.f, 0.f}, {0.f, 1.f}, {1.f, 1.f}, {0.5f, 0.5f}};
+    float maxCornerErr = 0.f;
+    for (const auto& pt : corners) {
+        float ou = 0.f, ov = 0.f, gu = 0.f, gv = 0.f;
+        applyBgAffine(m, pt[0], pt[1], ou, ov);
+        applyBgAffine(gt, pt[0], pt[1], gu, gv);
+        maxCornerErr = std::max(maxCornerErr, std::hypot((ou - gu) * REF_W, (ov - gv) * REF_H));
+    }
+    require(maxCornerErr < 0.25f, "test6: corner warp error too high: " + std::to_string(maxCornerErr));
+}
+
+float rotZoomFlowX(float u, float v) {
+    return 40.f + 2.f * std::sin(6.2831853f * v) + 0.5f * std::cos(6.2831853f * u);
+}
+
+float rotZoomFlowY(float u, float v) {
+    return -6.f + 1.5f * std::cos(6.2831853f * u) + 0.5f * std::sin(6.2831853f * v);
+}
+
+void testSpatiallyVaryingFbConsistency() {
+    std::vector<float> flowP(static_cast<size_t>(FW) * FH * 2, 0.f);
+    std::vector<float> flowO(static_cast<size_t>(FW) * FH * 2, 0.f);
+    for (int y = 0; y < FH; ++y) {
+        for (int x = 0; x < FW; ++x) {
+            const size_t i = (static_cast<size_t>(y) * FW + x) * 2;
+            flowP[i] = rotZoomFlowX((x + 0.5f) / FW, (y + 0.5f) / FH);
+            flowP[i + 1] = rotZoomFlowY((x + 0.5f) / FW, (y + 0.5f) / FH);
+        }
+    }
+    // True dst->src flow in dst coords: invert src->dst mapping at each dst grid center.
+    for (int j = 0; j < FH; ++j) {
+        for (int i = 0; i < FW; ++i) {
+            const float ud = (i + 0.5f) / FW, vd = (j + 0.5f) / FH;
+            float us = ud, vs = vd;
+            for (int it = 0; it < 20; ++it) {
+                us = ud - rotZoomFlowX(us, vs) / REF_W;
+                vs = vd - rotZoomFlowY(us, vs) / REF_H;
+            }
+            const size_t k = (static_cast<size_t>(j) * FW + i) * 2;
+            flowO[k] = (us - ud) * REF_W;
+            flowO[k + 1] = (vs - vd) * REF_H;
+        }
+    }
+
+    const BgAffine2D mTrue = fitBgAffineFromFlow(flowP.data(), flowO.data(), FW, FH, nullptr, 0, 0);
+    require(mTrue.valid && mTrue.inliers > (FW * FH) * 9 / 10,
+            "test7a: true displaced opposite flow should pass FB, inliers=" + std::to_string(mTrue.inliers));
+
+    // Corrupt opposite flow inside a dst-only box [25,35) x [0,FH). Source pixels x in [21,23]
+    // have source taps in [21,24] (clean) but displaced target taps in [26,29] (corrupted).
+    std::vector<float> flowOCorrupt = flowO;
+    for (int j = 0; j < FH; ++j) {
+        for (int i = 25; i < 35; ++i) {
+            flowOCorrupt[(static_cast<size_t>(j) * FW + i) * 2] += 25.f;
+        }
+    }
+    const BgAffine2D mCorrupt = fitBgAffineFromFlow(flowP.data(), flowOCorrupt.data(), FW, FH, nullptr, 0, 0);
+    const int bandSamples = 3 * 48;  // x in [21,23], y in [10,57]
+    require(mCorrupt.inliers <= mTrue.inliers - bandSamples,
+            "test7b: corrupt flowOppositeXY at displaced target not rejected: inliers=" +
+            std::to_string(mCorrupt.inliers) + " vs true=" + std::to_string(mTrue.inliers));
+
+    // NaN in one tap (oy) at the displaced target footprint must reject dependent samples.
+    std::vector<float> flowONan = flowO;
+    const size_t nanIdx = (static_cast<size_t>(20) * FW + 26) * 2;
+    flowONan[nanIdx + 1] = std::numeric_limits<float>::quiet_NaN();
+    const BgAffine2D mNan = fitBgAffineFromFlow(flowP.data(), flowONan.data(), FW, FH, nullptr, 0, 0);
+    require(mNan.inliers < mTrue.inliers && mNan.inliers >= mTrue.inliers - 40,
+            "test7c: NaN opposite tap at displaced target not handled: inliers=" + std::to_string(mNan.inliers));
+
+    // Sign-flipped (corrupt) opposite flow fails FB everywhere.
+    std::vector<float> flowOSign(static_cast<size_t>(FW) * FH * 2, 0.f);
+    for (size_t i = 0; i < static_cast<size_t>(FW) * FH; ++i) {
+        flowOSign[i * 2] = flowP[i * 2];
+        flowOSign[i * 2 + 1] = flowP[i * 2 + 1];
+    }
+    const BgAffine2D mSign = fitBgAffineFromFlow(flowP.data(), flowOSign.data(), FW, FH, nullptr, 0, 0);
+    require(!mSign.valid && mSign.inliers == 0,
+            "test7d: sign-flipped opposite flow must be rejected, inliers=" + std::to_string(mSign.inliers));
+
+    std::vector<float> empty;
+    require(pilivr::bgMedianComponent(empty) == 0.f, "test7e: bgMedianComponent(empty) must return 0");
+}
+
 }  // namespace
 
 int main() {
@@ -288,6 +413,10 @@ int main() {
         std::printf("[4] corrupt / NaN / FB-inconsistent flow -> PASS\n");
         testChainAndInvert();
         std::printf("[5] chainBgAffine + invertBgAffine round-trip -> PASS\n");
+        testPureRotationZoomZeroPanWithFb();
+        std::printf("[6] pure centered rotation +1.5 deg & zoom 1.025x (zero pan) + 20%% fg + FB -> PASS\n");
+        testSpatiallyVaryingFbConsistency();
+        std::printf("[7] spatially varying displaced FB consistency -> PASS\n");
         std::printf("All BgMotionFit tests passed.\n");
         return 0;
     } catch (const std::exception& e) {
