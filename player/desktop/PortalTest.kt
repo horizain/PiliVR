@@ -374,8 +374,8 @@ object PortalTest {
         check(u.drag(199, depthTrack.box.x + depthTrack.box.w / 2, 1) && h.option.spaceDepth in 104..106)
         h.tap("interpolate"); check(h.action == Action.INTERPOLATE)
         run {
-            check(!h.option.curvedScreen && h.option.headParallax && h.option.decoupledDepth)
-            for (key in listOf("curvedScreen", "headParallax", "decoupledDepth")) {
+            check(!h.option.curvedScreen && h.option.headParallax && h.option.decoupledDepth && h.option.ldiMode == 0)
+            for (key in listOf("curvedScreen", "headParallax", "decoupledDepth", "ldiMode")) {
                 val t = u.targets.firstOrNull { it.key == key } ?: error("Missing $key on SETTINGS")
                 check(t.box.x >= 808 && t.box.r <= 1472) { "$key outside right settings cards: ${t.box}" }
             }
@@ -385,6 +385,8 @@ object PortalTest {
             h.tap("headParallax"); check(h.action == Action.HEAD_PARALLAX && h.option.headParallax)
             h.tap("decoupledDepth"); check(h.action == Action.DECOUPLED_DEPTH && !h.option.decoupledDepth)
             h.tap("decoupledDepth"); check(h.action == Action.DECOUPLED_DEPTH && h.option.decoupledDepth)
+            h.tap("ldiMode"); check(h.action == Action.LDI_MODE && h.option.ldiMode == 1)
+            h.tap("ldiMode"); check(h.action == Action.LDI_MODE && h.option.ldiMode == 0)
             val all = u.targets
             for ((i, a) in all.withIndex()) {
                 for (b in all.drop(i + 1)) {
@@ -433,6 +435,7 @@ object PortalTest {
             addAll((0..4).map { Cinema.STEREO_FORMAT_BASE + it })
             addAll((0..2).map { Cinema.INSPECT + it })
             add(Cinema.INTERPOLATE); add(Cinema.INTERPOLATE + 1)
+            add(Cinema.LDI_MODE); add(Cinema.LDI_MODE + 1)
             addAll((0..2).map { Cinema.CAPTIONS + it })
             addAll((0..4).map { Cinema.PLAYBACK_RATE_BASE + it })
             addAll((0..3).map { Cinema.DANMAKU_AREA_BASE + it })
@@ -468,7 +471,7 @@ object PortalTest {
         check(dockImg.width == 1536 && dockImg.height == 640)
         val dockBoxes = dockRaw.toList().chunked(5)
         val expectedDockIds = setOf(Cinema.DOCK_HOME, Cinema.DOCK_TOGGLE_LIST, Cinema.DOCK_EDGE_GLASS,
-            Cinema.DOCK_EDGE_FADE, Cinema.DOCK_LOCAL, Cinema.FLAT, Cinema.MAP, Cinema.OPTIONS,
+            Cinema.DOCK_EDGE_FADE, Cinema.DOCK_PASSTHROUGH, Cinema.DOCK_LOCAL, Cinema.FLAT, Cinema.MAP, Cinema.OPTIONS,
             Cinema.DOCK_FOCUS, Cinema.PLAY, Cinema.SEEK, Cinema.DOCK_DANMAKU)
         check(dockBoxes.map { it[0] }.toSet() == expectedDockIds) { "Dock ids mismatch: ${dockBoxes.map { it[0] }}" }
         checkPanelHits(dockBoxes, 1536, 640, "dock")
@@ -980,12 +983,13 @@ object PortalTest {
         checkCinemaBoxes(lBoxes, 1536, 640, "dockLive")
         lImg.flush()
 
-        // Cinema.drawSideSettings: PLAYBACK_RATE_BASE and DANMAKU_AREA_BASE rows rendered.
+        // Cinema.drawSideSettings: PLAYBACK_RATE_BASE, DANMAKU_AREA_BASE and LDI_MODE rows rendered.
         val (sImg, sRaw) = h.paintSideSettings(baseState, 420)
         val sBoxes = sRaw.toList().chunked(5)
         val sIds = sBoxes.map { it[0] }.toSet()
         check((0..4).all { Cinema.PLAYBACK_RATE_BASE + it in sIds }) { "Missing playback rate pills" }
         check((0..3).all { Cinema.DANMAKU_AREA_BASE + it in sIds }) { "Missing danmaku area pills" }
+        check(Cinema.LDI_MODE in sIds && Cinema.LDI_MODE + 1 in sIds) { "Missing LDI_MODE pills" }
         checkCinemaBoxes(sBoxes, 420, 820, "sideSettings", minH = 40)
         sImg.flush()
 

@@ -188,7 +188,7 @@ class AndroidPortal(private val app:MainActivity): PortalHost {
             danmakuSpeed = ui.shelf.danmakuSpeed,
             systemIpdTenths = app.systemTenths, convBias = app.convBiasSteps,
             curvedScreen = app.curvedScreen, headParallax = app.headParallax, decoupledDepth = app.decoupledDepth,
-            passthroughMode = ui.shelf.passthroughMode)
+            passthroughMode = ui.shelf.passthroughMode, ldiMode = app.ldiMode)
     }
     override fun redraw() {
         if ((app.browsing() || app.theaterActive()) && !app.dead && app.resumed) app.repaint()

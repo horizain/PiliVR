@@ -15,7 +15,8 @@ data class NowPlaying @JvmOverloads constructor(val title:String, val elapsed:Lo
                       val interpolate:Boolean=true,val captions:Int=0,val edgeMode:Int=1,
                       val fadeStrength:Float=0.16f,val playlistOpen:Boolean=false,val stereoFormat:Int=0,
                       val audioOffsetMs:Int=0, val playbackRate:Float=1.0f, val danmakuEnabled:Boolean=true,
-                      val danmakuArea:Float=0.50f, val isLive:Boolean=false, val passthroughMode:Boolean=false)
+                      val danmakuArea:Float=0.50f, val isLive:Boolean=false, val passthroughMode:Boolean=false,
+                      val ldiMode:Int=0)
 
 object Cinema {
     const val PLAY=5
@@ -31,6 +32,7 @@ object Cinema {
     const val MAP=140
     const val SPACE_DEPTH=150
     const val INTERPOLATE=160
+    const val LDI_MODE=165
     const val CAPTIONS=170
     const val REWIND=141
     const val FORWARD=142
@@ -315,64 +317,69 @@ object Cinema {
         hit(OPTIONS,hide)
         c.fill(Box(10,75,400,1),0,if(edgeMode==EdgeMode.FADE)0x0dffffff else 0x1cffffff)
 
-        fun label(text:String,y:Int){c.text(text,14f,y.toFloat(),20,sub,false)}
+        fun label(text:String,y:Int){c.text(text,14f,y.toFloat(),19,sub,false)}
 
-        label("立体强度",95)
+        label("立体强度",93)
         levels.forEachIndexed { i,name ->
-            pill(Box(10+i*102,102,94,42),name,state.strength==i,STRENGTH+i)
+            pill(Box(10+i*102,99,94,40),name,state.strength==i,STRENGTH+i)
         }
 
-        label("估深分辨率",164)
+        label("估深分辨率",156)
         val dw=(400-(depths.size-1)*11)/depths.size
         depths.forEachIndexed { i,d ->
-            pill(Box(10+i*(dw+11),171,dw,42),"$d×${depthHeight(d)}",state.depth==d,d)
+            pill(Box(10+i*(dw+11),162,dw,40),"$d×${depthHeight(d)}",state.depth==d,d)
         }
 
-        label("片源立体格式",233)
+        label("片源立体格式",219)
         val stereoLabels=listOf("自动","2D","Full","Half","上下")
         stereoLabels.forEachIndexed { i,name ->
-            pill(Box(10+i*81,240,76,42),name,state.stereoFormat==i,STEREO_FORMAT_BASE+i,size=18)
+            pill(Box(10+i*81,225,76,40),name,state.stereoFormat==i,STEREO_FORMAT_BASE+i,size=18)
         }
 
-        label("播放倍速",302)
+        label("播放倍速",282)
         val rateLabels=listOf("0.5x","1.0x","1.25x","1.5x","2.0x")
         rateLabels.forEachIndexed { i,name ->
             val on=(!state.isLive && abs(state.playbackRate-playbackRates[i])<0.05f) || (state.isLive && i==1)
-            pill(Box(10+i*81,309,76,42),name,on,PLAYBACK_RATE_BASE+i,size=18)
+            pill(Box(10+i*81,288,76,40),name,on,PLAYBACK_RATE_BASE+i,size=18)
         }
 
-        label("B 站弹幕",371)
+        label("B 站弹幕",345)
         val dmLabels=listOf("关闭","1/4","半屏","满屏")
         dmLabels.forEachIndexed { i,name ->
             val on=if(i==0) !state.danmakuEnabled else state.danmakuEnabled && abs(state.danmakuArea-danmakuAreas[i])<0.1f
-            pill(Box(10+i*102,378,94,42),name,on,DANMAKU_AREA_BASE+i,size=18)
+            pill(Box(10+i*102,351,94,40),name,on,DANMAKU_AREA_BASE+i,size=18)
         }
 
-        label("深度图",440)
+        label("深度图",408)
         inspection.forEachIndexed { i,name ->
-            pill(Box(10+i*137,447,126,42),name,state.inspection==i,INSPECT+i)
+            pill(Box(10+i*137,414,126,40),name,state.inspection==i,INSPECT+i)
         }
 
-        label("运动插帧",509)
+        label("运动插帧",471)
         interpLabels.forEachIndexed { i,name ->
-            pill(Box(10+i*204,516,196,42),name,(if(state.interpolate)1 else 0)==i,INTERPOLATE+i)
+            pill(Box(10+i*204,477,196,40),name,(if(state.interpolate)1 else 0)==i,INTERPOLATE+i)
         }
 
-        label("字幕处理",578)
+        label("双层轮廓 (LDI 灰度)",534)
+        interpLabels.forEachIndexed { i,name ->
+            pill(Box(10+i*204,540,196,40),name,(if(state.ldiMode!=0)1 else 0)==i,LDI_MODE+i)
+        }
+
+        label("字幕处理",597)
         val capLabels=listOf("关闭","硬字幕","内封")
         capLabels.forEachIndexed { i,name ->
-            pill(Box(10+i*137,585,126,42),name,state.captions==i,CAPTIONS+i)
+            pill(Box(10+i*137,603,126,40),name,state.captions==i,CAPTIONS+i)
         }
 
-        label("音画偏移",647)
-        pill(Box(10,654,116,42),"−10ms",false,AUDIO_OFFSET_LESS,size=18)
+        label("音画偏移",660)
+        pill(Box(10,666,116,40),"−10ms",false,AUDIO_OFFSET_LESS,size=18)
         val offText="${state.audioOffsetMs} ms"
-        c.text(offText,210f-c.measure(offText,21,true)*.5f,682f,21,white,true)
-        pill(Box(294,654,116,42),"+10ms",false,AUDIO_OFFSET_MORE,size=18)
+        c.text(offText,210f-c.measure(offText,20,true)*.5f,693f,20,white,true)
+        pill(Box(294,666,116,40),"+10ms",false,AUDIO_OFFSET_MORE,size=18)
 
-        pill(Box(14, 714, 392, 54), "瞳距与立体舒适度标定", false, CALIBRATE, size = 20)
+        pill(Box(14, 722, 392, 50), "瞳距与立体舒适度标定", false, CALIBRATE, size = 20)
 
-        c.fill(Box(146,796,128,6),3,0x45ffffff)
+        c.fill(Box(146,794,128,6),3,0x45ffffff)
         return out.toIntArray()
     }
     /** Directional navigation moves focus only. A/X activates the focused action. */
@@ -392,7 +399,7 @@ object Cinema {
         if(!theater)return navigate(open,current,key,strength)
         val rows=if(open)listOf(listOf(OPTIONS),List(4){STRENGTH+it},depths,
             List(5){STEREO_FORMAT_BASE+it},List(5){PLAYBACK_RATE_BASE+it},List(4){DANMAKU_AREA_BASE+it},
-            List(3){INSPECT+it},listOf(INTERPOLATE,INTERPOLATE+1),List(3){CAPTIONS+it},
+            List(3){INSPECT+it},listOf(INTERPOLATE,INTERPOLATE+1),listOf(LDI_MODE,LDI_MODE+1),List(3){CAPTIONS+it},
             listOf(AUDIO_OFFSET_LESS,AUDIO_OFFSET_MORE),listOf(CALIBRATE))
             else listOf(listOf(DOCK_HOME,DOCK_TOGGLE_LIST,DOCK_EDGE_GLASS,DOCK_EDGE_FADE,
                 DOCK_PASSTHROUGH,DOCK_LOCAL,FLAT,DOCK_DANMAKU,MAP,OPTIONS,DOCK_FOCUS,PLAY))

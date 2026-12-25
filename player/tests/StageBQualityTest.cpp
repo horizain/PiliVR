@@ -420,6 +420,9 @@ int main() {
         const std::string playerCode = readText("player/native/player.cpp");
         const std::string videoCode  = readText("player/native/video.h");
         const std::string gpuCode    = readText("player/native/disparity_gpu.h");
+        const std::string mainJava   = readText("player/java/MainActivity.java");
+        const std::string pagesKt    = readText("player/kotlin/shared/Pages.kt");
+        const std::string cinemaKt   = readText("player/kotlin/shared/Cinema.kt");
         assert(commonCode.find("std::atomic<int> ldiMode{0};") != std::string::npos);
         assert(playerCode.find("JNI_FN(ldiMode)") != std::string::npos);
         assert(videoCode.find("uBandRange") != std::string::npos);
@@ -429,7 +432,11 @@ int main() {
         assert(gpuCode.find("buildLdiBandRange") != std::string::npos);
         assert(gpuCode.find("pLdiDecompose") != std::string::npos);
         assert(gpuCode.find("pLdiBgFg") != std::string::npos);
-        std::cout << "PASS [11] Local LDI default-OFF toggle (ldiMode=0), JNI & GLES 3.1 wiring\n";
+        assert(mainJava.find("private native void ldiMode(int mode);") != std::string::npos);
+        assert(mainJava.find("case LDI_MODE:") != std::string::npos);
+        assert(pagesKt.find("Action.LDI_MODE") != std::string::npos);
+        assert(cinemaKt.find("const val LDI_MODE=165") != std::string::npos);
+        std::cout << "PASS [11] Local LDI default-OFF toggle (ldiMode=0), JNI, Java/UI & GLES 3.1 wiring\n";
     }
 
     std::cout << "ALL 11 STAGE B COMMERCIAL-GRADE QUALITY & SYMMETRY TESTS PASSED\n";

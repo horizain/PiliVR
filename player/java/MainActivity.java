@@ -60,6 +60,7 @@ public final class MainActivity extends Activity {
     native void stereoMode(int mode);
     private native void edgeStyle(int mode,float strength);
     private native void immersiveConfig(boolean curvedScreen,boolean headParallax,boolean decoupledDepth);
+    private native void ldiMode(int mode);
     private native void theaterLayout(boolean dualPane,boolean playlistOpen,boolean settingsOpen,boolean dockOpen,boolean coverFit);
     private native void playlistPanel(Bitmap bitmap,int[] targets);
     private native void settingsPanel(Bitmap bitmap,int[] targets);
@@ -86,6 +87,7 @@ public final class MainActivity extends Activity {
     boolean calibration,returnToList;
     boolean interpolationEnabled,interpolationAvailable;
     boolean curvedScreen=false, headParallax=true, decoupledDepth=true;
+    int ldiMode=0; // 0=OFF (default gray-release), 1=Source-Space Local Two-Layer LDI
     boolean quickSettings;
     int captionMode;
     int inspection=0,playFocus=0;
@@ -129,6 +131,9 @@ public final class MainActivity extends Activity {
         curvedScreen=library.prefs.getBoolean("curvedScreen",false);
         headParallax=library.prefs.getBoolean("headParallax",true);
         decoupledDepth=library.prefs.getBoolean("decoupledDepth",true);
+        ldiMode=Math.max(0,Math.min(1,library.prefs.getInt("ldiMode",0)));
+        if(getIntent().hasExtra("ldiMode"))
+            ldiMode=Math.max(0,Math.min(1,getIntent().getIntExtra("ldiMode",ldiMode)));
         browser=new AndroidPortal(this);
         danmakuOverlay=new DanmakuOverlay(()->video!=null?video.time():0L, ()->{if(booted&&!dead)newDanmaku();});
         danmakuOverlay.setConfig(browser.danmakuConfig());
@@ -163,6 +168,7 @@ public final class MainActivity extends Activity {
         if(Flags.TEST&&muted){
             if(!getIntent().hasExtra("testWidth"))mode=Flags.STAGE_A?518:384;
             strength=savedStrength=2;virtualTenths=0;
+            ldiMode=Math.max(0,Math.min(1,getIntent().getIntExtra("ldiMode",0)));
         }
         SurfaceView view=new SurfaceView(this);
         view.getHolder().addCallback(new SurfaceHolder.Callback(){
@@ -174,6 +180,7 @@ public final class MainActivity extends Activity {
                         library.prefs.getInt("windowMm",2050),library.prefs.getInt("windowWidthMm",2895));
                     subtitles(captionMode);
                     applyConfig();
+                    applyLdiMode();
                     applyInterpolation();
                     syncEdgeNative();
                     syncPassthroughNative();
@@ -538,6 +545,13 @@ public final class MainActivity extends Activity {
                     applyInterpolation();
                     repaint();return;
                 }
+                if(action==Cinema.LDI_MODE||action==Cinema.LDI_MODE+1){
+                    ldiMode=(action==Cinema.LDI_MODE+1)?1:0;
+                    if(!muted)library.prefs.edit().putInt("ldiMode",ldiMode).apply();
+                    applyLdiMode();
+                    message(ldiMode!=0?"双层轮廓 LDI：开（灰度）":"双层轮廓 LDI：关");
+                    repaint();return;
+                }
                 if(action>=Cinema.CAPTIONS&&action<Cinema.CAPTIONS+3){
                     int next=action-Cinema.CAPTIONS;
                     if(next==1&&interpolationEnabled){message("硬字幕保护需要关闭插帧");return;}
@@ -620,6 +634,13 @@ public final class MainActivity extends Activity {
                     applyInterpolation();
                     Log.i(TAG,"INTERPOLATE menu enabled="+interpolationEnabled);
                     message(interpolationEnabled?"插帧已开启":"插帧已关闭");
+                    reveal(5500);return;
+                }
+                if(action==Cinema.LDI_MODE || action==Cinema.LDI_MODE+1){
+                    ldiMode=(action==Cinema.LDI_MODE+1)?1:0;
+                    if(!muted)library.prefs.edit().putInt("ldiMode",ldiMode).apply();
+                    applyLdiMode();
+                    message(ldiMode!=0?"双层轮廓 LDI：开（灰度）":"双层轮廓 LDI：关");
                     reveal(5500);return;
                 }
                 if(action>=Cinema.SPACE_DEPTH && action<Cinema.SPACE_DEPTH+4){
@@ -724,6 +745,7 @@ public final class MainActivity extends Activity {
         applyImmersiveConfig();
     }
     void applyImmersiveConfig(){ if(booted&&!dead) immersiveConfig(curvedScreen,headParallax,decoupledDepth); }
+    void applyLdiMode(){ if(booted&&!dead) ldiMode(ldiMode); }
     synchronized void updateSurfaceSize(int w,int h){
         if(dead||texture==null)return;
         int cw=Math.max(64,Math.min(3840,w));
@@ -1239,6 +1261,12 @@ public final class MainActivity extends Activity {
                 library.prefs.edit().putBoolean("decoupledDepth",decoupledDepth).apply();
                 applyImmersiveConfig();
                 message(decoupledDepth?"60fps 深度解耦：开":"60fps 深度解耦：关");
+                repaint();return;
+            case LDI_MODE:
+                ldiMode=value!=0?1:0;
+                if(!muted)library.prefs.edit().putInt("ldiMode",ldiMode).apply();
+                applyLdiMode();
+                message(ldiMode!=0?"双层轮廓 LDI：开（灰度）":"双层轮廓 LDI：关");
                 repaint();return;
             case AUTO_NEXT:
                 repaint();return;

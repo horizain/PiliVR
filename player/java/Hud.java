@@ -328,7 +328,8 @@ final class Hud {
             a.browser!=null&&a.browser.danmakuEnabled(),
             a.browser!=null?a.browser.danmakuArea():0.50f,
             a.video!=null&&a.video.isLive,
-            a.browser!=null&&a.browser.passthroughMode());
+            a.browser!=null&&a.browser.passthroughMode(),
+            a.ldiMode);
     }
     void bar(MainActivity a) {
         NowPlaying view=buildNowPlaying(a);
