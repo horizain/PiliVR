@@ -56,6 +56,7 @@ def status(package=PACKAGE):
     raw=adb("logcat","-d","--pid="+pid[0],"-v","time","-s","PiliXR:I","PiliPlayer:I","PxrMetric:I")
     auth=[]
     counters={}
+    av1_stream=None
     for row in raw.splitlines():
         m=re.match(r"\S+ (\S+) I/(PiliXR|PiliPlayer|PxrMetric)\s*\(\s*\d+\): (.*)",row)
         if not m:continue
@@ -70,7 +71,7 @@ def status(package=PACKAGE):
         if re.fullmatch(r"AUTH stage=[A-Z_]{2,24} code=-?\d{1,10}",msg):
             auth.append(t+" "+msg)
             continue
-        if not msg.startswith(("VIDEO stream=","CADENCE stream=","DASH stream=","TRACK stream=","LOCAL stream=","DELIVERY samples=","XR focused=","WINDOW film=",
+        if not msg.startswith(("AV1 stream=","VIDEO stream=","CADENCE stream=","DASH stream=","TRACK stream=","LOCAL stream=","DELIVERY samples=","XR focused=","WINDOW film=",
                                "DEPTH rendered=","HUD hidden","STATS stream=","IME inline","FOCUS ")):continue
         # Only print allowlisted counts, switches, durations and dimensions.
         keys=set("stream mode level frames skipped fps avg max infer inferred ncnn mot dispHostMs pts misses waits prefetched asyncDepth submitted replaced dropped failed reused flat expired warped maxAgeMs trackFps signalFps graphMs scale eye samples omitted latchToEndAvg p95 focused display newVideo HUD menu rate film resize width distance rendered view source paused lost shown played focus requested".split())
@@ -78,6 +79,18 @@ def status(package=PACKAGE):
         parts=[s for s in msg.split() if s.split("=")[0] in keys and
                re.fullmatch(r"\w+=(?:true|false|[0-9.]+(?:x\d+)?)",s)]
         label=msg.split()[0]
+        stream=next((s for s in parts if s.startswith("stream=")),None)
+        if stream and stream!=av1_stream:
+            counters.pop("AV1",None)
+            av1_stream=None
+        if label=="AV1":
+            parts.extend(s for s in msg.split() if re.fullmatch(
+                r"decoder=(?:c2|OMX)\.[A-Za-z0-9_.-]{1,72}\.decoder(?:\.low_latency)?|hardware=(?:true|false)|firstFrameUs=\d+",s))
+            if any(s.startswith("shown=") for s in parts):av1_stream=stream
+        if label=="STATS" and av1_stream and av1_stream==stream:
+            # VLC supplies audio only. Its zero video counts are unrelated to
+            # MediaCodec output, which is reported on the AV1 line.
+            parts=[s for s in parts if not s.startswith(("video=","shown=","lost="))]
         value=" ".join(parts)
         if label=="FOCUS" and msg in ("FOCUS true","FOCUS false"):value=msg.split()[1]
         if value:counters[label]=t+" "+label+" "+value

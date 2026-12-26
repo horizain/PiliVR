@@ -87,6 +87,8 @@ PICO 4 Ultra 的 5.15.8 内置《使用引导》在“如何调整全景屏？�
 - [Android 接口](kotlin/android) 接入系统输入、授权文件和本机偏好。[Java 播放器](java/Playback.java) 支持本地文件、单段 MP4 和 DASH 音视频双轨。根据实际返回的编码和画质选择常规视频轨道，优先 AVC，音频取可用的高码率轨，网络错误时尝试同轨备用地址。
 
 - [LibVLC Android](https://repo.maven.apache.org/maven2/org/videolan/android/libvlc-all/3.7.8/) 从文件描述符读取片源，优先用 MediaCodec 硬解到 OES 外部纹理。音频输出为双声道，向后补偿 40 ms 作为初值。可选内封首轨独立合成，尚未在头显验证。不支持弹幕渲染或 DRM 播放。外部音轨与字幕未做自动匹配。
+- 本地 AV1 影片在自动解码模式下由 [Av1Video](java/Av1Video.java) 探测首条视频轨，使用 Android 报告的兼容硬件解码器，直接向同一个 3D 视频 Surface 输出。带音轨的影片由 LibVLC 处理音频，视频时钟跟随音轨进度。无音轨影片使用单调时钟。硬解不可用、报错或启动后收不到连续画面时回到软件解码。在播放栏点亮“软解”可手动切换。内封字幕首轨需要 VLC 的视频输出，选择该模式后由 VLC 播放。在线点播、直播和其他编码沿用原有路径。
+- 在自动模式下用 `python3 collect.py --status --side-by-side` 检查 Mac 版。AV1 日志中 `decoder=c2.qti.av1.decoder` 且 `shown` 持续增加表示高通硬解已向视频表面交付新帧。核对 `CADENCE` 里的 `latchFps` 和 `presentFps` 可分别查看渲染器接收和提交的实际帧率。
 - 视频线程提交缩小后的 RGBA 副本。[估深线程](native/depth_backend.h) 独占模型、递归状态和功耗配置，按需加载 DA2 或旧版 ZipDepth。[异步队列](native/async_depth.h) 仅保留最新待处理帧和最新完成结果。切档、跳转、换片和镜头切换会让旧结果失效。退出播放会话时才等待线程结束。
 - 视频继续使用当前帧的颜色。有可用深度时，支持运动估计的设备可通过 GPU 将深度对齐到当前帧。播放中深度超过 100 ms 开始减弱，达到 160 ms 或尚无结果时显示平面画面。**高帧省电**仅控制高帧率视频是否隔帧提交估深，两种状态都异步。调试页 HTP 显示后台执行耗时，PIPE 显示视频线程耗时，两者可重叠。
 - 双眼从原始纹理各取样一次，按原始比例放入每眼 16∶9 影片层。标准和增强档提高了可见的双眼分离，浏览设置的 **3D 明显程度**会按 75%–135% 调整前后层次，并在增强档套用安全视差锥，避免高反差轮廓被拉伸。[水平视差约束](native/disparity.h) 限制人物轮廓处的突变，单目估深仍可能产生遮挡或运动误差。1920×816 片源上下留黑。每眼最终投在虚拟银幕上，头显上的可见像素还受视角和屏幕占比影响。
@@ -143,6 +145,8 @@ python3 collect.py --status --side-by-side
 ```
 
 `verify.py --installed` 会对照本机 APK 和设备安装包的 SHA-256。`--device` 还会核验两部本地影片的持久读取授权。Mac 上可用 `python3 verify.py --side-by-side --pc` 加跑离线页面和手柄回放，需要 Xcode Command Line Tools 提供的 clang++。
+
+可选的 AV1 真机回归测试需要 Python 的 `imageio-ffmpeg` 及带有 libsvtav1、libx264 编码器的 FFmpeg。使用 `ANDROID_SERIAL="$PICO_IP:5555" python3 tests/android_av1.py`，脚本在本机生成静音样片，临时上传到头显并在独立进程中验证 8 位 MP4、10 位 MKV 的硬解首帧、暂停、倍速和前后跳转，同时验证 AVC 走原路径。测试结束后删除临时文件。脚本不启动播放器，也不读取片库。
 
 **30 fps 真机检查**可使用 1080p、30 fps 点播源、DA2 518 增强档，关闭运动插帧、双层轮廓 LDI、硬字幕保护和内封字幕。深度图画中画和并排模式也使用共享引导图，保留原始深度预览。25 fps 片源关插帧后按 25 fps 播放。对正常帧间隔的 24–30 fps 点播源，播放器在提交下一帧估深时绘制上一帧，按时间戳配对 RGB、引导图和深度。切镜时先收取已完成的上一帧结果，再重置模型。暂停、跳转时的单帧预览、直播和插帧使用各自的处理路径。核对 `VIDEO` 的 `exact`、`frames`、`flat` 和 `reused`。其中 `acceptedDepthFps` 表示每秒收到的新深度，`XR newVideo` 表示每秒提交的新画面，`display` 是 XR 渲染循环频率。
 

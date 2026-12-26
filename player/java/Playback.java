@@ -19,12 +19,14 @@ import java.util.Collections;
 import java.util.Locale;
 
 // Only the UI thread calls into the player. The GL worker owns SurfaceTexture.updateTexImage.
-final class Playback {
+final class Playback implements Av1Video.Listener {
     final MainActivity app;
     final LibVLC engine;
     final Surface surface;
     final Library library;
     MediaPlayer player;
+    private Av1Video av1;
+    private boolean av1Ready;
     AssetFileDescriptor fd;
     String key=null;
     Video item;
@@ -70,9 +72,8 @@ final class Playback {
         boolean keepSoftware=software&&tracks==null&&newKey.equals(key)&&player!=null&&!ended;
         open(newKey,resume,content,tracks,offsetMs,keepSoftware);
     }
-    boolean localDecoderAvailable(){
-        return player!=null&&network==null&&!Library.DEMO.equals(key)&&!ended;
-    }
+    boolean hasMedia(){return player!=null||av1!=null;}
+    boolean localDecoderAvailable(){return hasMedia()&&network==null&&!Library.DEMO.equals(key)&&!ended;}
     boolean softwareDecoder(){return software;}
     void switchDecoder(){
         if(!localDecoderAvailable()||retryPending)return;
@@ -82,7 +83,7 @@ final class Playback {
         if(!app.failure.isEmpty()){app.failure="";app.paused=false;}
         open(key,false,item,null,at,next);
         app.sync();
-        if(player!=null)app.message(next?"已切换至软件解码":"已恢复自动解码");
+        if(hasMedia())app.message(next?"已切换至软件解码":"已恢复自动解码");
     }
     private void open(String newKey,boolean resume,Video content,Tracks tracks,long offsetMs,boolean useSoftware) {
         basePipelineDelayUs=65000L;
@@ -116,6 +117,80 @@ final class Playback {
         if(stereoOverride!=STEREO_AUTO)fullSbs=stereoOverride==STEREO_FULL_SBS;
         basePipelineDelayUs=65000L;
         if(fullSbs)aspect*=.5f;
+        app.movie(stream,aspect,true);
+        app.streamLive(isLive);
+        app.sourceSize(stream,width,height);
+        app.stereoVideo(fullSbs);
+        app.stereoMode(resolvedStereoMode());
+        // VLC needs its video output for embedded SPU. Leave that mode, explicit
+        // software decoding and all network sources on the original path.
+        if(network==null&&!software&&app.captionMode!=2&&(!Library.DEMO.equals(key)||Flags.TEST)){
+            resetStartup();
+            av1=new Av1Video(()->library.open(newKey),app.ui,surface,stream,startAt,this);
+            av1.start();
+        }else openPlayer();
+    }
+    private void resetStartup(){
+        app.frameCounters(counts);
+        initialFrames=counts[1];
+        startup.reset(initialFrames);
+    }
+    @Override public void prepared(Av1Video video){
+        if(app.dead||av1!=video||retryPending)return;
+        av1Ready=true;
+        trackFps=video.fps;
+        app.trackRate(stream,trackFps);
+        if(stereoOverride==STEREO_AUTO&&looksLikeFullSbs(video.width,video.height)){
+            fullSbs=detectedFullSbs=true;
+            app.stereoVideo(true);
+            app.stereoMode(resolvedStereoMode());
+        }
+        size(video.width,video.height,video.sarNum,video.sarDen);
+        Log.i(MainActivity.TAG,"TRACK stream="+stream+" video=av01 size="+width+"x"+height+
+                " fps="+trackFps+" length="+video.lengthMs+" decoder="+video.name);
+        if(video.hasAudio)openPlayer();
+        else{
+            resetStartup();
+            playing();
+        }
+    }
+    @Override public void fallback(Av1Video video){
+        if(app.dead||av1!=video||retryPending||ended)return;
+        if(av1Ready){recoverLocal(true);return;}
+        av1=null;
+        if(video.matched){
+            software=true;
+            app.message("AV1 硬解不可用，已切换至软件解码");
+        }
+        openPlayer();
+    }
+    @Override public void completed(Av1Video video){
+        if(!app.dead&&av1==video)finishPlayback();
+    }
+    private void playing(){
+        if(!started){
+            started=true;
+            if(!muted){
+                if(network==null)library.prefs.edit().putString("last",key).apply();
+                app.browser.record(item,startAt,duration(),false);
+            }
+        }
+        active(app.allowed());
+        Log.i(MainActivity.TAG,"PLAYING stream="+stream+" ms="+time()+" audio="+
+                (player==null?-1:player.getAudioTrack())+" allowed="+app.allowed());
+        app.playing();
+    }
+    private void finishPlayback(){
+        if(retryPending||ended)return;
+        ended=true;
+        if(av1!=null)av1.play(false,playbackRate);
+        if(!muted){
+            if(network==null)library.prefs.edit().putLong("time."+key,0).apply();
+            app.browser.record(item,0,duration(),true);
+        }
+        app.ended();
+    }
+    private void openPlayer(){
         int seq=stream;
         Media film=null;
         try {
@@ -135,37 +210,37 @@ final class Playback {
                 Log.i(MainActivity.TAG,"DASH stream="+stream+" qn="+network.getQuality()+" codec="+network.getCodec()+
                     " tracks="+(network.getAudio().isEmpty()?1:2));
             }
-            app.movie(seq,aspect,true);
-            app.streamLive(isLive);
-            app.sourceSize(seq,width,height);
-            app.stereoVideo(fullSbs);
-            app.stereoMode(resolvedStereoMode());
-            if(startAt>1000&&!isLive)film.addOption(":start-time="+(startAt/1000.0));
+            if(startAt>(av1Ready?0:1000)&&!isLive)film.addOption(":start-time="+(startAt/1000.0));
             film.addOption(":no-sub-autodetect-file");
             // Keep SPU off the movie surface even when an embedded track is requested.
             boolean separate=app.captionMode==2 && app.subtitleSurface!=null;
             film.addOption(!separate?":no-spu":":sub-track=0");
             // Prefer direct MediaCodec surfaces for video. Decode the AC-3 track to PCM for the headset.
-            if(software){
+            if(av1Ready){
+                film.addOption(":no-video");
+            }else if(software){
                 film.setHWDecoderEnabled(false,false);
                 film.addOption(":vout=android-display,any");
             }else film.addOption(":codec=mediacodec_ndk,avcodec,all");
             MediaPlayer p=player=new MediaPlayer(engine);
             p.setAudioOutputDevice("stereo");
-            IVLCVout out=p.getVLCVout();
-            out.setVideoSurface(surface,null);
-            if(separate)out.setSubtitlesSurface(app.subtitleSurface,null);
-            int[] sdim = fitSurfaceDims(width, height);
-            app.updateSurfaceSize(sdim[0], sdim[1]);
-            out.setWindowSize(sdim[0], sdim[1]);
-            out.attachViews((vout,w,h,vw,vh,sn,sd)->{
-                if(player!=p||seq!=stream)return;
-                size(vw>0?vw:w,vh>0?vh:h,sn,sd);
-            });
+            if(!av1Ready){
+                IVLCVout out=p.getVLCVout();
+                out.setVideoSurface(surface,null);
+                if(separate)out.setSubtitlesSurface(app.subtitleSurface,null);
+                int[] sdim=fitSurfaceDims(width,height);
+                app.updateSurfaceSize(sdim[0],sdim[1]);
+                out.setWindowSize(sdim[0],sdim[1]);
+                out.attachViews((vout,w,h,vw,vh,sn,sd)->{
+                    if(player!=p||seq!=stream)return;
+                    size(vw>0?vw:w,vh>0?vh:h,sn,sd);
+                });
+            }
             p.setEventListener(event->{
                 if(player!=p||seq!=stream)return;
                 switch(event.type){
                     case MediaPlayer.Event.TimeChanged:
+                        if(av1Ready)av1.audioTime(event.getTimeChanged());
                         if(!isLive&&network!=null)app.onVideoPosition(event.getTimeChanged());
                         break;
                     case MediaPlayer.Event.Buffering:
@@ -178,28 +253,13 @@ final class Playback {
                     case MediaPlayer.Event.Playing:
                         p.setRate(isLive?1.0f:playbackRate);
                         applyMediaDelays(p,true);
-                        if(!started) {
-                            started=true;
-                            if(!muted){
-                                if(network==null)library.prefs.edit().putString("last",key).apply();
-                                app.browser.record(item,startAt,duration(),false);
-                            }
-                        }
-                        active(app.allowed());
-                        Log.i(MainActivity.TAG,"PLAYING stream="+stream+" ms="+p.getTime()+" audio="+p.getAudioTrack()+" allowed="+app.allowed());
-                        app.playing();
+                        playing();
                         break;
                     case MediaPlayer.Event.Paused:
                         Log.i(MainActivity.TAG,"PAUSED stream="+stream+" ms="+p.getTime());
                         app.repaint();break;
                     case MediaPlayer.Event.EndReached:
-                        if(retryPending)return;
-                        ended=true;
-                        if(!muted){
-                            if(network==null)library.prefs.edit().putLong("time."+key,0).apply();
-                            app.browser.record(item,0,duration(),true);
-                        }
-                        app.ended();
+                        finishPlayback();
                         break;
                     case MediaPlayer.Event.EncounteredError:
                         if(network==null){
@@ -216,7 +276,7 @@ final class Playback {
                         }else app.error("网络播放失败，按 B 返回后重试");
                         break;
                     case MediaPlayer.Event.Vout:
-                        if(event.getVoutCount()>0)metadata();
+                        if(!av1Ready&&event.getVoutCount()>0)metadata();
                         break;
                 }
             });
@@ -225,9 +285,7 @@ final class Playback {
             if(silent)p.setVolume(0);
             wantPlay=true;
             p.setRate(isLive?1.0f:playbackRate);
-            app.frameCounters(counts);
-            initialFrames=counts[1];
-            startup.reset(initialFrames);
+            resetStartup();
             Log.i(MainActivity.TAG,"OPEN stream="+stream+" slot="+library.indexOfFile(key)+" resume="+startAt+" live="+isLive+" software="+software);
             p.play();
         }catch(SecurityException denied){
@@ -241,11 +299,11 @@ final class Playback {
         }
     }
     private void recoverLocal(boolean decoderError){
-        if(network!=null||retryPending||ended||player==null||app.dead)return;
+        if(network!=null||retryPending||ended||!hasMedia()||app.dead)return;
         app.frameCounters(counts);
         Log.i(MainActivity.TAG,"LOCAL stream="+stream+" software="+software+" decoderError="+decoderError+
                 " started="+started+" latched="+(counts[1]-initialFrames));
-        if(software||Library.DEMO.equals(key)){
+        if(software||(av1==null&&Library.DEMO.equals(key))){
             app.error(decoderError?"本地解码失败，请检查文件或编码格式":"未收到连续视频帧，请换片或重新打开");
             return;
         }
@@ -263,7 +321,7 @@ final class Playback {
         });
     }
     void pollFrames(long now){
-        if(player==null||ended||retryPending)return;
+        if(!hasMedia()||ended||retryPending)return;
         app.frameCounters(counts);
         boolean running=app.allowed();
         if(network==null&&startup.timedOut(now,counts[1],running,started)){
@@ -285,7 +343,7 @@ final class Playback {
         System.arraycopy(counts,0,baseline,0,counts.length);
         String source=trackFps>0?String.format(Locale.ROOT,"%.1f",trackFps):"–";
         cadence=String.format(Locale.ROOT,"%s片源 %s · 到帧 %.1f · 生成 %.1f · 提交 %.1f FPS",
-                software?"软解 ":"",source,input,output,shown);
+                av1Ready?"AV1 硬解 ":software?"软解 ":"",source,input,output,shown);
         Log.i(MainActivity.TAG,String.format(Locale.ROOT,
                 "CADENCE stream=%d level=%d view=%d trackFps=%.2f signalFps=%.2f latchFps=%.2f outputFps=%.2f presentFps=%.2f software=%b",
                 stream,sampleLevel,samplePreview,trackFps,input,latched,output,shown,software));
@@ -331,7 +389,7 @@ final class Playback {
         width=layout.width;height=layout.height;aspect=nextAspect;
         int[] sdim = fitSurfaceDims(width, height);
         app.updateSurfaceSize(sdim[0], sdim[1]);
-        if(player!=null) player.getVLCVout().setWindowSize(sdim[0], sdim[1]);
+        if(player!=null&&!av1Ready)player.getVLCVout().setWindowSize(sdim[0],sdim[1]);
         app.stereoVideo(fullSbs);
         Log.i(MainActivity.TAG,"LAYOUT "+width+"x"+height+" aspect="+aspect);
         app.movie(stream,aspect,true);
@@ -378,7 +436,9 @@ final class Playback {
         }
     }
     void active(boolean run){
-        if(player==null||ended)return;
+        if(ended)return;
+        if(av1Ready&&started)av1.play(run,playbackRate);
+        if(player==null)return;
         boolean off=muted||!run;
         if(off!=silent){player.setVolume(off?0:100);silent=off;}
         if(!started)return;
@@ -386,22 +446,30 @@ final class Playback {
         wantPlay=run;
         if(run)player.play();else player.pause();
     }
-    long time(){long now=player==null?0:Math.max(0,player.getTime());if(now>0)lastGoodTimeMs=now;return now;}
-    long duration(){return player==null?0:Math.max(0,player.getLength());}
+    long time(){
+        long now=player!=null?Math.max(0,player.getTime()):av1Ready?av1.positionMs():0;
+        if(now>0)lastGoodTimeMs=now;
+        return now;
+    }
+    long duration(){
+        long length=player==null?0:Math.max(0,player.getLength());
+        return length==0&&av1Ready?av1.lengthMs:length;
+    }
     void seek(long by){
         seekTo(time()+by);
     }
     void seekTo(long target){
-        if(isLive||player==null||!started||!player.isSeekable())return;
+        if(isLive||!hasMedia()||!started||(player!=null&&!player.isSeekable()))return;
         long ms=Math.max(0,target);
         if(duration()>0)ms=Math.min(ms,Math.max(0,duration()-500));
-        player.setTime(ms);
+        if(av1Ready)av1.seek(ms);
+        if(player!=null)player.setTime(ms);
         app.onVideoSeek(ms);
         app.movie(stream,aspect,true);
         Log.i(MainActivity.TAG,"SEEK "+ms);
     }
     void cycleAudio() {
-        if(player==null)return;
+        if(player==null){if(av1Ready)app.message("没有其他音轨");return;}
         MediaPlayer.TrackDescription[] tracks=player.getAudioTracks();
         if(tracks==null)return;
         ArrayList<Integer> ids=new ArrayList<>();
@@ -470,10 +538,11 @@ final class Playback {
     void setPlaybackRate(float rate){
         playbackRate=Math.max(0.5f,Math.min(2.0f,rate));
         if(player!=null&&started&&!isLive)player.setRate(playbackRate);
+        if(av1Ready&&started&&!ended)av1.play(app.allowed(),playbackRate);
     }
     void save(){
         if(isLive)return;
-        if(!muted&&player!=null&&started&&!ended&&!Library.DEMO.equals(key)&&time()>0){
+        if(!muted&&hasMedia()&&started&&!ended&&!Library.DEMO.equals(key)&&time()>0){
             long t=time(),length=duration();
             lastGoodTimeMs=t;
             if(network==null)library.prefs.edit().putLong("time."+key,length>0&&t>length-3000?0:t).apply();
@@ -481,6 +550,8 @@ final class Playback {
         }
     }
     void stats(){
+        if(av1Ready&&started)Log.i(MainActivity.TAG,"AV1 stream="+stream+" decoder="+av1.name+
+                " shown="+av1.rendered+" skipped="+av1.dropped+" clockMs="+av1.positionMs()+" time="+time());
         if(player==null||!started)return;
         IMedia m=player.getMedia();
         if(m==null)return;
@@ -502,8 +573,13 @@ final class Playback {
             player=null;
             p.setEventListener(null);
             p.stop();
-            p.getVLCVout().detachViews();
+            if(!av1Ready)p.getVLCVout().detachViews();
             p.release();
+        }
+        if(av1!=null){
+            av1.close();
+            av1=null;
+            av1Ready=false;
         }
         if(fd!=null) {
             try{fd.close();}catch(IOException ignored){}

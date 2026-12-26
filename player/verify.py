@@ -27,10 +27,12 @@ def screen_logic():
         subprocess.run([JAVA/exe("javac"),"-encoding","UTF-8","-d",d,
                         ROOT/"java/ScreenSettings.java",ROOT/"tests/ScreenSettingsTest.java",
                         ROOT/"java/VideoLayout.java",ROOT/"tests/VideoLayoutTest.java",
-                        ROOT/"java/PlaybackTiming.java",ROOT/"tests/PlaybackTimingTest.java"],check=True)
+                        ROOT/"java/PlaybackTiming.java",ROOT/"tests/PlaybackTimingTest.java",
+                        ROOT/"java/Av1Clock.java",ROOT/"java/Av1Sample.java",ROOT/"tests/Av1ClockTest.java"],check=True)
         subprocess.run([JAVA/exe("java"),"-cp",d,"dev.pilivr.zipplayer.ScreenSettingsTest"],check=True)
         subprocess.run([JAVA/exe("java"),"-cp",d,"dev.pilivr.zipplayer.VideoLayoutTest"],check=True)
         subprocess.run([JAVA/exe("java"),"-cp",d,"dev.pilivr.zipplayer.PlaybackTimingTest"],check=True)
+        subprocess.run([JAVA/exe("java"),"-cp",d,"dev.pilivr.zipplayer.Av1ClockTest"],check=True)
 
 def package(path=None):
     if path is None:path=APK

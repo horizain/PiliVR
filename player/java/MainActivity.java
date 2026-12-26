@@ -634,7 +634,7 @@ public final class MainActivity extends Activity {
                         boolean reopen=next==2||captionMode==2;
                         captionMode=next;
                         subtitles(next);
-                        if(reopen&&video!=null&&video.player!=null&&!ended){
+                        if(reopen&&video!=null&&video.hasMedia()&&!ended){
                             long at=video.started?video.time():video.startAt;
                             video.open(video.key,false,video.item,video.network,at);
                         }
@@ -694,7 +694,7 @@ public final class MainActivity extends Activity {
                         captionMode=next;
                         subtitles(next);
                         // VLC binds its subtitle surface at attachViews time.
-                        if(reopen&&video!=null&&video.player!=null&&!ended){
+                        if(reopen&&video!=null&&video.hasMedia()&&!ended){
                             long at=video.started?video.time():video.startAt;
                             video.open(video.key,false,video.item,video.network,at);
                         }

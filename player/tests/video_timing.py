@@ -13,6 +13,26 @@ from verify import video_windows
 class VideoTiming(unittest.TestCase):
     window = "VIDEO stream=1 mode=518 frames=90 inferred=90 fps=30.0 skipped=0"
 
+    def test_av1_status_exposes_decoder_without_paths(self):
+        log = ("12-26 12:00:00.000 I/PiliPlayer(  123): AV1 stream=3 decoder=c2.qti.av1.decoder "
+               "hardware=true shown=120 skipped=1 path=private.mp4 clockMs=71137 decoder=private.mp4\n"
+               "12-26 12:00:01.000 I/PiliPlayer(  123): STATS stream=3 played=80 video=0 shown=0 lost=0")
+        with patch.object(collect, "adb", side_effect=["123", log]), patch("builtins.print") as out:
+            collect.status()
+        line = str(out.call_args_list)
+        self.assertIn("decoder=c2.qti.av1.decoder", line)
+        self.assertIn("shown=120", line)
+        self.assertIn("played=80", line)
+        self.assertNotIn("shown=0", line)
+        self.assertNotIn("private", line)
+        self.assertNotIn("71137", line)
+        log+="\n12-26 12:00:02.000 I/PiliPlayer(  123): STATS stream=4 played=100 video=64 shown=59 lost=5"
+        with patch.object(collect, "adb", side_effect=["123", log]), patch("builtins.print") as out:
+            collect.status()
+        line=str(out.call_args_list)
+        self.assertNotIn("c2.qti.av1.decoder", line)
+        self.assertIn("shown=59", line)
+
     def test_status_reports_rates_and_first_frame_without_paths(self):
         log = ("12-26 12:00:00.000 I/PiliPlayer(  123): CADENCE stream=3 level=0 view=0 trackFps=25.00 "
                "signalFps=25.00 latchFps=24.98 outputFps=24.98 presentFps=24.97 software=false file=private.mp4\n"
