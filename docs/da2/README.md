@@ -1,6 +1,6 @@
 # PiliVR 深度模型与立体视频实验记录
 
-**默认使用 DA2 Small R4 518×294，可切换到原版 E4 448×252，均使用 W8A16，R4 的状态端口为 FP32。** 下文的历史 E4 对照结果基于替换前的权重。真机帧率、温升、功耗、输入打包节省时间及观看舒适度均待测。30 fps 是目标。
+**默认使用 DA2 Small R6-A 518×294，可切换到原版 E4 448×252，均使用 W8A16，R6-A 的状态端口为 FP32。** 下文的历史 E4 对照结果基于替换前的权重。真机帧率、温升、功耗、输入打包节省时间及观看舒适度均待测。30 fps 是目标。
 
 [模型与构建](../DA2_E4_BASELINE.md) · [双眼渲染及字幕复现](../DA2_SBS.md) · [实验数据](results/) · [已提交模型](../../player/assets/qnn/e4/)
 
@@ -36,12 +36,12 @@
 
 [敏感度扫描](results/step2_layer_sensitivity.csv) 和 [第 1400 步 QAT 对照](results/step3_quant_comparison_full_train.csv) 使用 PyTorch 局部伪量化。混合精度相对 W8A8 的暗场波动分别下降 23.00% 和 14.70%。该仿真没有覆盖全图 LayerNorm、注意力及残差定点计算。QAT 样本在后续 QNN 抽查中仍有明显深度偏移，未作为默认权重。
 
-本轮用 QAIRT 2.53.0.261127 生成 V69 context，SoC 53，VTCM 4 MB，O=3。两档的图像输入均为 NHWC RGB8，scale=1，offset=0，输出为浮点深度。518 的资源名仍为 `da2_518_a16_htp_v69.bin`，图名与状态端口见 [R4 接口说明](../DA2_E4_BASELINE.md)。APK 使用下列两个文件，构建时由 [model_assets.py](../../player/model_assets.py) 核验 SHA-256。
+本轮用 QAIRT 2.53.0.261127 生成 V69 context，SoC 53，VTCM 4 MB，O=3。两档的图像输入均为 NHWC RGB8，scale=1，offset=0，输出为浮点深度。518 的资源名仍为 `da2_518_a16_htp_v69.bin`，图名与状态端口见 [R6-A 接口说明](../DA2_E4_BASELINE.md)。APK 使用下列两个文件，构建时由 [model_assets.py](../../player/model_assets.py) 核验 SHA-256。
 
 | 图名 | 字节数 | SHA-256 |
 | --- | ---: | --- |
 | da2_448_a16 | 27,115,520 | b59f8c128a546f12ad5e969ed8207997bd7d53e83a3d2493a3b3a276dae9d0f0 |
-| da2_r1_518 | 28,524,544 | a6ec03874a616b66d1b99845facf687f3c7677b5f95f133c74640fe6afeab48d |
+| da2_r1_518 | 32,567,296 | 956508e610bff4a6b02c9ec47ac5e126ba3d11ff7c3657906868e69b43941cb1 |
 
 ## 2. E0–E3 排查输入与量化
 
