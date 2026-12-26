@@ -1,0 +1,43 @@
+{
+  "arch": "r5_convgru_v2",
+  "k_l2norm_layers": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11
+  ],
+  "enable_cross_frame": false,
+  "smooth_v_gains": [
+    1.54,
+    1.44,
+    1.47,
+    1.46,
+    1.72,
+    1.22,
+    1.44,
+    1.28,
+    1.23,
+    1.71,
+    1.41,
+    1.38
+  ],
+  "patch_stats": {
+    "dpt": 60,
+    "vit_direct": 146,
+    "vit_matmul": 48
+  },
+  "onnx_sha": "9900f74a1bd337265f78e68279a0a8fd093b85d3face69dbbcc84d54fd2068ae",
+  "torch_max": [
+    1.7642974853515625e-05,
+    5.662441253662109e-06
+  ],
+  "static_7_8_maxdiff": 0.0001665353775024414
+}

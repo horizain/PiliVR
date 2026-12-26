@@ -1,0 +1,99 @@
+{
+  "delivery_version": "PiliVR_R6-A_Champion_2026-12-26",
+  "selected_champion": "R6-A (R6A_qat1800)",
+  "lineage": "DA2-Small -> R5.0 (Unfrozen ViT 8..11 + ConvGRU) -> R5_v2 (Static-Gated Zero-Leak ConvGRU v2) -> R6-A (12-Layer Asymmetric K-L2Norm + Lossless SmoothQuant-V + Training-Only DualDPTAuxHead + Backbone Anti-Pumping Stabilization + QAT step 1800)",
+  "evaluated_generations": ["R3", "R3-PC", "R4", "R5_v2", "R6-A", "R6-B"],
+  "apk_code_changes_required": 0,
+  "qnn_contract": {
+    "qairt_build_id": "v2.53.0.261127142438",
+    "dsp_arch": "HTP V69 (dspArch=69, socModel=53, vtcmSize=4MB, optLevel=3)",
+    "graph_name": "da2_r1_518",
+    "quantization": "W8A16 (--use_per_channel_quantization only; --use_per_row_quantization DISABLED due to QAIRT 2.53 V69 MatMul bug)",
+    "calibration_frames": 160,
+    "inputs": [
+      {"name": "image_rgb_u8", "shape": [1, 294, 518, 3], "dtype": "QNN_DATATYPE_UFIXED_POINT_8", "scale": 1.0, "offset": 0, "cpp_fast_path": "InputPackMode::RawByteU8"},
+      {"name": "state_in", "shape": [1, 21, 37, 16], "dtype": "QNN_DATATYPE_FLOAT_32"}
+    ],
+    "outputs": [
+      {"name": "state_out", "shape": [1, 21, 37, 16], "dtype": "QNN_DATATYPE_FLOAT_32"},
+      {"name": "depth_map", "shape": [1, 294, 518, 1], "dtype": "QNN_DATATYPE_FLOAT_32"}
+    ]
+  },
+  "hardware_footprint_v69": {
+    "R3":    {"bin_bytes": 28250112, "spillFillBufferSize": 10027008, "opDataSize": 5938688, "constSize": 25473024},
+    "R3-PC": {"bin_bytes": 28250112, "spillFillBufferSize": 10027008, "opDataSize": 5937408, "constSize": 25481216},
+    "R4":    {"bin_bytes": 28524544, "spillFillBufferSize": 10289152, "opDataSize": 6297856, "constSize": 25509888},
+    "R5_v2": {"bin_bytes": 31223808, "spillFillBufferSize": 10289152, "opDataSize": 6055168, "constSize": 28225536},
+    "R6-A":  {"bin_bytes": 32567296, "spillFillBufferSize": 10289152, "opDataSize": 5907456, "constSize": 29679616, "net_added_ops_vs_R5v2": 0, "k_max_step": 0.00625, "v_max_step": 0.0446},
+    "R6-B":  {"bin_bytes": 33501184, "spillFillBufferSize": 10289152, "opDataSize": 6197248, "constSize": 30437376, "net_added_ops_vs_R5v2": 67}
+  },
+  "artifacts": {
+    "da2_r1_518_htp_v69.bin": {"bytes": 32567296, "sha256": "956508e610bff4a6b02c9ec47ac5e126ba3d11ff7c3657906868e69b43941cb1"},
+    "da2_r1_518.onnx":        {"bytes": 98139413, "sha256": "9900f74a1bd337265f78e68279a0a8fd093b85d3face69dbbcc84d54fd2068ae"}
+  },
+  "real_w8a16_summary": {
+    "blind_r5_31clips_744f": {
+      "R6-A_stereo_3ba0725": 0.60281,
+      "R6-A_stereo_97679dd": 0.42753,
+      "R6-A_raw": 0.01054,
+      "R6-A_span": 61.112,
+      "R6-A_quant_dMAE": 0.00903,
+      "R6-A_quant_sMAE": 0.01973,
+      "R6-A_quant_corr": 0.99921,
+      "R6-A_quant_penalty_3ba_pct": -0.14,
+      "R6-A_quant_penalty_976_pct": -0.11,
+      "vs_R3_3ba_RoM_pct": -24.23,
+      "vs_R3PC_3ba_RoM_pct": -25.65,
+      "vs_R4_3ba_RoM_pct": -18.75,
+      "vs_R4_3ba_wilcoxon_p": 0.0454,
+      "vs_R4_976_RoM_pct": -20.00,
+      "vs_R4_976_Med_pct": -16.04,
+      "vs_R4_976_wilcoxon_p": 0.0203,
+      "vs_R4_domain_wins": "9/10",
+      "vs_R5v2_3ba_RoM_pct": -7.66,
+      "vs_R5v2_raw_RoM_pct": -22.64,
+      "vs_R6B_3ba_RoM_pct": -6.43,
+      "vs_R6B_3ba_wilcoxon_p": 0.0036
+    },
+    "sensorq_w8a16": {
+      "nyu_24_inv_mae": 0.02510,
+      "tum4_inv_mae": 0.03016,
+      "walk_static_transition_strength": 0.2317,
+      "walk_static_stationary_mae": 0.00266
+    },
+    "irregular_and_120f_drift_w8a16": {
+      "ms17_depth_rel_mae": 0.00636,
+      "ms17_state_mae": 0.01499,
+      "drift_120f_rel": 0.01083,
+      "span_ratio_120f": 1.004
+    },
+    "hud_strobe_stress_w8a16": {
+      "hud_mean_rel": 0.07560,
+      "hud_vs_R4_pct": -66.0,
+      "strobe_mean_rel": 0.00687,
+      "strobe_vs_R4_pct": -41.9
+    },
+    "legacy_fp32_replay": {
+      "test_54_stereo": 0.27952,
+      "test_54_raw": 0.00582,
+      "blind_39_stereo": 0.78636,
+      "blind_39_raw": 0.01343,
+      "cadence_4_stereo": 0.47951,
+      "cadence_4_raw": 0.00800
+    }
+  },
+  "fallback_checkpoints": {
+    "R5_v2_static_nyu_fallback": "/mnt/d/Pico_Dev/PiliVR_DA2_Opt/r5_depth_1225/R5_v2/qnn/da2_r1_518_htp_v69.bin",
+    "R6_B_multiview_research_checkpoint": "/mnt/d/Pico_Dev/PiliVR_DA2_Opt/r6_depth_1225/R6_B/pre_qat/qnn/da2_r1_518_htp_v69.bin",
+    "R4_previous_candidate": "/mnt/d/Pico_Dev/PiliVR_DA2_Opt/r4_depth_1225/selected/qnn/da2_r1_518_htp_v69.bin",
+    "R3_production_baseline": "/mnt/d/Pico_Dev/PiliVR_DA2_Opt/r3_depth_1224/control/qnn/da2_r1_518_htp_v69.bin"
+  },
+  "colab_compute_audit": {
+    "starting_budget_cu": 195.0,
+    "remaining_balance_cu": 170.60,
+    "total_spent_cu": 24.40,
+    "active_assignments": 0,
+    "usage_rate_cu_per_hr": 0.0
+  },
+  "commercial_license_compliance": "100% Apache-2.0 / CC-BY-4.0 (Depth-Anything-V2-Small, Depth-Anything-3-Base, Video-Depth-Anything-Small, YouTube-UGC, NYU Depth V2, TUM RGB-D)"
+}

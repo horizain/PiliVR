@@ -1,0 +1,26 @@
+{
+  "nyu_654_mean": {
+    "count": 654,
+    "inv_mae": 0.026702103307723535,
+    "order_pct": 96.75579042364797
+  },
+  "tum_19_mean": {
+    "count": 19,
+    "inv_mae": 0.07699514095485754,
+    "order_pct": 96.02189631015464,
+    "edge_order": 88.21532832144881,
+    "motion_proj": 0.41592689874642835,
+    "walking_static": {
+      "inv_mae": 0.04280648652778626,
+      "order_pct": 95.77518628734042,
+      "edge_order": 93.0829834782909,
+      "motion_dir": 74.50643776824035,
+      "motion_proj": 0.460778950662103,
+      "motion_mae": 0.029714060560440302,
+      "stationary_mae": 0.004145890816265021,
+      "transition_strength": 0.3645354441368595,
+      "transition_order": 81.81708445660483,
+      "split": "regression"
+    }
+  }
+}
