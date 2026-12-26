@@ -6,13 +6,42 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstdint>
+#ifdef __APPLE__
+#include <dispatch/dispatch.h>
+#else
 #include <semaphore.h>
+#endif
 #include <stdexcept>
 #include <thread>
 #include <utility>
 #include <vector>
 
 namespace pilivr {
+
+// macOS does not implement unnamed POSIX semaphores. Keep the Android/Linux
+// path on sem_post so publishing a video frame never takes a mutex.
+class DepthSignal {
+#ifdef __APPLE__
+    dispatch_semaphore_t event=dispatch_semaphore_create(0);
+public:
+    DepthSignal(){if(!event)throw std::runtime_error("depth semaphore");}
+    ~DepthSignal(){dispatch_release(event);}
+    void post(){dispatch_semaphore_signal(event);}
+    bool wait(){return dispatch_semaphore_wait(event,DISPATCH_TIME_FOREVER)==0;}
+#else
+    sem_t event;
+public:
+    DepthSignal(){if(sem_init(&event,0,0)!=0)throw std::runtime_error("depth semaphore");}
+    ~DepthSignal(){sem_destroy(&event);}
+    void post(){sem_post(&event);}
+    bool wait(){
+        while(sem_wait(&event)!=0)if(errno!=EINTR)return false;
+        return true;
+    }
+#endif
+    DepthSignal(const DepthSignal&)=delete;
+    DepthSignal& operator=(const DepthSignal&)=delete;
+};
 
 // Exactly one video producer/consumer and one inference thread. Ownership moves
 // by exchange, never by borrowing a buffer that another thread can overwrite.
@@ -28,19 +57,19 @@ class DepthMailbox {
     std::atomic<Slot*> pending{nullptr}, ready{nullptr};
     std::atomic<uint64_t> generation{1};
     std::atomic<bool> stopping{false}, notified{false}, high{false};
-    sem_t event;
+    DepthSignal event;
     std::thread worker;
 
     static void release(Slot* slot) {
         if(slot) slot->busy.store(false,std::memory_order_release);
     }
     void wake() {
-        if(!notified.exchange(true)) sem_post(&event);
+        if(!notified.exchange(true)) event.post();
     }
     template<class Backend>
     void loop(Backend& backend) {
         for(;;){
-            while(sem_wait(&event)!=0) if(errno!=EINTR) return;
+            if(!event.wait())return;
             notified.store(false);
             if(stopping.load()) return;
             backend.power(high.load());
@@ -60,19 +89,15 @@ class DepthMailbox {
 public:
     template<class Factory>
     explicit DepthMailbox(Factory make) {
-        if(sem_init(&event,0,0)!=0) throw std::runtime_error("depth semaphore");
-        try {
-            worker=std::thread([this,make]{
-                auto backend=make();
-                loop(backend);
-            });
-        } catch(...) { sem_destroy(&event); throw; }
+        worker=std::thread([this,make]{
+            auto backend=make();
+            loop(backend);
+        });
     }
     ~DepthMailbox(){
         stopping.store(true);
         wake();
         worker.join();  // Session teardown only. No join on seek, mode or model changes.
-        sem_destroy(&event);
     }
     void power(bool value){
         if(high.exchange(value)!=value) wake();
@@ -82,6 +107,7 @@ public:
         release(pending.exchange(nullptr));
         release(ready.exchange(nullptr));
     }
+    bool current(uint64_t epoch) const { return generation.load()==epoch; }
     bool available() const { return ready.load()!=nullptr; }
     enum class Submitted { New, Replaced, Dropped };
     template<class Fill>
@@ -185,7 +211,7 @@ struct DepthStream {
     float ageMs=-1.f;
     struct DepthStats {
         int submitted=0,replaced=0,dropped=0,received=0,failed=0;
-        int reused=0,flat=0,warped=0,expired=0;
+        int reused=0,flat=0,warped=0,expired=0,exact=0;
         float maxAgeMs=0;
     } stats;
 
@@ -201,15 +227,20 @@ struct DepthStream {
     // Never wait for inference, including the first frame, a seek and a
     // model switch. Only CPU-owned snapshots cross the thread boundary.
     float sample(const std::vector<uint8_t>& rgba,int w,int h,int64_t pts,Clock::time_point started,
-                 bool paused,bool throttle,bool inspect,bool redraw=false){
+                 bool paused,bool throttle,bool inspect,bool redraw=false,
+                 int64_t renderPts=0,bool cutBeforeSubmit=false){
         const auto ns=[](Clock::time_point t){
             return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
         };
         anchorFresh=depthQueue.take(anchor);
+        if(!anchorFresh && anchor.ok && !depthQueue.current(anchor.generation)) anchor.ok=false;
         if(anchorFresh){
             if(anchor.ok) ++stats.received;
             else ++stats.failed;
         }
+        // A buffered frame still belongs to the preceding shot. Consume its
+        // completed depth before resetting the worker for this new input.
+        if(cutBeforeSubmit) depthQueue.invalidate();
         if(!redraw && timeline.due(pts,throttle,paused)){
             const auto result=depthQueue.submit([&](Packet& job){
                 job.sequence=++timeline.sequence;
@@ -226,7 +257,7 @@ struct DepthStream {
             }
         }
         timeline.lastPts=pts;
-        const float weight=DepthTimeline::weight(anchor,w,h,pts,ns(Clock::now()),paused,ageMs);
+        const float weight=DepthTimeline::weight(anchor,w,h,renderPts>0?renderPts:pts,ns(Clock::now()),paused,ageMs);
         if(weight>0.f){
             if(!anchorFresh) ++stats.reused;
             stats.maxAgeMs=std::max(stats.maxAgeMs,ageMs);

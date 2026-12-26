@@ -24,6 +24,16 @@ class VideoTiming(unittest.TestCase):
         self.assertIn("decoderError=true latched=0", lines)
         self.assertNotIn("private", lines)
 
+    def test_status_isolates_compositor_metrics_by_exact_package(self):
+        line="12-26 12:00:01.000 I/PxrMetric(  123): "
+        package=collect.PACKAGE+".mac"
+        log=(line+"FPS=61/90,FrmGpu=17.34ms,ATWGPU=16.52ms,FrmLate=27,VsyncDelay=2,"
+             "LayerCnt=4,Pkg="+package+",FrmId=4321,MTP=private\n"+
+             line+"FPS=33/90,Pkg="+collect.PACKAGE+",FrmId=2222\n")
+        with patch.object(collect,"adb",side_effect=["123",log]),patch("builtins.print") as out:
+            collect.status(package)
+        out.assert_called_once_with("12:00:01.000 METRIC FPS=61/90 FrmGpu=17.34ms ATWGPU=16.52ms FrmLate=27 VsyncDelay=2 LayerCnt=4")
+
     def test_stages(self):
         trace = "\n".join([
             "GPU_TIMING width=518 stage=disp gpuMs=99.0",
@@ -33,6 +43,7 @@ class VideoTiming(unittest.TestCase):
             "GPU_TIMING width=448 stage=disp gpuMs=12.0",
             "GPU_TIMING width=518 stage=luma gpuMs=0.2",
             "GPU_TIMING width=518 stage=flow gpuMs=1.5",
+            "GPU_TIMING width=518 stage=mid gpuMs=3.5",
             "GPU_TIMING width=518 stage=disp gpuMs=3.2",
             "GPU_TIMING width=518 stage=disp gpuMs=1.8",
             self.window,
@@ -40,6 +51,7 @@ class VideoTiming(unittest.TestCase):
         report = timing_summary(trace, 518)
         self.assertEqual(report["stage_samples"]["dispGpuMs"], 2)
         self.assertEqual(report["dispGpuMs"], {"p50": 1.8, "p95": 3.2})
+        self.assertEqual(report["midGpuMs"]["p50"], 3.5)
         self.assertEqual(report["flowGpuMs"]["p50"], 1.5)
         self.assertEqual(report["processMs"]["p95"], 21.0)
         self.assertEqual(report["dispHostMs"]["p50"], 0.6)
@@ -113,6 +125,14 @@ class VideoTiming(unittest.TestCase):
         report=timing_summary("\n".join([self.window,line,line]),518)
         self.assertEqual(report["depth"],dict(inferred=80,reused=90,flat=10,maxAgeMs=103.5))
         self.assertEqual(report["window_fps"],[30.,30.])
+
+    def test_paired_depth_windows(self):
+        good=self.window+" asyncDepth=1 acceptedDepthFps=30.00 exact=90 flat=0"
+        late=self.window.replace("inferred=90","inferred=89")+" asyncDepth=1 acceptedDepthFps=29.67 exact=88 flat=1"
+        report=timing_summary("\n".join([self.window,good,late]),518)
+        self.assertEqual(report["depth"]["inferred"],179)
+        self.assertEqual(report["depth"]["exact"],178)
+        self.assertEqual(report["acceptedDepthFps"],[30.,29.67])
 
     def test_interpolated_window_rejected(self):
         with self.assertRaises(ValueError):

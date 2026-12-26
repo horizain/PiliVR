@@ -6,8 +6,9 @@ import subprocess
 import tempfile
 import zipfile
 import os
+import re
 import shutil
-from prepare import MODULES,module_path
+from prepare import MODULES,module_path,MAC,exe,MAC_JAVA,MAC_NDK,MAC_QAIRT,QNN_LIBS
 from model_assets import e4_context,e4_trial_context,E4_TILE_HASHES
 
 ROOT=Path(__file__).resolve().parent
@@ -16,15 +17,18 @@ CACHE=BENCH/".cache"
 MODEL_VARIANT="stock"
 T=ROOT/".tools"
 BT=T/"bt/android-15"
-JAVA=T/"jdk/jdk-17.0.21.1+2/bin"
+JAVA=MAC_JAVA if MAC else T/"jdk/jdk-17.0.21.1+2/bin"
 JAR=T/"sdk/android-35/android.jar"
-NDK=BENCH/".tools/android-ndk-r29/toolchains/llvm/prebuilt/windows-x86_64/bin"
+NDK=MAC_NDK if MAC else BENCH/".tools/android-ndk-r29/toolchains/llvm/prebuilt/windows-x86_64/bin"
 NCNN=BENCH/".tools/ncnn-20261020-android-vulkan-shared/arm64-v8a"
-QAIRT=ROOT.parent.parent/"qairt/2.53.0.261127"
+QAIRT=MAC_QAIRT if MAC else ROOT.parent.parent/"qairt/2.53.0.261127"
 XR=T/"xr"
 VLC=T/"vlc"
 BUILD=ROOT/"build"
 APK=ROOT/"PiliVR-3D.apk"
+SIDE_BY_SIDE=False
+KEYSTORE=None
+UNSIGNED=False
 TEST=False
 RAW_ONLY=False
 TRIAL=None
@@ -45,16 +49,35 @@ def kotlin(classes,sources,desktop=False):
     compiler=[file for name,file in KLIB.items() if name not in ("core","android-json")]
     platform=["-classpath",cp(*DESKTOP_LIBS)] if desktop else [
         "-no-jdk","-classpath",cp(JAR,VLC/"classes.jar",*APP_LIBS)]
-    run(JAVA/"java.exe","-Xmx1700m","-Dfile.encoding=UTF-8","-cp",cp(*compiler),
+    run(JAVA/exe("java"),"-Xmx1700m","-Dfile.encoding=UTF-8","-cp",cp(*compiler),
         "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler","-no-stdlib","-no-reflect",
         "-jvm-target","1.8",*platform,"-d",classes,*sources)
 
 def run(*cmd):
     subprocess.run(list(map(str,cmd)),check=True,cwd=ROOT)
 
+def certificate(apk):
+    report=subprocess.check_output([JAVA/exe("java"),"-jar",BT/"lib/apksigner.jar",
+                                    "verify","--print-certs",apk],text=True,encoding="utf8",errors="replace")
+    fingerprints=re.findall(r"Signer #\d+ certificate SHA-256 digest: ([a-f0-9]{64})",report)
+    if len(fingerprints)!=1:
+        raise ValueError("Expected a single PiliVR signer")
+    return fingerprints[0]
+
+def check_signing_key(apk,key):
+    if not key.is_file():
+        raise FileNotFoundError(key)
+    expected=certificate(apk)
+    der=subprocess.check_output([JAVA/exe("keytool"),"-exportcert","-keystore",key,
+                                 "-alias","androiddebugkey","-storepass","android"])
+    actual=hashlib.sha256(der).hexdigest()
+    if actual!=expected:
+        raise ValueError(f"Signing certificate mismatch. Reference APK {expected}, keystore {actual}")
+    print("Matching certificate SHA-256",actual,flush=True)
+
 def native():
     out=BUILD/"libpilivr.so"
-    run(NDK/"clang++.exe","--target=aarch64-linux-android29","-std=c++17","-O3",
+    run(NDK/exe("clang++"),"--target=aarch64-linux-android29","-std=c++17","-O3",
         "-DPILI_TEST="+str(int(TEST)),
         *(["-DPILI_QNN_RAW_ONLY=1"] if RAW_ONLY else []),
         *(["-DPILI_DA2_E8=1"] if E8 else []),
@@ -70,7 +93,7 @@ def native():
         "-I"+str(XR/"prefab/modules/headers/include"),"-L"+str(XR/"jni/arm64-v8a"),
         ROOT/"native/player.cpp",*(["-lncnn"] if not DA2 else []),
         "-lopenxr_loader","-landroid","-llog","-ldl","-lEGL","-lGLESv3","-ljnigraphics","-o",out)
-    run(NDK/"llvm-strip.exe","--strip-unneeded",out)
+    run(NDK/exe("llvm-strip"),"--strip-unneeded",out)
     return out
 
 def javac(tmp):
@@ -80,14 +103,14 @@ def javac(tmp):
     flags.write_text("package dev.pilivr.zipplayer; final class Flags { static final boolean TEST="+str(TEST).lower()+"; static final boolean STAGE_A="+str(bool(DA2)).lower()+"; }")
     # Kotlin sees Java source signatures. The Java compiler then consumes the generated classes.
     kotlin(classes,[*sorted((ROOT/"kotlin").rglob("*.kt")),*sorted((ROOT/"java").glob("*.java")),flags])
-    run(JAVA/"javac.exe","-J-Duser.language=en","-encoding","UTF-8","-source","8","-target","8",
+    run(JAVA/exe("javac"),"-J-Duser.language=en","-encoding","UTF-8","-source","8","-target","8",
         "-bootclasspath",str(BT/"core-lambda-stubs.jar")+os.pathsep+str(JAR),
         "-classpath",cp(classes,VLC/"classes.jar",*APP_LIBS),"-d",classes,flags,*sorted((ROOT/"java").glob("*.java")))
     appjar=tmp/"app.jar"
     with zipfile.ZipFile(appjar,"w") as jar:
         for file in classes.rglob("*.class"):
             jar.write(file,file.relative_to(classes).as_posix())
-    run(JAVA/"java.exe","-cp",BT/"lib/d8.jar","com.android.tools.r8.D8",
+    run(JAVA/exe("java"),"-cp",BT/"lib/d8.jar","com.android.tools.r8.D8",
         "--min-api","29","--lib",JAR,"--output",tmp,appjar,VLC/"classes.jar",*APP_LIBS)
     return tmp/"classes.dex"
 
@@ -125,19 +148,26 @@ def demo():
     return demo
 
 def sign(unsigned,tmp):
-    key=T/"pilivr-local.keystore"
+    aligned=tmp/"aligned.apk"
+    run(BT/exe("zipalign"),"-f","-P","16","4",unsigned,aligned)
+    if UNSIGNED:
+        run(BT/exe("zipalign"),"-c","-P","16","4",aligned)
+        aligned.replace(APK)
+        print(APK,"unsigned, ready for signing on the original build machine",flush=True)
+        return
+    key=KEYSTORE or T/"pilivr-local.keystore"
+    if KEYSTORE and not key.is_file():
+        raise FileNotFoundError(key)
     if not key.exists():
-        run(JAVA/"keytool.exe","-genkeypair","-keystore",key,"-storepass","android","-keypass","android",
+        run(JAVA/exe("keytool"),"-genkeypair","-keystore",key,"-storepass","android","-keypass","android",
             "-alias","androiddebugkey","-keyalg","RSA","-keysize","2048","-validity","10000",
             "-dname","CN=Android Debug,O=PiliVR Local,C=CN")
-    aligned=tmp/"aligned.apk"
-    run(BT/"zipalign.exe","-f","-P","16","4",unsigned,aligned)
-    apksigner=(JAVA/"java.exe","-jar",BT/"lib/apksigner.jar")
+    apksigner=(JAVA/exe("java"),"-jar",BT/"lib/apksigner.jar")
     final=tmp/"signed.apk"
     run(*apksigner,"sign","--ks",key,"--ks-pass","pass:android","--key-pass","pass:android",
         "--v4-signing-enabled","false","--out",final,aligned)
     run(*apksigner,"verify","--verbose",final)
-    run(BT/"zipalign.exe","-c","-P","16","4",final)
+    run(BT/exe("zipalign"),"-c","-P","16","4",final)
     final.replace(APK)
     print(APK,round(APK.stat().st_size/1048576,1),"MiB",flush=True)
 
@@ -146,18 +176,26 @@ def build(tmp):
     dex=javac(tmp)
     resources=tmp/"res.zip"
     unsigned=tmp/"app.apk"
-    run(BT/"aapt2.exe","compile","--dir",ROOT/"res","-o",resources)
-    run(BT/"aapt2.exe","link","-I",JAR,"--manifest",ROOT/"AndroidManifest.xml",resources,"-o",unsigned)
+    run(BT/exe("aapt2"),"compile","--dir",ROOT/"res","-o",resources)
+    manifest=ROOT/"AndroidManifest.xml"
+    if SIDE_BY_SIDE:
+        # Keep Java and JNI class names unchanged when changing the application ID.
+        import xml.etree.ElementTree as ET
+        android="{http://schemas.android.com/apk/res/android}"
+        tree=ET.parse(manifest)
+        root=tree.getroot()
+        original=root.attrib["package"]
+        root.set("package",original+".mac")
+        app=root.find("application")
+        app.set(android+"label","PiliVR 3D (Mac)")
+        activity=app.find("activity")
+        activity.set(android+"name",original+".MainActivity")
+        manifest=tmp/"AndroidManifest.xml"
+        tree.write(manifest,encoding="utf-8")
+    run(BT/exe("aapt2"),"link","-I",JAR,"--manifest",manifest,resources,"-o",unsigned)
     with zipfile.ZipFile(unsigned,"a",zipfile.ZIP_DEFLATED,compresslevel=2) as z:
         z.write(dex,"classes.dex")
-        qnn_libs=[
-            QAIRT/"lib/aarch64-android/libQnnHtp.so",
-            QAIRT/"lib/aarch64-android/libQnnHtpV69Stub.so",
-            QAIRT/"lib/aarch64-android/libQnnHtpV69CalculatorStub.so",
-            QAIRT/"lib/aarch64-android/libQnnSystem.so",
-            QAIRT/"lib/hexagon-v69/unsigned/libQnnHtpV69Skel.so",
-            QAIRT/"lib/hexagon-v69/unsigned/libCalculator_skel.so",
-        ]
+        qnn_libs=[QAIRT/lib for lib in QNN_LIBS]
         libs=[so,*([NCNN/"lib/libncnn.so"] if not DA2 else []),XR/"jni/arm64-v8a/libopenxr_loader.so",
               *sorted((VLC/"jni/arm64-v8a").glob("*.so")),*qnn_libs]
         for lib in libs:
@@ -206,17 +244,41 @@ if __name__=="__main__":
                           help="Isolated 30 fps demo with pinned E4 448 and selected 518 context")
     variants.add_argument("--da2", choices=["e4","u8","mp","qat","a16","e5","e6","e7","e8"], help="Default a16 contexts: E4 448 and R6-A 518 (e7 uses E6 weights, e8 adds motion)")
     variants.add_argument("--model",choices=["stock","edge01","dance160","final_temporal"],help="Opt into the legacy model set")
+    args.add_argument("--side-by-side",action="store_true",help="Install separately under dev.pilivr.zipplayer.mac")
+    signing=args.add_mutually_exclusive_group()
+    signing.add_argument("--keystore",type=Path,help="Use an existing PiliVR debug keystore without replacing the local key")
+    signing.add_argument("--unsigned",action="store_true",help="Write an aligned APK to build/ for signing on another machine")
+    args.add_argument("--match-apk",type=Path,help="Require the signing key to match an existing APK before compiling")
     opts=args.parse_args()
+    UNSIGNED=opts.unsigned
+    if opts.keystore:
+        KEYSTORE=opts.keystore.expanduser().resolve()
+        if not KEYSTORE.is_file():
+            args.error(f"Signing keystore not found: {KEYSTORE}")
+    if opts.match_apk:
+        if UNSIGNED:
+            args.error("--match-apk requires a signed build")
+        try:
+            check_signing_key(opts.match_apk.expanduser(),KEYSTORE or T/"pilivr-local.keystore")
+        except (ValueError, FileNotFoundError, subprocess.CalledProcessError) as error:
+            args.error(str(error))
+    SIDE_BY_SIDE=opts.side_by_side
+    if SIDE_BY_SIDE:
+        if opts.e4_trial:
+            args.error("--side-by-side does not support --e4-trial")
+        APK=BUILD/"PiliVR-3D-mac.apk"
     TRIAL=opts.e4_trial
     if TRIAL and opts.qnn_raw:
         args.error("--e4-trial already specifies the I/O path")
     RAW_ONLY=opts.qnn_raw or TRIAL=="raw"
     if opts.test:
         TEST=True
-        APK=BUILD/"test.apk"
+        APK=BUILD/("PiliVR-3D-mac-test.apk" if SIDE_BY_SIDE else "test.apk")
     if TRIAL:
         suffix="-test" if TEST else ""
         APK=BUILD/f"PiliVR-518-{TRIAL}-30fps{suffix}.apk"
+    if UNSIGNED:
+        APK=BUILD/f"{APK.stem}-unsigned.apk"
     E8=opts.da2=="e8"
     E7=opts.da2=="e7"
     if opts.model:
@@ -235,7 +297,7 @@ if __name__=="__main__":
         elif opts.java: javac(Path(d))
         else:
             build(Path(d))
-            if TEST and DA2 and not TRIAL:
+            if TEST and DA2 and not TRIAL and not SIDE_BY_SIDE and not UNSIGNED:
                 label="e8" if E8 else "e7" if E7 else "e4" if DA2=="a16" else DA2
                 shutil.copyfile(APK,BUILD/f"DA2-{label}-stageB.apk")
 

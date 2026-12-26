@@ -563,6 +563,12 @@ void main(){
                 baseProduced=wanted;
             }
         }
+        // Decoder signals already pace ordinary 24-30 Hz frames. Never
+        // go back to a previous ID when the PTS clock trails this latch.
+        if(!app.interpolate && !app.ldiMode && !app.isLiveStream && app.strength>0 &&
+           basePeriod>=25000000 && total>=displayedId && total-displayedId<=3)
+            wanted=std::min(total,displayedId+1);
+        if(displayedId<=total)wanted=std::max(displayedId,wanted);
         int wantedSlot=int((wanted-1)%app.frames.size());
         if(app.frames[wantedSlot].id!=wanted||app.frames[wantedSlot].stream!=stream)
             wantedSlot=app.latest;
@@ -976,6 +982,10 @@ void main(){
                 fid=f.id;
                 latchedAt=f.latchedAt;
             }
+#if PILI_TEST
+            if(fid && fid<submittedMovieId) LOGE("XR nonmonotonic video ID %llu after %llu",
+                (unsigned long long)fid,(unsigned long long)submittedMovieId);
+#endif
             if(fid!=0&&fid!=submittedMovieId){
                 ++changes;
                 ++app.presentedFrames;

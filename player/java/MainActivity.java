@@ -186,7 +186,7 @@ public final class MainActivity extends Activity {
         readIntent(getIntent());
         if(Flags.TEST&&muted){
             if(!getIntent().hasExtra("testWidth"))mode=Flags.STAGE_A?518:384;
-            strength=savedStrength=2;virtualTenths=0;
+            strength=savedStrength=Math.min(3,Math.max(1,getIntent().getIntExtra("testStrength",2)));virtualTenths=0;
             ldiMode=Math.max(0,Math.min(1,getIntent().getIntExtra("ldiMode",0)));
             contentPreset=Math.max(0,Math.min(1,getIntent().getIntExtra("contentPreset",0)));
             hudMaskEnabled=getIntent().getBooleanExtra("hudMask",false);
@@ -247,7 +247,7 @@ public final class MainActivity extends Activity {
             if(!muted)library.prefs.edit().putString("last",key).apply();
             failure="";
         }else if(playingKey==null&&pending==null){
-            if(muted)pending=library.last();
+            if(muted)pending=Flags.TEST&&intent.hasExtra("testBvid")?null:library.last();
             else {menu=true;browser.open();}
         }
         sync();
@@ -360,6 +360,31 @@ public final class MainActivity extends Activity {
                 video.setStereoOverride(browser.stereoFormatCode());
                 syncAudioSync();
                 ready=true;Log.i(TAG,"READY focused="+focused);sync();syncDanmakuNative();reveal(8500);
+                if(Flags.TEST&&muted&&getIntent().hasExtra("testBvid")){
+                    String id=getIntent().getStringExtra("testBvid");
+                    if(id!=null&&id.matches("BV[a-zA-Z0-9]{10}")){
+                        menu=true;
+                        browser.open();
+                        final int quality=getIntent().getIntExtra("testQuality",browser.getUi().getShelf().getPreference());
+                        browser.background(()->{
+                            try{
+                                Video item=browser.api().detail(id).getVideo();
+                                Tracks tracks=browser.api().stream(id,item.getCid(),quality);
+                                ui.post(()->{
+                                    if(!dead&&muted&&ready){
+                                        startFromPage(item,tracks,true,0);
+                                        // javac also emits this callback as a separate method.
+                                        if(Flags.TEST&&getIntent().hasExtra("testInspection"))
+                                            setInspection(getIntent().getIntExtra("testInspection",0));
+                                    }
+                                });
+                            }catch(Exception e){
+                                Log.e(TAG,"Test stream failed "+e.getClass().getSimpleName());
+                            }
+                            return kotlin.Unit.INSTANCE;
+                        });
+                    }
+                }
             }catch(RuntimeException e){Log.e(TAG,"VLC init",e);error("播放器加载失败");}
         });
     }

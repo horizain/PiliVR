@@ -1,6 +1,7 @@
 """Validate the APK, a target installation (optional), and the saved headset traces."""
 from pathlib import Path
 from argparse import ArgumentParser
+from prepare import MAC, exe, sha256
 import hashlib
 import json
 import re
@@ -8,7 +9,7 @@ import subprocess
 import tempfile
 import zipfile
 
-from build import APK, BT, JAVA, ROOT, BUILD, WIDTHS
+from build import APK, BT, JAVA, ROOT, BUILD, WIDTHS, XR, certificate
 from install import adb, PACKAGE
 from model_assets import validate_zip, validate_e4
 
@@ -23,18 +24,18 @@ def need(ok,detail):
 def screen_logic():
     BUILD.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=BUILD) as d:
-        subprocess.run([JAVA/"javac.exe","-encoding","UTF-8","-d",d,
+        subprocess.run([JAVA/exe("javac"),"-encoding","UTF-8","-d",d,
                         ROOT/"java/ScreenSettings.java",ROOT/"tests/ScreenSettingsTest.java",
                         ROOT/"java/VideoLayout.java",ROOT/"tests/VideoLayoutTest.java",
                         ROOT/"java/PlaybackTiming.java",ROOT/"tests/PlaybackTimingTest.java"],check=True)
-        subprocess.run([JAVA/"java.exe","-cp",d,"dev.pilivr.zipplayer.ScreenSettingsTest"],check=True)
-        subprocess.run([JAVA/"java.exe","-cp",d,"dev.pilivr.zipplayer.VideoLayoutTest"],check=True)
-        subprocess.run([JAVA/"java.exe","-cp",d,"dev.pilivr.zipplayer.PlaybackTimingTest"],check=True)
+        subprocess.run([JAVA/exe("java"),"-cp",d,"dev.pilivr.zipplayer.ScreenSettingsTest"],check=True)
+        subprocess.run([JAVA/exe("java"),"-cp",d,"dev.pilivr.zipplayer.VideoLayoutTest"],check=True)
+        subprocess.run([JAVA/exe("java"),"-cp",d,"dev.pilivr.zipplayer.PlaybackTimingTest"],check=True)
 
 def package(path=None):
     if path is None:path=APK
-    subprocess.run([JAVA/"java.exe","-jar",BT/"lib/apksigner.jar","verify",path],check=True)
-    subprocess.run([BT/"zipalign.exe","-c","-P","16","4",path],check=True)
+    subprocess.run([JAVA/exe("java"),"-jar",BT/"lib/apksigner.jar","verify",path],check=True)
+    subprocess.run([BT/exe("zipalign"),"-c","-P","16","4",path],check=True)
     with zipfile.ZipFile(path) as z:
         need(not z.testzip(),"corrupt ZIP entry")
         legacy="assets/zip.bin" in z.namelist()
@@ -53,7 +54,7 @@ def package(path=None):
         native=z.read("lib/arm64-v8a/libpilivr.so")
         dex=z.read("classes.dex")
         need(b"PAUSED_SAMPLE" not in native and b"MainActivity_testAim" not in native,"diagnostic build")
-        need(not any(s in dex for s in (b"testMuted",b"testWidth",b"testSlot",b"testPlan",b"testEye",b"testProof")),"test playback controls present")
+        need(not any(s in dex for s in (b"testMuted",b"testWidth",b"testSlot",b"testPlan",b"testEye",b"testProof",b"testBvid",b"testInspection",b"testStrength",b"testQuality",b"testLogin")),"test playback controls present")
         need(all(s in native for s in (b"xrRequestDisplayRefreshRateFB",b"xrGetDisplayRefreshRateFB",
              b"LAYERS count=",b"EYE-SET render=",b"latchToEndAvg=",b"MainActivity_screen")),"missing runtime controls")
         need(all(s in dex for s in (b"screenWidth",b"screenDistance",b"onDisplay")),"missing display preferences")
@@ -83,27 +84,26 @@ def package(path=None):
             b"AUTH stage=",b"VERIFY_RETRY",b"NO_API_SCOPE",b"windowWidthMm", b"windowMm",
             b"account.bilibili.com", b"passport.bilibili.com", b"dusk-lake.png")),"missing app features")
         need([n for n in z.namelist() if n.endswith((".mkv",".mp4"))]==["assets/demo.mp4"],"unexpected film")
-    result=subprocess.check_output([BT/"aapt.exe","dump","permissions",path],text=True,encoding="utf8")
-    manifest=subprocess.check_output([BT/"aapt.exe","dump","badging",path],text=True,encoding="utf8",errors="replace")
-    need("versionCode='6' versionName='0.5.1'" in manifest and "name='dev.pilivr.zipplayer'" in manifest,"APK version")
+    result=subprocess.check_output([BT/exe("aapt"),"dump","permissions",path],text=True,encoding="utf8")
+    manifest=subprocess.check_output([BT/exe("aapt"),"dump","badging",path],text=True,encoding="utf8",errors="replace")
+    need("versionCode='6' versionName='0.5.1'" in manifest and f"name='{PACKAGE}'" in manifest,"APK version")
     need(set(re.findall(r"uses-permission: name='([^']+)'",result))==
          {"android.permission.INTERNET","org.khronos.openxr.permission.OPENXR","org.khronos.openxr.permission.OPENXR_SYSTEM"},"check APK permissions")
-    def certificate(apk):
-        out=subprocess.check_output([JAVA/"java.exe","-jar",BT/"lib/apksigner.jar","verify","--print-certs",apk],
-                                    text=True,encoding="utf8",errors="replace")
-        return re.search("certificate SHA-256 digest: ([a-f0-9]{64})",out).group(1)
     signed=certificate(path)
     older=BUILD/"before-v051"/APK.name
     if older.is_file():need(signed==certificate(older),"signing certificate has changed")
-    with path.open("rb") as f: sha=hashlib.file_digest(f,"sha256").hexdigest()
+    with path.open("rb") as f: sha=sha256(f)
     return {"version":"0.5.1","bytes":path.stat().st_size,"sha256":sha,"signer_sha256":signed,("zip_model" if legacy else "da2_model"):model}
 
-def device(sha):
+def installed(sha):
     path=adb("shell","pm","path",PACKAGE).removeprefix("package:")
     need(re.fullmatch(r"/data/app/[\w+=./~-]+/base.apk",path),"expected one installed base.apk")
     need(adb("shell","sha256sum",path).split()[0]==sha,"installed APK differs from desktop")
+
+def device(sha):
+    installed(sha)
     perms=adb("shell","dumpsys","activity","permissions")
-    count=len(re.findall(r"targetPkg=dev\.pilivr\.zipplayer[^\n]*\n[^\n]*persisted=0x1\b",perms))
+    count=len(re.findall(rf"targetPkg={re.escape(PACKAGE)}(?=\s|$)[^\n]*\n[^\n]*persisted=0x1\b",perms))
     need(count>=2,"the two pinned video grants are missing")
     print("Installed APK matches, persistent read grants:",count)
 
@@ -343,14 +343,20 @@ def traces(require90=False,full=False):
 
 if __name__=="__main__":
     parser=ArgumentParser()
-    parser.add_argument("--device",action="store_true",help="check the current A9210 package and both read grants")
+    target_check=parser.add_mutually_exclusive_group()
+    target_check.add_argument("--installed",action="store_true",help="compare the installed APK with this build, without requiring local movies")
+    target_check.add_argument("--device",action="store_true",help="check the current A9210 package and both read grants")
     parser.add_argument("--stereo",action="store_true",help="also verify the separate stereo build and target it for --device")
     parser.add_argument("--record",action="store_true",help="refresh checks from the local device test logs")
     parser.add_argument("--require-90",action="store_true",help="also require 90 Hz in installed and playback logs")
     parser.add_argument("--full",action="store_true",help="require all 18 playback and additional interaction captures")
     parser.add_argument("--legacy",action="store_true",help="check archived v030 traces separately, read-only")
     parser.add_argument("--pc",action="store_true",help="also run offline page, input and C++ geometry tests")
+    parser.add_argument("--side-by-side",action="store_true")
     opt=parser.parse_args()
+    if opt.side_by_side:
+        APK=BUILD/"PiliVR-3D-mac.apk"
+        PACKAGE+=".mac"
     screen_logic()
     report=package()
     result={"apk":report}
@@ -362,6 +368,9 @@ if __name__=="__main__":
         with zipfile.ZipFile(APK) as base,zipfile.ZipFile(path) as stereo:
             need(base.read("classes.dex")==stereo.read("classes.dex"),"stereo login client differs from baseline")
         result["stereo_apk"]=target
+    if opt.installed:
+        installed(target["sha256"])
+        result["installed_package"]=PACKAGE
     if opt.device:device(target["sha256"])
     if opt.record:
         names=[p.stem for p in RUN.glob("*.log") if p.stem in {"installed",*(sample_key(m,e,w) for m in MOVIES for e in EYES for w in WIDTHS)}]
@@ -369,7 +378,15 @@ if __name__=="__main__":
     if opt.pc:
         from preview import launch
         launch("test")
-        subprocess.run([ROOT/"tests"/"geometry.cmd"],check=True,cwd=ROOT)
+        if MAC:
+            binary=BUILD/"PanelGeometryTest"
+            # Apple clang 17 loses the left stick on the unrolled two-hand
+            # replay. Keep the host loop intact, leaving Android flags alone.
+            subprocess.run(["clang++","-std=c++17","-O2","-fno-unroll-loops","-I",XR/"prefab/modules/headers/include",
+                            ROOT/"tests/PanelGeometryTest.cpp","-o",binary],check=True,cwd=ROOT)
+            subprocess.run([binary,BUILD/"targets-v050.txt"],check=True,cwd=ROOT)
+        else:
+            subprocess.run([ROOT/"tests"/"geometry.cmd"],check=True,cwd=ROOT)
         result["desktop"]="page state, account fixtures, source selection and native ray projection passed"
     if opt.record or opt.full or opt.require_90:
         result["headset_tests"]=traces(opt.require_90,opt.full)

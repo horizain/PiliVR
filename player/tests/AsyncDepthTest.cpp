@@ -1,4 +1,4 @@
-// Linux host. Real video-side submission and result selection, synthetic
+// Host test. Real video-side submission and result selection, synthetic
 // source clock and inference delay. No claim about decoder or GL throughput.
 #include "async_depth.h"
 #include "disparity.h"
@@ -74,6 +74,34 @@ static void simulate(int fps,int delay,bool throttle,bool stall){
     if(delay==40 && fps==60) assert(s.received<frames/2 && s.reused>0 && s.replaced>0);
     if(stall) assert(duringStall>=20 && staleFlat>=10 && recovered>=20);
     else assert(used>frames*9/10);
+}
+
+static void pairedCuts(){
+    Stream stream([]{return SlowDepth{2};});
+    const int w=64,h=32;
+    std::vector<uint8_t> rgba(w*h*4,0);
+    int64_t previous=0;
+    for(int i=1;i<=18;++i){
+        std::fill(rgba.begin(),rgba.end(),uint8_t(i));
+        const int64_t pts=1000000000LL+i*33333333LL;
+        // Inputs in different scenes can be adjacent. The preceding output
+        // should survive the reset, and no motion warp should be necessary.
+        const float weight=stream.sample(rgba,w,h,pts,Clock::now(),false,false,false,false,previous,i>1);
+        if(previous){
+            assert(weight==1.f && stream.anchorFresh && stream.anchor.pts==previous);
+            assert(stream.anchor.raw.front()==i-1 && !stream.depthQueue.current(stream.anchor.generation));
+        }else assert(!weight);
+        const auto deadline=Clock::now()+2s;
+        while(!stream.depthQueue.available()){assert(Clock::now()<deadline);std::this_thread::yield();}
+        previous=pts;
+    }
+    assert(stream.sample(rgba,w,h,previous,Clock::now(),true,false,false,true)==1.f);
+    assert(stream.anchor.pts==previous && stream.anchor.raw.front()==18);
+    assert(stream.stats.submitted==18 && stream.stats.received==18 && !stream.stats.reused);
+    stream.depthQueue.invalidate();
+    assert(!stream.sample(rgba,w,h,previous,Clock::now(),true,false,false,true));
+    assert(!stream.anchor.ok);
+    std::puts("[PASS] paired RGB and depth through cuts, final drain and stale-result rejection");
 }
 
 static void policy(){
@@ -163,7 +191,7 @@ static void replay(){
 
 int main(int argc,char** argv){
     if(argc==2 && std::string(argv[1])=="--demo"){replay();return 0;}
-    policy(); stress();
+    policy(); pairedCuts(); stress();
     if(argc==1){
         simulate(25,40,true,false);
         simulate(30,40,true,false);

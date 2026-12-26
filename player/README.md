@@ -1,6 +1,8 @@
 # PiliVR 3D · PICO 4 Ultra 选片与播放
 
-[默认 APK](PiliVR-3D.apk) 使用 DA2 Small W8A16。首次使用以 518×294 的 R6-A 递归模型启动，可切换到原版 E4 448×252。保留有效的历史选择。当前尚无该版本的头显帧率实测。[R6-A 模型与 E8 运动补偿](../docs/DA2_E4_BASELINE.md) 记录模型来源、构建与同片对照方法。
+[默认 APK](PiliVR-3D.apk) 使用 DA2 Small W8A16。首次使用以 518×294 的 R6-A 递归模型启动，可切换到原版 E4 448×252。保留有效的历史选择。[R6-A 模型与 E8 运动补偿](../docs/DA2_E4_BASELINE.md) 记录模型来源、构建与同片对照方法。
+
+**先保证 30 fps**，建议关运动插帧。PICO 4 Ultra 实测一段 1080p、30 fps 的 B 站点播，开启弹幕、518×294 增强档、单眼 2400×1350。对齐视频第 8–68 秒，日常版每秒接收 30.00 帧新深度、提交 30.02 帧新画面。相同设置的测试版开启插帧后为 24.93 和 50.62 fps。结果只覆盖这段素材的稳态区间。
 
 在「播放设置 → 字幕处理」中可按需开启硬字幕保护或内封字幕首轨。默认关闭。参见 [E4 双眼回放与字幕检查](../docs/DA2_SBS.md)。
 
@@ -89,7 +91,7 @@ PICO 4 Ultra 的 5.15.8 内置《使用引导》在“如何调整全景屏？�
 - 视频继续使用当前帧的颜色。有可用深度时，支持运动估计的设备可通过 GPU 将深度对齐到当前帧。播放中深度超过 100 ms 开始减弱，达到 160 ms 或尚无结果时显示平面画面。**高帧省电**仅控制高帧率视频是否隔帧提交估深，两种状态都异步。调试页 HTP 显示后台执行耗时，PIPE 显示视频线程耗时，两者可重叠。
 - 双眼从原始纹理各取样一次，按原始比例放入每眼 16∶9 影片层。标准和增强档提高了可见的双眼分离，浏览设置的 **3D 明显程度**会按 75%–135% 调整前后层次，并在增强档套用安全视差锥，避免高反差轮廓被拉伸。[水平视差约束](native/disparity.h) 限制人物轮廓处的突变，单目估深仍可能产生遮挡或运动误差。1920×816 片源上下留黑。每眼最终投在虚拟银幕上，头显上的可见像素还受视角和屏幕占比影响。
 - 依照 [PICO Native OpenXR](https://developer.picoxr.com/document/native/) 使用 Khronos Android Loader、OpenGL ES 3 和独立合成层。头部追踪与视频估深在独立线程上工作。画面按最新完整双眼帧提交，跟踪刷新不等待模型推理。
-- 首次启动和已有安装升级后会默认打开**插帧**。播放器会先检查 Adreno 的 `GL_QCOM_motion_estimation` 能力，只有能力可用时才生成中间帧，播放设置仍可关闭它。视频线程使用跨上下文 GPU fence 交接成品纹理，避免 3D 渲染在每帧末尾被 CPU `glFinish` 阻塞。
+- 首次启动默认关闭**插帧**。播放器会先检查 Adreno 的 `GL_QCOM_motion_estimation` 能力，只有能力可用时才能从播放设置开启。视频线程使用跨上下文 GPU fence 交接成品纹理，避免 3D 渲染在每帧末尾被 CPU `glFinish` 阻塞。
 - APK 在原有 OpenXR 权限上增加 INTERNET。无需相机、麦克风或整个媒体库的权限。已单独授权读取两部影片。两个原文件留在头显上，APK 内只有公开测试片和模型。内置片源见 [Taurus 测试序列](https://media.xiph.org/video/derf/ftp.ldv.e-technik.tu-muenchen.de/pub/test_sequences/1080p/ReadMe_1080p.txt) 和 [组件说明](notices/README.txt)。
 
 ## 0.3.0 真机记录
@@ -109,6 +111,53 @@ PICO A9210 · PICO OS 5.15.8 · Adreno 740。测试版使用同一套原生渲�
 断开 USB 快充前，90 Hz 持续播放短测覆盖《捕风追影》2400 搭配 512。银幕、标定、估深切换和 2880 档初测在 72 Hz 下完成。两部影片的 18 组 90 Hz 对照尚未采集。未采集项目列在 summary.json 的 not_recorded 中。
 
 ## 重装与复现
+
+### macOS（Apple Silicon）
+
+在 `player` 目录使用 Python 3.9 或更高版本和 PATH 中的 `adb`。先将环境变量 `PICO_IP` 设为头显的局域网地址。下面从已安装的 PiliVR 提取测试片并校验 SHA-256，随后将 Corretto 17、Android 35、NDK r29、QAIRT 2.53 的 QNN 头文件和库等依赖安装到 `.tools`。默认 DA2 构建使用仓库中的两份模型。已有 `build/demo-clock.mp4` 时可以直接运行 `python3 prepare.py`。
+
+```sh
+export ANDROID_SERIAL="${PICO_IP}:5555"
+adb connect "$ANDROID_SERIAL"
+mkdir -p .tools
+adb pull "$(adb shell pm path dev.pilivr.zipplayer | tr -d '\r' | cut -c9-)" .tools/installed.apk
+python3 prepare.py --demo-apk .tools/installed.apk
+```
+
+**覆盖安装**需要原构建机的 `.tools/pilivr-local.keystore`。可用 `--keystore` 指定现有文件。下列命令会先验证证书是否与头显里的 APK 一致，任一步失败就停止。安装使用 `adb install -r`，不会自动卸载或清除数据。
+
+```sh
+python3 build.py --match-apk .tools/installed.apk &&
+python3 verify.py &&
+python3 install.py --start
+```
+
+**并排安装**可保留原应用，独立包名为 `dev.pilivr.zipplayer.mac`，首次登录和设置独立。后续继续使用同一密钥和 `--side-by-side` 即可保留登录。未指定密钥且默认文件不存在时，普通构建会生成本地开发密钥，请妥善备份。若需要在另一台机器上签名，可用 `python3 build.py --unsigned` 生成已对齐的未签名包。
+
+```sh
+python3 build.py --side-by-side &&
+python3 verify.py --side-by-side &&
+python3 install.py --side-by-side --start &&
+python3 verify.py --side-by-side --installed
+python3 collect.py --status --side-by-side
+```
+
+`verify.py --installed` 会对照本机 APK 和设备安装包的 SHA-256。`--device` 还会核验两部本地影片的持久读取授权。Mac 上可用 `python3 verify.py --side-by-side --pc` 加跑离线页面和手柄回放，需要 Xcode Command Line Tools 提供的 clang++。
+
+**30 fps 真机检查**可使用 1080p、30 fps 点播源、DA2 518 增强档，关闭运动插帧、双层轮廓 LDI、硬字幕保护和内封字幕。深度图画中画和并排模式也使用共享引导图，保留原始深度预览。25 fps 片源关插帧后按 25 fps 播放。对正常帧间隔的 24–30 fps 点播源，播放器在提交下一帧估深时绘制上一帧，按时间戳配对 RGB、引导图和深度。切镜时先收取已完成的上一帧结果，再重置模型。暂停、跳转时的单帧预览、直播和插帧使用各自的处理路径。核对 `VIDEO` 的 `exact`、`frames`、`flat` 和 `reused`。其中 `acceptedDepthFps` 表示每秒收到的新深度，`XR newVideo` 表示每秒提交的新画面，`display` 是 XR 渲染循环频率。
+
+如果转头时出现横向断层，可同时看 `collect.py --status` 的 `METRIC` 行。PICO 的 `FPS` 显示应用帧率与头显刷新率，`FrmGpu` 和 `ATWGPU` 分别报告 GPU 帧耗时与重投影耗时，`FrmLate` 是迟帧计数。90 Hz 时单帧周期为 11.11 ms。结合相同片源、强度和预览模式比较这些字段，视频提交跟上片源时，合成仍可能迟帧。
+
+指定 B 站视频的测试入口仅在 `--test` 编译时提供。可使用 `python3 build.py --side-by-side --test` 在 `build` 下生成 `PiliVR-3D-mac-test.apk`，以相同签名覆盖独立包，登录后执行以下命令。测试结束后再用上面的日常版覆盖。对照时核实 `DASH qn=80`、`TRACK size=1920x1080`，并对齐相同的播放时间区间。画中画、并排、普通 3D 分别用 `--ei testInspection 2`、`--ei testInspection 1`、`--ei testInspection 0`。测试包的 `QNN_TIMING` 计数反映推理完成次数，部分结果可能在绘制前失效。
+
+```sh
+adb shell am force-stop dev.pilivr.zipplayer.mac
+adb shell am start -W -n dev.pilivr.zipplayer.mac/dev.pilivr.zipplayer.MainActivity \
+  --ez testMuted true --es testBvid "$BVID" --ei testQuality 80 --ei testWidth 518 \
+  --ei testStrength 3 --ei testEye 2400 --ez interpolation false
+```
+
+### Windows
 
 在这个工作区的 PowerShell 中，以下命令用于安装同一签名的 APK。单独重新安装可以保留已有进度。使用 `--open` 时，按头显 Movies 目录里的文件名前缀唯一匹配，重复指定可依次加入影片，最后一部留在前台。需要一台已经授权 USB 调试的 PICO 4 Ultra。
 
@@ -134,7 +183,7 @@ $py = '..\bench\.venv\Scripts\python.exe'
 
 ## 电脑预览与检查
 
-在 Linux 或 WSL 的 `player` 目录下可离线检查异步估深。第一组使用播放器的实际队列和时间戳逻辑，模拟 40 ms 推理和 500 ms 卡顿。第二组用模拟驱动阻塞真实 QNN 封装的执行入口，验证切换视频后拒收旧结果。可选的第三组读取内置测试片的 300 帧，需安装 FFmpeg 并已生成测试片。这些结果只反映线程交接和深度选取，头显解码与显示帧率需单独测量。
+在 macOS、Linux 或 WSL 的 `player` 目录下可离线检查异步估深。macOS 使用 `clang++`，可直接运行测试程序或用 `gtimeout` 设置超时。第一组使用播放器的实际队列和时间戳逻辑，模拟 40 ms 推理和 500 ms 卡顿。第二组仅适用于 Linux 或 WSL，用模拟驱动阻塞真实 QNN 封装的执行入口，验证切换视频后拒收旧结果。可选的第三组读取内置测试片的 300 帧，需安装 FFmpeg 并已生成测试片。这些结果只反映线程交接和深度选取，头显解码与显示帧率需单独测量。
 
 ```bash
 mkdir -p build/async-depth

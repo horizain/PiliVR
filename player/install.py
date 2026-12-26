@@ -1,17 +1,24 @@
-"""Install the local APK and optionally open specific MediaStore video items over USB."""
+"""Install the local APK and optionally open specific MediaStore video items over ADB."""
 import argparse
 from pathlib import Path
 import re
+import shutil
+import os
 import subprocess
 
 ROOT=Path(__file__).resolve().parent
 ADB=ROOT.parent/"bench/.tools/platform-tools/adb.exe"
+if os.name!="nt" or not ADB.is_file():
+    ADB=shutil.which("adb") or "adb"
+SERIAL=os.environ.get("ANDROID_SERIAL")
 PACKAGE="dev.pilivr.zipplayer"
 MAIN=PACKAGE+"/.MainActivity"
 MEDIA="content://media/external/video/media"
 
 def adb(*args):
-    r=subprocess.run([ADB,"-d",*args],capture_output=True,text=True,encoding="utf-8",errors="replace",timeout=180)
+    # A model-bearing APK can take several minutes over wireless ADB.
+    timeout=1200 if args and args[0]=="install" else 180
+    r=subprocess.run([ADB,*(["-s",SERIAL] if SERIAL else ["-d"]),*args],capture_output=True,text=True,encoding="utf-8",errors="replace",timeout=timeout)
     if r.returncode or "Exception occurred" in r.stdout or "Error:" in r.stdout:
         raise RuntimeError(r.stdout+r.stderr)
     return r.stdout.strip()
@@ -42,13 +49,20 @@ if __name__=="__main__":
     parser.add_argument("--skip-install",action="store_true")
     parser.add_argument("--start",action="store_true",help="launch the player if no --open is given")
     parser.add_argument("--from-start",action="store_true",help="ignore saved position of selected video")
+    parser.add_argument("--serial",default=SERIAL,help="ADB serial or IP:port")
+    parser.add_argument("--side-by-side",action="store_true")
     args=parser.parse_args()
+    SERIAL=args.serial
+    apk=ROOT/"PiliVR-3D.apk"
+    if args.side_by_side:
+        MAIN=PACKAGE+".mac/"+PACKAGE+".MainActivity"
+        apk=ROOT/"build/PiliVR-3D-mac.apk"
     if adb("shell","getprop","ro.product.model")!="A9210":
-        raise RuntimeError("Expected one PICO 4 Ultra (A9210) via USB")
+        raise RuntimeError("Expected one PICO 4 Ultra (A9210)")
     entries=find_movies() if args.open else []
     ids=[match(entries,p) for p in args.open]
     if not args.skip_install:
-        print(adb("install","-r",ROOT/"PiliVR-3D.apk"))
+        print(adb("install","-r",apk))
     for i in ids:
         play(i,args.from_start)
     if args.start and not ids:

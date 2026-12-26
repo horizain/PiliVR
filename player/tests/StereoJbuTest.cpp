@@ -100,11 +100,13 @@ GLuint buildProgram(const std::string& fsSrc) {
 
 void initEgl() {
     EGLDisplay dpy = EGL_NO_DISPLAY;
+#ifndef __ANDROID__
     auto getPlatformDisplay = reinterpret_cast<PFNEGLGETPLATFORMDISPLAYPROC>(
         eglGetProcAddress("eglGetPlatformDisplay"));
     if (getPlatformDisplay) {
         dpy = getPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, nullptr);
     }
+#endif
     if (dpy == EGL_NO_DISPLAY) dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     require(dpy != EGL_NO_DISPLAY, "eglGetDisplay failed");
 
@@ -168,7 +170,7 @@ struct Target {
 
 std::vector<uint8_t> renderStereo(GLuint prog, int eyeW, int eyeH, int eyes, GLuint movie,
                                   GLuint depth, float offset, float convBase = 0.f,
-                                  float hpX = 0.f, float hpY = 0.f) {
+                                  float hpX = 0.f, float hpY = 0.f, bool cached=false) {
     const int outW = eyeW * eyes, outH = eyeH;
     Target target(outW, outH);
     glBindFramebuffer(GL_FRAMEBUFFER, target.fbo);
@@ -190,6 +192,22 @@ std::vector<uint8_t> renderStereo(GLuint prog, int eyeW, int eyeH, int eyes, GLu
     glUniform2f(glGetUniformLocation(prog, "headParallax"), hpX, hpY);
 
     std::vector<uint8_t> raw(size_t(outW) * size_t(outH) * 4);
+    GLuint guide=0;
+    if(cached){
+        glActiveTexture(GL_TEXTURE6);
+        guide=createTexture2D(960,536,GL_RGBA16F,GL_RGBA,GL_FLOAT,nullptr);
+        glBindTexture(GL_TEXTURE_2D,0);
+        glUniform1i(glGetUniformLocation(prog,"guide"),6);
+        glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,guide,0);
+        require(glCheckFramebufferStatus(GL_FRAMEBUFFER)==GL_FRAMEBUFFER_COMPLETE,"stereo guide framebuffer");
+        glUniform1i(glGetUniformLocation(prog,"guideMode"),1);
+        glViewport(0,0,960,536);
+        glDrawArrays(GL_TRIANGLES,0,3);
+        glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,target.tex,0);
+        glBindTexture(GL_TEXTURE_2D,guide);
+        glActiveTexture(GL_TEXTURE0);
+    }
+    glUniform1i(glGetUniformLocation(prog,"guideMode"),cached?2:0);
     for (int eye = 0; eye < eyes; ++eye) {
         glViewport(eye * eyeW, 0, eyeW, eyeH);
         glUniform1i(glGetUniformLocation(prog, "eye"), eye);
@@ -197,6 +215,7 @@ std::vector<uint8_t> renderStereo(GLuint prog, int eyeW, int eyeH, int eyes, GLu
         glDrawArrays(GL_TRIANGLES, 0, 3);
     }
     glReadPixels(0, 0, outW, outH, GL_RGBA, GL_UNSIGNED_BYTE, raw.data());
+    glDeleteTextures(1,&guide);
     checkGl("renderStereo readPixels");
 
     std::vector<uint8_t> flipped(raw.size());
@@ -424,7 +443,7 @@ void testHighResEdges(const std::string& jbuFs) {
 }
 
 std::vector<uint8_t> renderMid(GLuint prog, int eyeW, int eyeH, GLuint A, GLuint B,
-                               GLuint DA, GLuint DB, GLuint F, GLuint R, float offset);
+                               GLuint DA, GLuint DB, GLuint F, GLuint R, float offset, bool cached=false);
 
 void testRealisticDiagonalStress(const std::string& jbuFs, const std::string& midFs) {
     constexpr int kMovieW = 1920, kMovieH = 1080;
@@ -505,8 +524,9 @@ void testRealisticDiagonalStress(const std::string& jbuFs, const std::string& mi
                     c.name, jbuW, jbuDx.minDx, jbuDx.maxDx, jbuDx.foldPairs, jbuDx.extremePairs);
         require(jbuDx.foldPairs == 0, std::string("Stress ") + c.name + ": foldovers");
         require(jbuDx.extremePairs == 0, std::string("Stress ") + c.name + ": extreme step pairs");
-        glDeleteTextures(1, &depthTex);
-
+        auto cachedAud = renderStereo(jbuAudit, kW, kH, 2, movieTex, depthTex, c.offset, 0.f, 0.f, 0.f, true);
+        const auto cachedDx = measureDx(cachedAud, kW, kH);
+        require(cachedDx.foldPairs == 0 && cachedDx.extremePairs == 0, std::string("Shared guide stress ") + c.name);
         if (c.testPair) {
             std::vector<float> flowF(size_t(kFlowW) * size_t(kFlowH) * 4, 0.f);
             std::vector<float> flowR(size_t(kFlowW) * size_t(kFlowH) * 4, 0.f);
@@ -525,11 +545,15 @@ void testRealisticDiagonalStress(const std::string& jbuFs, const std::string& mi
                         midDx.minDx, midDx.maxDx, midDx.foldPairs, midDx.extremePairs);
             require(midDx.foldPairs == 0, std::string("Stress pair ") + c.name + ": foldovers");
             require(midDx.extremePairs == 0, std::string("Stress pair ") + c.name + ": extreme step pairs");
+            auto cachedMid = renderMid(midAudit, kW, kH, movieTex, texB, depthTex, dTexB, fTex, rTex, c.offset, true);
+            const auto cachedMidDx = measureDx(cachedMid, kW, kH);
+            require(cachedMidDx.foldPairs == 0 && cachedMidDx.extremePairs == 0, std::string("Shared midpoint stress ") + c.name);
             glDeleteTextures(1, &texB);
             glDeleteTextures(1, &dTexB);
             glDeleteTextures(1, &fTex);
             glDeleteTextures(1, &rTex);
         }
+        glDeleteTextures(1, &depthTex);
         glDeleteTextures(1, &movieTex);
     }
 
@@ -838,7 +862,7 @@ void testFlatNoiseStripes(const std::string& jbuFs) {
 }
 
 std::vector<uint8_t> renderMid(GLuint prog, int eyeW, int eyeH, GLuint A, GLuint B,
-                               GLuint DA, GLuint DB, GLuint F, GLuint R, float offset) {
+                               GLuint DA, GLuint DB, GLuint F, GLuint R, float offset, bool cached) {
     const int outW = eyeW * 2, outH = eyeH;
     Target target(outW, outH);
     glBindFramebuffer(GL_FRAMEBUFFER, target.fbo);
@@ -863,6 +887,21 @@ std::vector<uint8_t> renderMid(GLuint prog, int eyeW, int eyeH, GLuint A, GLuint
     glUniform2f(glGetUniformLocation(prog, "headParallax"), 0.f, 0.f);
 
     std::vector<uint8_t> raw(size_t(outW) * size_t(outH) * 4);
+    GLuint guide = 0;
+    if (cached) {
+        glActiveTexture(GL_TEXTURE6);
+        guide = createTexture2D(960, 536, GL_RGBA16F, GL_RGBA, GL_FLOAT, nullptr);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glUniform1i(glGetUniformLocation(prog, "guide"), 6);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, guide, 0);
+        require(glCheckFramebufferStatus(GL_FRAMEBUFFER)==GL_FRAMEBUFFER_COMPLETE, "guide framebuffer");
+        glViewport(0, 0, 960, 536);
+        glUniform1i(glGetUniformLocation(prog, "mid"), 2);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target.tex, 0);
+        glBindTexture(GL_TEXTURE_2D, guide);
+        glUniform1i(glGetUniformLocation(prog, "mid"), 3);
+    }
     for (int eye = 0; eye < 2; ++eye) {
         glViewport(eye * eyeW, 0, eyeW, eyeH);
         glUniform1i(glGetUniformLocation(prog, "eye"), eye);
@@ -870,6 +909,7 @@ std::vector<uint8_t> renderMid(GLuint prog, int eyeW, int eyeH, GLuint A, GLuint
         glDrawArrays(GL_TRIANGLES, 0, 3);
     }
     glReadPixels(0, 0, outW, outH, GL_RGBA, GL_UNSIGNED_BYTE, raw.data());
+    glDeleteTextures(1, &guide);
     checkGl("renderMid readPixels");
 
     std::vector<uint8_t> flipped(raw.size());
@@ -880,7 +920,8 @@ std::vector<uint8_t> renderMid(GLuint prog, int eyeW, int eyeH, GLuint A, GLuint
     return flipped;
 }
 
-void testIntermediateJbuParity(const std::string& midFs) {
+void testIntermediateJbuParity(const std::string& midFs, const std::string& stereoFs) {
+    GLuint realProg = buildProgram(stereoFs);
     constexpr int kMovieW = 1920, kMovieH = 1080;
     constexpr int kDepthW = 518, kDepthH = 294;
     constexpr int kW = 1920, kH = 1080;
@@ -965,6 +1006,19 @@ void testIntermediateJbuParity(const std::string& midFs) {
         auto rgbOut = renderMid(jbuProg, kW, kH, texA, texB, dTexA, dTexB, fTex, rTex, c.offset);
         (void)bilinProg;
         require(!rgbOut.empty(), "Intermediate RGB output empty");
+        auto directReal = renderStereo(realProg, kW, kH, 2, texA, dTexA, c.offset);
+        auto cachedReal = renderStereo(realProg, kW, kH, 2, texA, dTexA, c.offset, 0.f, 0.f, 0.f, true);
+        double realError=0.;
+        for(size_t i=0;i<cachedReal.size();++i)realError+=std::abs(int(cachedReal[i])-int(directReal[i]));
+        realError/=cachedReal.size();
+        std::printf("[Real guide %s] mean RGBA error %.4f/255\n",c.name,realError);
+        require(realError<1.0,"Real guide differs from direct rendering");
+        auto cached = renderMid(jbuProg, kW, kH, texA, texB, dTexA, dTexB, fTex, rTex, c.offset, true);
+        double error = 0.0;
+        for (size_t i = 0; i < cached.size(); ++i) error += std::abs(int(cached[i])-int(rgbOut[i]));
+        error /= cached.size();
+        std::printf("[Shared guide %s] mean RGBA error %.4f/255\n", c.name, error);
+        require(error < 1.0, "Intermediate guide differs from direct rendering");
 
         const double jbuW = meanTransitionWidth20to80(disparityField(jbuAud, kW, kH), kW, kH, 0.5, 0.06, kW / 8);
         const double baseW = meanTransitionWidth20to80(disparityField(baseAud, kW, kH), kW, kH, 0.5, 0.06, kW / 8);
@@ -988,6 +1042,7 @@ void testIntermediateJbuParity(const std::string& midFs) {
         glDeleteTextures(1, &rTex);
     }
 
+    glDeleteProgram(realProg);
     glDeleteProgram(jbuProg);
     glDeleteProgram(bilinProg);
     glDeleteProgram(jbuAudit);
@@ -1222,12 +1277,16 @@ int main(int argc, char** argv) {
         require(!videoText.empty(), "Could not locate player/native/video.h");
         const std::string jbuFs = extractShader(videoText, "stereo2d");
         const std::string midFs = extractShader(videoText, "intermediate");
+        if (argc > 2 && std::string(argv[2]) == "--mid") {
+            testIntermediateJbuParity(midFs, jbuFs);
+            return 0;
+        }
         testHighResEdges(jbuFs);
         testRealisticDiagonalStress(jbuFs, midFs);
         testSilhouetteNoMicroWarp(jbuFs, midFs);
         test4kSource(jbuFs);
         testFlatNoiseStripes(jbuFs);
-        testIntermediateJbuParity(midFs);
+        testIntermediateJbuParity(midFs, jbuFs);
         testHeadParallax(jbuFs);
         testRgb10A2Source(jbuFs);
         std::printf("ALL STEREO JBU TESTS PASSED\n");

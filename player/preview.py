@@ -2,6 +2,7 @@
 import argparse
 import subprocess
 import sys
+from prepare import exe
 from build import ROOT, JAVA, BUILD, DESKTOP_LIBS, kotlin, cp, demo
 
 def compile_ui(force=False):
@@ -24,7 +25,7 @@ def launch(mode,force=False):
                         "-frames:v","1","-f","image2","-update","1","-y",frame],check=True)
     if mode in ("decode","ocean"):
         subprocess.run([sys.executable,ROOT/"desktop/prepare_vlc.py"],check=True)
-    subprocess.run([JAVA/"java.exe","-Dfile.encoding=UTF-8","-Dsun.stdout.encoding=UTF-8",
+    subprocess.run([JAVA/exe("java"),"-Dfile.encoding=UTF-8","-Dsun.stdout.encoding=UTF-8",
         "-Djava.awt.headless="+str(mode!="run").lower(),"-cp",cp(classes,*DESKTOP_LIBS),
         "dev.pilivr.zipplayer."+{"cinema":"CinemaGallery","test":"PortalTest","network":"NetworkTest","shots":"Gallery",
         "run":"Desktop","guest":"GuestGallery","decode":"DecoderTest","ocean":"DecoderTest"}[mode],

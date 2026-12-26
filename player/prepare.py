@@ -2,6 +2,9 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import hashlib
+import sys
+import platform
+import tempfile
 import subprocess
 import zipfile
 
@@ -9,6 +12,83 @@ ROOT = Path(__file__).resolve().parent
 TOOLS = ROOT / ".tools"
 MAVEN = "https://repo.maven.apache.org/maven2/"
 GOOGLE = "https://dl.google.com/android/repository/"
+
+
+MAC = sys.platform == "darwin"
+MAC_JAVA = TOOLS / "amazon-corretto-17.jdk/Contents/Home/bin"
+MAC_NDK = TOOLS / "android-ndk-r29/toolchains/llvm/prebuilt/darwin-x86_64/bin"
+MAC_QAIRT = TOOLS / "qairt/2.53.0.261127"
+
+def exe(name):
+    return name if MAC else name + ".exe"
+
+def download(name, url, checksum, *options):
+    target = TOOLS / name
+    pending = target.with_suffix(target.suffix + ".tmp")
+    source = target if target.is_file() else pending
+    if source == pending:
+        subprocess.run(["curl", "-fsSL", "--retry", "3", "--connect-timeout", "30",
+                        *options, url, "-o", pending], check=True)
+    with source.open("rb") as stream:
+        if sha256(stream) != checksum:
+            raise ValueError("Unexpected SHA-256 for " + name)
+    if source == pending:
+        pending.replace(target)
+    return target
+
+def prepare_mac():
+    if platform.machine() != "arm64":
+        raise RuntimeError("The bundled Mac JDK requires Apple Silicon")
+    # Native extraction preserves executable bits and NDK symlinks.
+    if not (MAC_JAVA / "javac").is_file():
+        jdk = download("java.tar.gz", "https://corretto.aws/downloads/resources/17.0.21.1.2/amazon-corretto-17.0.21.1.2-macosx-aarch64.tar.gz",
+                       "111f743800958e4b013f46a53c7f86dd43a0815a0ca8407a52ed699d2d855b60")
+        subprocess.run(["tar", "-xzf", jdk, "-C", TOOLS], check=True)
+    for name, dest, sentinel, checksum in [
+        ("build-tools_r35_macosx.zip", TOOLS/"bt", TOOLS/"bt/android-15/zipalign",
+         "530cdbd1ec315e1477624d7ed2f0f2962108d69f36eddba5894cef9ea2cedb48"),
+        ("android-ndk-r29-darwin.zip", TOOLS, MAC_NDK/"clang++",
+         "ce5e4b100ec5fe5be4eb3edcb2c02528824ff9cda3860f5304619be6c3da34d3"),
+    ]:
+        if not sentinel.is_file():
+            archive = download(name, GOOGLE+name, checksum)
+            subprocess.run(["unzip", "-qo", archive, "-d", dest], check=True)
+    prepare_qairt()
+
+def prepare_qairt():
+    # Pinned ranges of the 3 GB Community SDK: QNN headers, Android and DSP
+    # libraries, then the ZIP directory. Reassemble in a temporary sparse file.
+    url = ("https://softwarecenter.qualcomm.com/api/download/software/sdks/"
+           "Qualcomm_AI_Runtime_Community/All/2.53.0.261127/v2.53.0.261127.zip")
+    ranges = {
+        "373800754-374438400": "ec1e98262ffde4b1f80026a6c8095f0272da97a46053c911dd81825a9f044e25",
+        "460948779-462991200": "1aaec7290775ad7273539eb3ce8a29582dbcebb80b5f7bb752159564b3507c54",
+        "502679755-503054200": "5ab796acf02fb3b339f5b911c69a736da78509114691ad65d64f831e7a1775cc",
+        "515464340-517034800": "d5621cc48cd1de0bb6e87bcefb6a2c7327b0824f79e74191e076482610d127f3",
+        "1948482767-1948485400": "cf6e6fbdaaabf675d7de8bf96aac639d95cbaba87d902321f48cb86ffca77ea2",
+        "1964586933-1969155500": "50978c8919fa3edd5aad6ee3904e80483e33ed2d5904102ca1269c3d569d793b",
+        "3116799471-3122799470": "bbfd714e2e6ba5b9ed7d6e1bcd5ff79695c17d28857f6ddeea4fb43d5de49750",
+    }
+    with tempfile.TemporaryFile(dir=TOOLS) as archive:
+        for span, checksum in ranges.items():
+            part = download(span+".part", url, checksum, "-r", span)
+            archive.seek(int(span.split("-")[0]))
+            archive.write(part.read_bytes())
+        with zipfile.ZipFile(archive) as sdk:
+            prefix = MAC_QAIRT.relative_to(TOOLS).as_posix() + "/"
+            for info in sdk.infolist():
+                relative = info.filename.removeprefix(prefix)
+                if relative.startswith("include/QNN/") or relative in QNN_LIBS:
+                    sdk.extract(info, TOOLS)
+
+QNN_LIBS = (
+    "lib/aarch64-android/libQnnHtp.so",
+    "lib/aarch64-android/libQnnHtpV69Stub.so",
+    "lib/aarch64-android/libQnnHtpV69CalculatorStub.so",
+    "lib/aarch64-android/libQnnSystem.so",
+    "lib/hexagon-v69/unsigned/libQnnHtpV69Skel.so",
+    "lib/hexagon-v69/unsigned/libCalculator_skel.so",
+)
 
 ARCHIVES = [
     ("jdk", "jdk.zip", "https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21.1%2B2/OpenJDK17U-jdk_x64_windows_hotspot_17.0.21.1_2.zip",
@@ -37,6 +117,12 @@ MODULES = [
     ("com.vaadin.external.google:android-json:0.0.20131108.vaadin1", "dfb7bae2f404cfe0b72b4d23944698cb716b7665171812a0a4d0f5926c0fac79"),
 ]
 
+def sha256(stream):
+    digest = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        digest.update(chunk)
+    return digest.hexdigest()
+
 def module_path(dep):
     group, name, version = dep.split(":")
     return TOOLS / "kotlin" / f"{name}-{version}.jar"
@@ -49,10 +135,10 @@ def module(item):
     pending = target.with_suffix(".download")
     if not target.is_file():
         link = MAVEN + group.replace(".", "/") + f"/{name}/{version}/{target.name}"
-        subprocess.run(["curl.exe", "-fsSL", "--retry", "3", "--max-time", "240", link, "-o", pending], check=True)
+        subprocess.run(["curl", "-fsSL", "--retry", "3", "--max-time", "240", link, "-o", pending], check=True)
     source = target if target.is_file() else pending
     with source.open("rb") as f:
-        if hashlib.file_digest(f, "sha256").hexdigest() != checksum:
+        if sha256(f) != checksum:
             raise ValueError("unexpected Maven hash for " + dep)
     if source != target:
         pending.replace(target)
@@ -64,14 +150,14 @@ def fetch(item):
     target = TOOLS / name
     if not target.is_file():
         temp = TOOLS / (name + ".tmp")
-        subprocess.run(["curl.exe", "-fsSL", "--retry", "3", "--connect-timeout", "30", url, "-o", temp], check=True)
+        subprocess.run(["curl", "-fsSL", "--retry", "3", "--connect-timeout", "30", url, "-o", temp], check=True)
         digest = hashlib.sha256(temp.read_bytes()).hexdigest()
         if digest != sha:
             temp.unlink(missing_ok=True)
             raise ValueError("unexpected archive hash for " + name)
         temp.replace(target)
     with target.open("rb") as f:
-        if hashlib.file_digest(f, "sha256").hexdigest() != sha:
+        if sha256(f) != sha:
             raise ValueError("unexpected archive hash for " + name)
     with zipfile.ZipFile(target) as z:
         for info in z.infolist():
@@ -81,9 +167,26 @@ def fetch(item):
     if not (TOOLS / folder / sentinel).is_file():
         raise FileNotFoundError(sentinel)
 
+def import_demo(apk):
+    with zipfile.ZipFile(apk) as source:
+        data = source.read("assets/demo.mp4")
+    if hashlib.sha256(data).hexdigest() != "95783a59ef33d946c6e384c9a9e219e9c917cd78ae593da9d6ba652b8d3ca52e":
+        raise ValueError("Unexpected demo clip in " + str(apk))
+    dest = ROOT / "build/demo-clock.mp4"
+    dest.parent.mkdir(exist_ok=True)
+    dest.write_bytes(data)
+
 if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--demo-apk", type=Path, help="Reuse the verified demo from an existing PiliVR APK")
+    args = parser.parse_args()
+    if args.demo_apk:
+        import_demo(args.demo_apk)
     TOOLS.mkdir(exist_ok=True)
+    if MAC:
+        prepare_mac()
     with ThreadPoolExecutor(4) as pool:
-        list(pool.map(fetch, ARCHIVES))
+        list(pool.map(fetch, ARCHIVES[2:] if MAC else ARCHIVES))
         list(pool.map(module, MODULES))
     print("Player dependencies ready.")

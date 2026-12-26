@@ -5,7 +5,7 @@ This tool never installs an APK, changes a device setting or accepts a dialog.
 For all other cases run without the headset on. Keep USB connected until finished.
 """
 from argparse import ArgumentParser
-import hashlib
+from prepare import sha256
 import json
 import math
 import re
@@ -28,7 +28,7 @@ def asleep():
 
 def checked_apk(apk):
     need(adb("shell","getprop","ro.product.model")=="A9210","Expected one A9210 on USB")
-    with apk.open("rb") as f:sha=hashlib.file_digest(f,"sha256").hexdigest()
+    with apk.open("rb") as f:sha=sha256(f)
     device(sha)
     RUN.mkdir(exist_ok=True,parents=True)
 
@@ -46,28 +46,35 @@ def logs(since):
         lines.append(line)
     return "\n".join(lines)+"\n"
 
-def status():
+def status(package=PACKAGE):
     """No launching, frame capture, user identifiers or login response data."""
-    pid=adb("shell","pidof "+PACKAGE+" || true").split()
+    pid=adb("shell","pidof "+package+" || true").split()
     if not pid:
         print("Player not running")
         return
     need(len(pid)==1 and pid[0].isdigit(),"expected one player process")
-    raw=adb("logcat","-d","--pid="+pid[0],"-v","time","-s","PiliXR:I","PiliPlayer:I")
+    raw=adb("logcat","-d","--pid="+pid[0],"-v","time","-s","PiliXR:I","PiliPlayer:I","PxrMetric:I")
     auth=[]
     counters={}
     for row in raw.splitlines():
-        m=re.match(r"\S+ (\S+) I/Pili(?:XR|Player)\s*\(\s*\d+\): (.*)",row)
+        m=re.match(r"\S+ (\S+) I/(PiliXR|PiliPlayer|PxrMetric)\s*\(\s*\d+\): (.*)",row)
         if not m:continue
-        t,msg=m.groups()
+        t,tag,msg=m.groups()
+        if tag=="PxrMetric":
+            fields=msg.split(",")
+            if "Pkg="+package not in fields:continue
+            parts=[field for field in fields if re.fullmatch(
+                r"FPS=\d+/\d+|(?:FrmLate|VsyncDelay|LayerCnt)=\d+|(?:FrmGpu|FrmCpu|ATWGPU|MTP|FrmTime)=\d+(?:\.\d+)?ms",field)]
+            if parts:counters["METRIC"]=t+" METRIC "+" ".join(parts)
+            continue
         if re.fullmatch(r"AUTH stage=[A-Z_]{2,24} code=-?\d{1,10}",msg):
             auth.append(t+" "+msg)
             continue
-        if not msg.startswith(("VIDEO stream=","CADENCE stream=","LOCAL stream=","DELIVERY samples=","XR focused=","WINDOW film=",
+        if not msg.startswith(("VIDEO stream=","CADENCE stream=","DASH stream=","TRACK stream=","LOCAL stream=","DELIVERY samples=","XR focused=","WINDOW film=",
                                "DEPTH rendered=","HUD hidden","STATS stream=","IME inline","FOCUS ")):continue
         # Only print allowlisted counts, switches, durations and dimensions.
         keys=set("stream mode level frames skipped fps avg max infer inferred ncnn mot dispHostMs pts misses waits prefetched asyncDepth submitted replaced dropped failed reused flat expired warped maxAgeMs trackFps signalFps graphMs scale eye samples omitted latchToEndAvg p95 focused display newVideo HUD menu rate film resize width distance rendered view source paused lost shown played focus requested".split())
-        keys.update(("latchFps","outputFps","presentFps","software","decoderError","started","latched","video"))
+        keys.update(("qn","size","acceptedDepthFps","exact","latchFps","outputFps","presentFps","software","decoderError","started","latched","video"))
         parts=[s for s in msg.split() if s.split("=")[0] in keys and
                re.fullmatch(r"\w+=(?:true|false|[0-9.]+(?:x\d+)?)",s)]
         label=msg.split()[0]
@@ -84,7 +91,7 @@ def timing_summary(text,width):
     host_stages=("processMs","dispHostMs","captureMs","postMs","slotMs")
     htp_stages=("accelMs","npuMs","waitMs","hostRpcMs","dspRpcMs","vtcmMs","powerMs")
     shared=[]
-    stages={name:[] for name in (*host_stages,*htp_stages,"dispGpuMs","flowGpuMs","stereoGpuMs")}
+    stages={name:[] for name in (*host_stages,*htp_stages,"dispGpuMs","flowGpuMs","midGpuMs","stereoGpuMs")}
     lines=text.splitlines()
     for i,line in enumerate(lines):
         if "VIDEO stream=" in line:
@@ -107,7 +114,7 @@ def timing_summary(text,width):
                     # Negative fields mean the backend did not expose the event.
                     if name in fields:stages[name].append(float(fields[name]))
         if "GPU_TIMING " in line:
-            gpu=re.search(r"GPU_TIMING width=(\d+) stage=(disp|flow|stereo) gpuMs=([\d.]+)",line)
+            gpu=re.search(r"GPU_TIMING width=(\d+) stage=(disp|flow|mid|stereo) gpuMs=([\d.]+)",line)
             if gpu and int(gpu[1])==width:
                 stages[gpu[2]+"GpuMs"].append(float(gpu[3]))
         if "PIPE_TIMING " in line:
@@ -131,14 +138,14 @@ def timing_summary(text,width):
         raise ValueError("Expected one inference per frame with interpolation off")
     if all(row.get("asyncDepth")=="1" for row in stable):
         result["depth"]={key:sum(int(row[key]) for row in stable)
-                         for key in ("submitted","replaced","dropped","inferred","failed","reused","expired","flat","warped")
+                         for key in ("submitted","replaced","dropped","inferred","failed","reused","expired","flat","warped","exact")
                          if all(key in row for row in stable)}
         result["depth"]["maxAgeMs"]=max(float(row.get("maxAgeMs",0)) for row in stable)
     result["window_fps"]=[float(row["fps"]) for row in stable]
     result["skipped"]=sum(int(row["skipped"]) for row in stable)
     for name in ("misses","waits","prefetched"):
         if all(name in row for row in stable):result[name]=sum(int(row[name]) for row in stable)
-    for name in ("trackFps","signalFps"):
+    for name in ("trackFps","signalFps","acceptedDepthFps"):
         if all(name in row for row in stable):result[name]=[float(row[name]) for row in stable]
     return result
 
@@ -191,6 +198,7 @@ def main():
     parser=ArgumentParser(description=__doc__)
     group=parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--status",action="store_true",help="read current anonymized player counters once")
+    parser.add_argument("--side-by-side",action="store_true",help="read --status from the independent Mac package")
     group.add_argument("--case",choices=PLANS)
     group.add_argument("--e4-trial",choices=["raw","shared",*E4_TILE_HASHES],
                        help="Check the matching installed --test APK and run the fixed demo without UI gestures")
@@ -202,8 +210,10 @@ def main():
                         help="Check installed DA2-<variant>-stageB.apk and disable interpolation during the test")
     args=parser.parse_args()
     if args.status:
-        status()
+        status(PACKAGE+".mac" if args.side_by_side else PACKAGE)
         return
+    if args.side_by_side:
+        parser.error("--side-by-side is available with --status")
     production=args.case=="installed"
     if args.variant and (production or args.e4_trial):
         parser.error("--variant cannot be combined with installed or --e4-trial")
