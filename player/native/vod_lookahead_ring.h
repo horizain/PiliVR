@@ -1,7 +1,7 @@
 #pragma once
 
+#include "caption.h"
 #include <algorithm>
-#include <cmath>
 #include <cstdint>
 #include <vector>
 
@@ -22,6 +22,15 @@ struct VodRingSlot {
     std::vector<float> smoothDepth;
 };
 
+struct CaptureRenderTarget {
+    bool emitReady=true;
+    unsigned rgbTex=0;
+    int64_t ptsNs=0;
+    float convState=0.14f;
+    float sceneScale=1.f;
+    CaptionBox capBox{};
+};
+
 struct VodEmitDecision {
     bool emitReady = false;
     int renderSlot = -1;
@@ -35,6 +44,7 @@ class VodLookaheadRing {
 public:
     static constexpr int kCapacity = 5;
     static constexpr int kMaxK = 3;
+    static constexpr int64_t kBudgetNs = 150000000;
 
     void configure(int targetK, bool isLive) {
         const int effectiveTarget = isLive ? 0 : std::clamp(targetK, 0, kMaxK);
@@ -71,6 +81,23 @@ public:
             return out;
         }
 
+        // The renderer can be woken by a redraw without a new SurfaceTexture.
+        // Only advance the future window for a distinct source frame.
+        int64_t period = 0;
+        if (targetK_ && emittedFirst_) {
+            const int latest = pending_.empty() ? lastEmittedSlot_ : pending_.back();
+            const int64_t previous = slots_[latest].ptsNs;
+            if (ptsNs == previous) return out;
+            if (ptsNs < previous) {
+                pending_.clear();
+                emittedFirst_ = warmedUp_ = false;
+                sceneCut = true;
+                hasFlow = false;
+            } else {
+                period = ptsNs - previous;
+            }
+        }
+
         auto& s = slots_[slotIdx];
         s.occupied = true;
         s.ptsNs = ptsNs;
@@ -98,19 +125,27 @@ public:
         }
 
         pending_.push_back(slotIdx);
-        if (static_cast<int>(pending_.size()) < targetK_ + 1) {
-            return out;
+        // Do not compensate a long queue by clamping just the reported delay.
+        // Expire old frames on stalls, and shorten the window at low rates.
+        while (pending_.size() > 1 && ptsNs - slots_[pending_.front()].ptsNs > kBudgetNs) {
+            pending_.erase(pending_.begin());
+            auto& next = slots_[pending_.front()];
+            next.sceneCut = true;
+            next.hasFlow = false;
         }
-
+        // When cadence speeds up, holding the last output to grow K must
+        // also fit the budget. Otherwise render the next queued frame now.
+        if (pendingCount() <= framesWithinBudget(period) &&
+            (!warmedUp_ || ptsNs - slots_[lastEmittedSlot_].ptsNs <= kBudgetNs)) return out;
         warmedUp_ = true;
-        return popAndCollect(true);
+        return popAndCollect();
     }
 
     VodEmitDecision flushNext() {
         if (pending_.empty()) {
             return VodEmitDecision{};
         }
-        VodEmitDecision out = popAndCollect(targetK_ > 0);
+        VodEmitDecision out = popAndCollect();
         if (pending_.empty()) {
             emittedFirst_ = false;
             warmedUp_ = false;
@@ -119,13 +154,23 @@ public:
     }
 
     int expectedDelayMs(int64_t sourcePeriodNs) const {
-        if (targetK_ == 0) {
-            return 0;
+        const int64_t period = sourcePeriodNs >= 8000000 ? sourcePeriodNs : 33333333;
+        return roundedMs(framesWithinBudget(period) * period);
+    }
+
+    // Only a successful delayed GPU dispatch may replace the current RGB/PTS.
+    // The CPU fallback uses the current frame's guide, depth and overlay.
+    bool finishRender(int slotIdx, bool gpuOk, CaptureRenderTarget* target = nullptr) {
+        if (!gpuOk || slotIdx < 0 || slotIdx != lastEmittedSlot_) {
+            reset();
+            return false;
         }
-        const double periodMs = (sourcePeriodNs >= 8000000LL && sourcePeriodNs <= 100000000LL)
-            ? static_cast<double>(sourcePeriodNs) * 1e-6
-            : 33.333;
-        return std::clamp(static_cast<int>(std::lround(static_cast<double>(targetK_) * periodMs)), 0, 150);
+        if (target) {
+            const auto& s = slots_[slotIdx];
+            *target = {true, s.rgbTex, s.ptsNs, s.convState, s.sceneScale,
+                       CaptionBox{s.capL, s.capT, s.capR, s.capB}};
+        }
+        return true;
     }
 
     VodRingSlot& slot(int idx) { return slots_[idx]; }
@@ -134,9 +179,17 @@ public:
     int pendingCount() const { return static_cast<int>(pending_.size()); }
     bool isActive() const { return targetK_ > 0; }
     bool isWarmedUp() const { return warmedUp_; }
-    int activeDelayMs(int64_t sourcePeriodNs) const { return (targetK_ > 0 && warmedUp_) ? expectedDelayMs(sourcePeriodNs) : 0; }
+    int activeDelayMs() const {
+        if (!warmedUp_ || pending_.empty()) return 0;
+        return roundedMs(slots_[pending_.back()].ptsNs - slots_[lastEmittedSlot_].ptsNs);
+    }
 
 private:
+    int framesWithinBudget(int64_t period) const {
+        return period > 0 ? int(std::min<int64_t>(targetK_, kBudgetNs / period)) : targetK_;
+    }
+    static int roundedMs(int64_t ns) { return int((ns + 500000) / 1000000); }
+
     bool isProtected(int idx) const {
         if (idx == lastEmittedSlot_) {
             return true;
@@ -149,13 +202,13 @@ private:
         return false;
     }
 
-    VodEmitDecision popAndCollect(bool activeLatency) {
+    VodEmitDecision popAndCollect() {
         VodEmitDecision out;
         out.emitReady = true;
         out.renderSlot = pending_.front();
         pending_.erase(pending_.begin());
         lastEmittedSlot_ = out.renderSlot;
-        out.effectiveK = activeLatency ? targetK_ : 0;
+        out.effectiveK = pendingCount();
 
         const int avail = std::min(targetK_, static_cast<int>(pending_.size()));
         for (int j = 0; j < avail; ++j) {

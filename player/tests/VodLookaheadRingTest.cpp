@@ -291,10 +291,10 @@ void testExpectedDelayMs() {
     check(ring.expectedDelayMs(16666667LL) == 50, "60fps K=3 -> 50ms");
     check(ring.expectedDelayMs(0) == 100, "unknown period (0) falls back to 33.333ms -> 100ms");
     check(ring.expectedDelayMs(-1) == 100, "negative period falls back -> 100ms");
-    check(ring.expectedDelayMs(200000000LL) == 100, "out-of-range period falls back -> 100ms");
+    check(ring.expectedDelayMs(200000000LL) == 0, "200ms skips lookahead");
     check(ring.expectedDelayMs(7999999LL) == 100, "just below 8ms bound falls back -> 100ms");
     check(ring.expectedDelayMs(8000000LL) == 24, "8ms boundary accepted (3*8=24ms)");
-    check(ring.expectedDelayMs(100000000LL) == 150, "100ms boundary accepted and clamped to 150ms");
+    check(ring.expectedDelayMs(100000000LL) == 100, "100ms period uses one frame");
 
     ring.configure(2, false);
     check(ring.expectedDelayMs(33333333LL) == 67, "K=2 at 30fps rounds to 67ms");
@@ -302,18 +302,104 @@ void testExpectedDelayMs() {
     check(ring.expectedDelayMs(33333333LL) == 0, "K=0 expectedDelayMs is 0");
 }
 
+void testDuplicateAndBudget() {
+    constexpr int64_t ms = 1000000;
+    for (int period : {16, 40, 50, 60, 80, 100, 160}) {
+        VodLookaheadRing ring;
+        ring.configure(3, false);
+        const int k = std::min(3, 150 / period);
+        for (int i=0; i<12; ++i) {
+            const int64_t pts = (i+1)*period*ms;
+            VodEmitDecision d;
+            pushFrame(ring, pts, false, d);
+            check(d.emitReady == (i == 0 || i > k), "warmup respects time budget");
+            if (d.emitReady) {
+                const auto lag = pts - ring.slot(d.renderSlot).ptsNs;
+                check(lag == (i == 0 ? 0 : k*period*ms), "steady delay follows adaptive K");
+                check(lag <= 150*ms && ring.activeDelayMs() == lag/ms, "actual PTS and audio delay match");
+                check(d.effectiveK == (i == 0 ? 0 : k), "effective K reflects available slots");
+            }
+            const int pending = ring.pendingCount(), delay = ring.activeDelayMs();
+            pushFrame(ring, pts, true, d);
+            check(!d.emitReady && ring.pendingCount()==pending && ring.activeDelayMs()==delay,
+                  "UI redraw must not enqueue, emit, or change latency");
+        }
+    }
+}
+
+void testVariablePtsAndGpuFailure() {
+    VodLookaheadRing ring;
+    ring.configure(3, false);
+    VodEmitDecision d;
+    int64_t last = -1;
+    for (int t : {10, 50, 84, 125, 161, 242, 327, 497, 540, 580, 620, 660}) {
+        const int64_t pts = t * 1000000LL;
+        pushFrame(ring, pts, false, d);
+        if (!d.emitReady) continue;
+        auto& frame = ring.slot(d.renderSlot);
+        frame.rgbTex = 42;
+        frame.capL = 11;
+        frame.sceneScale = 0.75f;
+        pilivr::CaptureRenderTarget target{};
+        check(ring.finishRender(d.renderSlot, true, &target) && target.ptsNs > last,
+              "irregular playback stays monotonic");
+        check(target.ptsNs == frame.ptsNs && target.rgbTex == 42 &&
+              target.sceneScale == 0.75f && target.capBox.left == 11,
+              "GPU success selects RGB and metadata from the delayed frame");
+        last = target.ptsNs;
+        check(pts-last <= 150000000 && ring.activeDelayMs() == (pts-last)/1000000,
+              "irregular cadence uses real delay, including gap and recovery");
+    }
+    pushFrame(ring, 700000000, false, d);
+    check(d.emitReady && ring.slot(d.renderSlot).ptsNs < 700000000, "delayed render before failure");
+    pilivr::CaptureRenderTarget current{true, 99, 700000000, 0.5f, 0.25f, {1, 2, 3, 4}};
+    check(!ring.finishRender(d.renderSlot, false, &current) && ring.pendingCount()==0 && ring.activeDelayMs()==0,
+          "GPU failure discards delayed frames and clears latency");
+    check(current.emitReady && current.rgbTex==99 && current.ptsNs==700000000 &&
+          current.convState==0.5f && current.sceneScale==0.25f &&
+          current.capBox.left==1 && current.capBox.top==2 && current.capBox.right==3 && current.capBox.bottom==4,
+          "CPU depth keeps current RGB, PTS, scene parameters and caption box");
+    pushFrame(ring, 740000000, false, d);
+    check(d.emitReady && ring.slot(d.renderSlot).ptsNs == 740000000, "recovery starts from current frame");
+    ring.reset();
+    pushFrame(ring, 740000000, false, d);
+    check(d.emitReady, "reset allows repeated PTS on seek");
+}
+
+void testJitterAndStalls() {
+    VodLookaheadRing ring;
+    ring.configure(3, false);
+    const int ms[] = {39, 41, 42, 37, 75, 76, 80, 40, 24, 43, 33, 317, 30, 120, 47, 52};
+    int64_t pts = 0, displayed = 0;
+    for (int i=0; i<512; ++i) {
+        pts += int64_t(ms[i%16])*1000000;
+        VodEmitDecision d;
+        pushFrame(ring, pts, false, d);
+        if (d.emitReady) {
+            const auto& s = ring.slot(d.renderSlot);
+            check(s.ptsNs > displayed, "no duplicate or backwards output");
+            if (i%16==11) check(s.sceneCut && !s.hasFlow, "stall invalidates stale motion");
+            displayed = s.ptsNs;
+        }
+        if (ring.isWarmedUp()) {
+            check(pts-displayed <= VodLookaheadRing::kBudgetNs, "budget during cadence changes");
+            check(ring.activeDelayMs() == (pts-displayed)/1000000, "PTS tracks held and emitted frames");
+        }
+    }
+}
+
 void testFlushThenResume() {
     VodLookaheadRing ring;
     ring.configure(3, false);
-    check(ring.activeDelayMs(kFramePeriodNs) == 0 && !ring.isWarmedUp(),
+    check(ring.activeDelayMs() == 0 && !ring.isWarmedUp(),
           "initial activeDelayMs is 0 before warm-up");
 
     VodEmitDecision d;
     for (int64_t f = 0; f <= 4; ++f) {
-        pushFrame(ring, f, false, d);
+        pushFrame(ring, f*kFramePeriodNs, false, d);
     }
     check(ring.isWarmedUp(), "steady state reached before flush");
-    check(ring.activeDelayMs(kFramePeriodNs) > 0 && ring.activeDelayMs(kFramePeriodNs) == 100,
+    check(ring.activeDelayMs() > 0 && ring.activeDelayMs() == 100,
           "activeDelayMs > 0 at steady state");
     check(d.emitReady && d.effectiveK == 3 && d.futureCount == 3,
           "steady state decision before flush");
@@ -326,25 +412,25 @@ void testFlushThenResume() {
     }
     check(ring.pendingCount() == 0, "ring empty after 3rd flush");
     check(!ring.isWarmedUp(), "isWarmedUp false after draining flush");
-    check(ring.activeDelayMs(kFramePeriodNs) == 0, "activeDelayMs drops to 0 once drained");
+    check(ring.activeDelayMs() == 0, "activeDelayMs drops to 0 once drained");
 
-    const int64_t base = 100;
+    const int64_t base = 100*kFramePeriodNs;
     pushFrame(ring, base, false, d);
     check(d.emitReady && d.effectiveK == 0 && d.futureCount == 0,
           "very first resumed frame emits immediately with effectiveK=0");
-    check(ring.activeDelayMs(kFramePeriodNs) == 0, "resumed frame 0 activeDelayMs is 0");
+    check(ring.activeDelayMs() == 0, "resumed frame 0 activeDelayMs is 0");
 
-    for (int64_t f = base + 1; f <= base + 3; ++f) {
-        pushFrame(ring, f, false, d);
+    for (int64_t f = 1; f <= 3; ++f) {
+        pushFrame(ring, base + f*kFramePeriodNs, false, d);
         check(!d.emitReady && d.renderSlot == -1, "resumed frames 1..3 buffer cleanly");
-        check(ring.pendingCount() == static_cast<int>(f - base), "resumed pendingCount grows");
-        check(ring.activeDelayMs(kFramePeriodNs) == 0, "activeDelayMs stays 0 during re-warm-up");
+        check(ring.pendingCount() == static_cast<int>(f), "resumed pendingCount grows");
+        check(ring.activeDelayMs() == 0, "activeDelayMs stays 0 during re-warm-up");
     }
 
-    pushFrame(ring, base + 4, false, d);
+    pushFrame(ring, base + 4*kFramePeriodNs, false, d);
     check(d.emitReady && d.effectiveK == 3 && d.futureCount == 3,
           "resumed frame 4 resumes steady-state effectiveK=3 futureCount=3");
-    check(ring.isWarmedUp() && ring.activeDelayMs(kFramePeriodNs) > 0,
+    check(ring.isWarmedUp() && ring.activeDelayMs() > 0,
           "resumed steady-state isWarmedUp and activeDelayMs > 0");
 
     for (int i = 0; i < VodLookaheadRing::kCapacity; ++i) {
@@ -363,7 +449,7 @@ void testFlushThenResume() {
               "reset clears caption box fields");
         check(s.rgbTex == static_cast<unsigned>(700 + i), "reset preserves rgbTex handle");
     }
-    check(ring.activeDelayMs(kFramePeriodNs) == 0 && !ring.isWarmedUp(), "reset clears warm-up");
+    check(ring.activeDelayMs() == 0 && !ring.isWarmedUp(), "reset clears warm-up");
 }
 
 }  // namespace
@@ -377,6 +463,9 @@ int main() {
     testFlushThenResume();
     testResetPreservesTextures();
     testExpectedDelayMs();
+    testDuplicateAndBudget();
+    testVariablePtsAndGpuFailure();
+    testJitterAndStalls();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) FAILED\n";

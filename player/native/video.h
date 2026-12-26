@@ -1741,15 +1741,8 @@ void main(){
         }
         return bad*100>=total*45;
     }
-    struct CaptureRenderTarget {
-        bool emitReady=true;
-        GLuint rgbTex=0;
-        int64_t ptsNs=0;
-        float convState=0.14f;
-        float sceneScale=1.f;
-        CaptionBox capBox{};
-    };
-    bool pollCapture(float aspect,float shift,bool interpolation,int64_t sourcePeriodNs,
+    using CaptureRenderTarget = pilivr::CaptureRenderTarget;
+    bool pollCapture(float aspect,float shift,bool interpolation,
                      double& aiMs,double& ncnnMs,double& motionMs,double& dispHostMs,bool& cut,
                      CaptureRenderTarget& target){
         if(!pending.valid||!pending.zip)return false;
@@ -1845,7 +1838,7 @@ void main(){
             computeLdiColorSize(rgbW, rgbH, zip.w, zip.h, ldiCW, ldiCH);
             zip.ensureLdiTextures(ldiCW, ldiCH);
         }
-        const bool vodEligible = ldiReq && !app.isLiveStream.load() && !interpolation && !pending.pausedOrPreview &&
+        const bool vodEligible = ldiReq && pending.timestamp > 0 && !app.isLiveStream.load() && !interpolation && !pending.pausedOrPreview &&
             !vodOomDisabled && (int64_t(rgbW) * int64_t(rgbH) <= kVodRingMaxSourcePixels);
         const bool useVodRing = vodEligible && (app.playing.load() || vodRing.pendingCount() > 0);
         bool gpuOk = false;
@@ -1897,7 +1890,7 @@ void main(){
                                                                 zip.w, zip.h, effectiveShift, aspect, preset);
                 const bool slotCut = cut || !preOk;
                 const auto dec = vodRing.commitPush(wIdx, pending.timestamp, slotCut, slotHasFlow && preOk);
-                app.ldiLookaheadDelayMs = vodRing.activeDelayMs(sourcePeriodNs);
+                app.ldiLookaheadDelayMs = vodRing.activeDelayMs();
                 if (!dec.emitReady) {
                     target.emitReady = false;
                     zip.ldiReady = false;
@@ -1923,7 +1916,7 @@ void main(){
                 }
                 const float rShift = shift * rs.sceneScale;
                 const bool rGpuTemp = gpuTemporal && rShift > 0.f && vodTempParams[dec.renderSlot].enabled;
-                if (!rGpuTemp || !lastWasVodLdi) disparityGpu.resetTemporal();
+                if (!rGpuTemp || !lastWasVodLdi || rs.sceneCut) disparityGpu.resetTemporal();
                 const bool rsFlowOk = rs.hasFlow && !rs.sceneCut;
                 gpuOk = disparityGpu.run(rs.smoothDepth.data(), rs.smallTex, zip.depth, rs.w, rs.h, rShift, aspect,
                                          rGpuTemp ? &vodTempParams[dec.renderSlot] : nullptr,
@@ -1931,10 +1924,14 @@ void main(){
                                          true, preset, true, rs.hasOverlayMask ? rs.overlayMaskTex : 0,
                                          zip.ldiBgTex, zip.ldiFgTex, &la,
                                          rs.halfRgbTex ? rs.halfRgbTex : rs.rgbTex, zip.ldiColorW, zip.ldiColorH);
-                lastWasVodLdi = true;
+                lastWasVodLdi = gpuOk;
                 zip.ldiReady = gpuOk && disparityGpu.lastRunHadLdi;
-                target = {true, rs.rgbTex, rs.ptsNs, rs.convState, rs.sceneScale,
-                          CaptionBox{rs.capL, rs.capT, rs.capR, rs.capB}};
+                if (!vodRing.finishRender(dec.renderSlot, gpuOk, &target)) {
+                    // target still describes the same current frame as zip.smooth/rgba.
+                    app.ldiLookaheadDelayMs = 0;
+                    disparityGpu.resetTemporal();
+                    cut = true;
+                }
             } else {
                 vodRing.reset();
                 disparityGpu.resetTemporal();
@@ -2416,6 +2413,11 @@ void main(){
             int inspect=app.inspection;
             bool inspectionChanged=lastInspect!=inspect;
             lastInspect=inspect;
+            // A theater redraw is not a decoder signal. Keep the existing frame,
+            // recurrent state and motion history until the next distinct PTS.
+            if(changed && !signalFresh && !reset && app.playing.load() &&
+               vodRing.isActive() && (lastWasVodLdi || vodRing.pendingCount()>0))
+                changed=false;
             if((changed||reset) && z518 && z518->qnn)z518->qnn->resetState();
             if(reset||inspectionChanged){
                 htp={};htpIo=0;
@@ -2492,7 +2494,7 @@ void main(){
                 CaptureRenderTarget renderTarget{};
                 const float aspect=app.aspect.load();
                 const float shift=fovSafeShift(strength,baseline,1.f,spaceDepth);
-                if(!pollCapture(aspect,shift,interpolation,sourcePeriod,aiMs,ncnnMs,motionMs,dispHostMs,cut,renderTarget)){
+                if(!pollCapture(aspect,shift,interpolation,aiMs,ncnnMs,motionMs,dispHostMs,cut,renderTarget)){
                     if(pending.valid)++pboWaits;
                     else ++pboMiss;
                     continue;
@@ -2673,7 +2675,7 @@ void main(){
                     }
                     const float rShift=fShift*rs.sceneScale;
                     const bool rGpuTemp=rShift>0.f && disparityGpu.hasImgStore && vodTempParams[dec.renderSlot].enabled;
-                    if(!rGpuTemp) disparityGpu.resetTemporal();
+                    if(!rGpuTemp || rs.sceneCut) disparityGpu.resetTemporal();
                     const bool rsFlowOk=rs.hasFlow && !rs.sceneCut;
                     const bool okFlush=disparityGpu.run(
                         rs.smoothDepth.data(),rs.smallTex,fzip.depth,rs.w,rs.h,rShift,fAspect,
@@ -2683,7 +2685,11 @@ void main(){
                         fzip.ldiBgTex,fzip.ldiFgTex,&la,
                         rs.halfRgbTex ? rs.halfRgbTex : rs.rgbTex, fzip.ldiColorW, fzip.ldiColorH);
                     fzip.ldiReady=okFlush && disparityGpu.lastRunHadLdi;
-                    if(!okFlush) break;
+                    if(!vodRing.finishRender(dec.renderSlot,okFlush)){
+                        lastWasVodLdi=false;
+                        disparityGpu.resetTemporal();
+                        break;
+                    }
                     int fSlot=reserveFrame();
                     if(fSlot<0) break;
                     auto& frame=app.frames[fSlot];

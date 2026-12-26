@@ -377,16 +377,18 @@ extern "C" JNIEXPORT jint JNICALL Java_dev_pilivr_zipplayer_MainActivity_lookahe
 }
 JNI_FN(theaterLayout)(JNIEnv* env,jobject self,jboolean dualPane,jboolean playlistOpen,jboolean settingsOpen,jboolean dockOpen,jboolean coverFit){
     if(auto app=get(env,self)){
+        bool fitChanged;
         {
             std::lock_guard lock(app->uiMutex);
             app->playlistVisible=playlistOpen;
             app->settingsVisible=settingsOpen;
             app->dockVisible=dockOpen;
-            app->coverFit=coverFit;
+            fitChanged = app->coverFit.exchange(coverFit != 0) != (coverFit != 0);
             if(isTheaterKind(app->panel))app->panel=dualPane?THEATER_DUAL:THEATER_SINGLE;
             if(dualPane||playlistOpen||settingsOpen||dockOpen)app->menuActive=false;
         }
-        app->refresh();
+        // Only the crop affects the movie texture. Panels have their own XR updates.
+        if(fitChanged) app->refresh();
     }
 }
 static bool readPanelBitmap(JNIEnv* env,jobject bitmap,jintArray targets,const char* tag,
