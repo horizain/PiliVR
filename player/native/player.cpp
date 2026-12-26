@@ -424,6 +424,8 @@ static bool readPanelBitmap(JNIEnv* env,jobject bitmap,jintArray targets,const c
     AndroidBitmap_unlockPixels(env,bitmap);
     return ok;
 }
+// The XR thread uploads these UI textures on version changes. Neither
+// panel changes movie pixels, so neither should advance the video revision.
 JNI_FN(playlistPanel)(JNIEnv* env,jobject self,jobject bitmap,jintArray targets){
     auto app=get(env,self);if(!app||!bitmap)return;
     AndroidBitmapInfo info{};
@@ -437,7 +439,6 @@ JNI_FN(playlistPanel)(JNIEnv* env,jobject self,jobject bitmap,jintArray targets)
         app->playlistTargets=std::move(parsed);
         app->playlistVersion++;
     }
-    app->refresh();
 }
 JNI_FN(settingsPanel)(JNIEnv* env,jobject self,jobject bitmap,jintArray targets){
     auto app=get(env,self);if(!app||!bitmap)return;
@@ -452,5 +453,4 @@ JNI_FN(settingsPanel)(JNIEnv* env,jobject self,jobject bitmap,jintArray targets)
         app->settingsTargets=std::move(parsed);
         app->settingsVersion++;
     }
-    app->refresh();
 }

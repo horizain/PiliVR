@@ -1984,9 +1984,14 @@ void main(){
                 cpuDepthRgba[i*4+2]=0.f;
                 cpuDepthRgba[i*4+3]=1.f;
             }
-            glActiveTexture(GL_TEXTURE0);
-            glBindTexture(GL_TEXTURE_2D,zip.depth);
-            glTexSubImage2D(GL_TEXTURE_2D,0,0,0,zip.w,zip.h,GL_RGBA,GL_FLOAT,cpuDepthRgba.data());
+            if(!disparityGpu.uploadFallbackDepth(zip.depth,zip.w,zip.h,cpuDepthRgba.data())){
+                // The frame was consumed, but neither depth path produced a valid anchor.
+                LOGE("Depth fallback upload failed, withholding frame");
+                disparityGpu.resetTemporal();
+                zip.stabilizer.reset();
+                zip.history=false;
+                target.emitReady=false;
+            }
         }
         dispHostMs=millis(tDisp);
         aiMs=millis(t);
@@ -2418,7 +2423,9 @@ void main(){
             if(changed && !signalFresh && !reset && app.playing.load() &&
                vodRing.isActive() && (lastWasVodLdi || vodRing.pendingCount()>0))
                 changed=false;
-            if((changed||reset) && z518 && z518->qnn)z518->qnn->resetState();
+            // A redraw and a real decoder frame can arrive in the same wakeup.
+            // Only a change that invalidates video history should reset the model.
+            if(reset && z518 && z518->qnn)z518->qnn->resetState();
             if(reset||inspectionChanged){
                 htp={};htpIo=0;
                 htpNpu=htpWait=htpRpc=htpVtcm=htpP95=-1.f;
@@ -2699,7 +2706,7 @@ void main(){
                     if(!publish(frame,fSlot,stream,mode,strength,rs.ptsNs,count,Clock::now())) break;
                     frames++; fpsOutCnt++;
                 }
-                if(vodRing.pendingCount()==0) app.ldiLookaheadDelayMs=0;
+                app.ldiLookaheadDelayMs=vodRing.activeDelayMs();
                 continue;
             }
 

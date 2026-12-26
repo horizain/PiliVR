@@ -116,6 +116,8 @@ public:
         }
 
         if (!emittedFirst_) {
+            growthLimit_ = reliableK_ = targetK_;
+            fasterForNs_ = 0;
             out.emitReady = true;
             out.renderSlot = slotIdx;
             out.effectiveK = 0;
@@ -133,10 +135,10 @@ public:
             next.sceneCut = true;
             next.hasFlow = false;
         }
-        // When cadence speeds up, holding the last output to grow K must
-        // also fit the budget. Otherwise render the next queued frame now.
-        if (pendingCount() <= framesWithinBudget(period) &&
-            (!warmedUp_ || ptsNs - slots_[lastEmittedSlot_].ptsNs <= kBudgetNs)) return out;
+        // Never hold the displayed frame past its deadline, even on startup.
+        const int limit = updateGrowthLimit(period);
+        if (pendingCount() <= limit &&
+            ptsNs - slots_[lastEmittedSlot_].ptsNs <= kBudgetNs) return out;
         warmedUp_ = true;
         return popAndCollect();
     }
@@ -180,11 +182,43 @@ public:
     bool isActive() const { return targetK_ > 0; }
     bool isWarmedUp() const { return warmedUp_; }
     int activeDelayMs() const {
-        if (!warmedUp_ || pending_.empty()) return 0;
+        if (pending_.empty()) return 0;
         return roundedMs(slots_[pending_.back()].ptsNs - slots_[lastEmittedSlot_].ptsNs);
     }
 
 private:
+    // Shrink on the first slow sample but require sustained headroom before
+    // holding another frame. Otherwise jitter around 150/K alternately grows
+    // the queue and expires its head. Existing frames stay until their deadline.
+    int updateGrowthLimit(int64_t period) {
+        if (period <= 0) return growthLimit_;
+        int affordable = framesWithinBudget(period);
+        if (affordable == 0) {
+            growthLimit_ = 1;
+            reliableK_ = targetK_;
+            fasterForNs_ = 0;
+            return 0;
+        }
+        // A slow tick shows which queue depths are at risk on this stream.
+        // Before growing past that limit, allow a double tick for each
+        // additional slot: 1 + 2*(K-1) source periods must fit the budget.
+        reliableK_ = std::min(reliableK_, affordable);
+        const int withReserve = int((kBudgetNs / period + 1) / 2);
+        if (!warmedUp_) growthLimit_ = std::min(growthLimit_, withReserve);
+        affordable = std::min(affordable, std::max(reliableK_, withReserve));
+        if (affordable <= growthLimit_) {
+            growthLimit_ = affordable;
+            fasterForNs_ = 0;
+        } else {
+            fasterForNs_ += period;
+            if (fasterForNs_ >= 3 * kBudgetNs) {
+                ++growthLimit_;
+                fasterForNs_ = 0;
+            }
+        }
+        return growthLimit_;
+    }
+
     int framesWithinBudget(int64_t period) const {
         return period > 0 ? int(std::min<int64_t>(targetK_, kBudgetNs / period)) : targetK_;
     }
@@ -225,6 +259,9 @@ private:
     VodRingSlot slots_[kCapacity];
     std::vector<int> pending_;
     int targetK_ = 0;
+    int growthLimit_ = 0;
+    int reliableK_ = 0;
+    int64_t fasterForNs_ = 0;
     int lastEmittedSlot_ = -1;
     bool emittedFirst_ = false;
     bool warmedUp_ = false;

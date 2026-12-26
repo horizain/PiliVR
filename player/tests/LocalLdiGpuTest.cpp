@@ -3,6 +3,7 @@
 // video.h stereo2d Fragment Shader).
 #include "../native/disparity_gpu.h"
 #include "../native/overlay_mask.h"
+#include "../native/vod_lookahead_ring.h"
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -2178,6 +2179,63 @@ int main(int argc, char** argv) {
         glDeleteTextures(1, &movieP);
     }
 
+    // [17] A GL error in the delayed dispatch must not publish stale RGB or history.
+    {
+        std::vector<float> depth(size_t(DW)*DH, 0.42f);
+        LdiLookaheadInputs la{};
+        auto dispatch = [&](GLuint output) {
+            return gpu.run(depth.data(), guideTex, output, DW, DH, shift, 16.f/9.f,
+                           nullptr, 0, 0, true, DisparityPreset::standard(), true,
+                           0, bgTex, fgTex, &la, movieTex, MW, MH);
+        };
+        require(dispatch(depthLdiTex) && gpu.lastRunHadLdi, "LDI before injected GL failure");
+        const auto serial = gpu.ldiSerial;
+        pilivr::VodLookaheadRing ring;
+        ring.configure(3, false);
+        pilivr::VodEmitDecision decision;
+        for (int i=1; i<=5; ++i) {
+            const int slot = ring.acquireWriteSlot();
+            ring.slot(slot).rgbTex = 100+i;
+            decision = ring.commitPush(slot, i*40000000LL, false, true);
+        }
+        require(decision.emitReady && ring.activeDelayMs()>0, "pending delayed target");
+        pilivr::CaptureRenderTarget current{true, 105, 200000000, .5f, .7f, {1,2,3,4}};
+        GLuint invalid = 0;
+        glGenTextures(1, &invalid);
+        glBindTexture(GL_TEXTURE_2D, invalid); // no immutable storage, glBindImageTexture fails
+        checkGl("before fault injection");
+        const bool gpuOk = dispatch(invalid);
+        require(!gpuOk && !gpu.lastRunHadLdi && !gpu.ldiHasHistory && !gpu.poolColorFresh &&
+                gpu.ldiSerial == serial, "failed dispatch must not advance history");
+        checkGl("failed dispatch consumed its GL error");
+        require(!ring.finishRender(decision.renderSlot, gpuOk, &current) &&
+                current.rgbTex==105 && current.ptsNs==200000000 && current.capBox.left==1 &&
+                !ring.pendingCount() && !ring.activeDelayMs(), "fallback must keep current target");
+        std::vector<float> cpu(size_t(DW)*DH*4, 0.f);
+        for (size_t i=0; i<cpu.size(); i+=4) {
+            cpu[i] = (i & 4) ? .25f : .75f;
+            cpu[i+3] = 1.f;
+        }
+        require(gpu.uploadFallbackDepth(invalid, DW, DH, cpu.data()), "repair output during CPU fallback");
+        require(readTexRgba16f(invalid, DW, DH) == cpu, "current CPU depth reaches repaired texture");
+        require(dispatch(invalid) && gpu.lastRunHadLdi && gpu.ldiHasHistory,
+                "LDI recovery on the same texture");
+        require(!gpu.uploadFallbackDepth(0, DW, DH, cpu.data()), "reject missing fallback output");
+        glDeleteTextures(1, &invalid);
+        checkGl("recovered dispatch");
+        std::puts("PASS [17] failed GL dispatch keeps current frame and recovers");
+
+        glGenTextures(1, &invalid);
+        glBindTexture(GL_TEXTURE_2D, invalid);
+        require(!gpu.buildLdiBandRange(invalid, fgTex, DW, DH, shift, convBase, 0.f),
+                "bad band range dispatch must fail");
+        require(!gpu.lastRangeSerial && gpu.buildLdiBandRange(rangeTex, fgTex, DW, DH, shift, convBase, 0.f),
+                "failed band range is not cached");
+        glDeleteTextures(1, &invalid);
+        checkGl("recovered range dispatch");
+        std::puts("PASS [18] bad band range cannot poison the next draw");
+    }
+
     glDeleteTextures(1, &guideTex);
     glDeleteTextures(1, &movieTex);
     glDeleteTextures(1, &depthBaseTex);
@@ -2187,6 +2245,6 @@ int main(int argc, char** argv) {
     glDeleteTextures(1, &rangeTex);
     glDeleteTextures(1, &overlayTex);
 
-    std::printf("ALL 16 LOCAL LDI GLES 3.1 GPU TESTS PASSED\n");
+    std::printf("ALL 18 LOCAL LDI GLES 3.1 GPU TESTS PASSED\n");
     return 0;
 }

@@ -430,6 +430,18 @@ int main() {
         assert(playerCode.find("JNI_FN(ldiMode)") != std::string::npos);
         assert(playerCode.find("JNI_FN(streamLive)") != std::string::npos);
         assert(playerCode.find("MainActivity_lookaheadDelayMs") != std::string::npos);
+        // Panel textures are consumed by the XR thread via their own versions.
+        // Do not wake the video loop or reset recurrent state on a concurrent frame.
+        for (const auto* name : {"playlistPanel", "settingsPanel"}) {
+            const auto start = playerCode.find(std::string("JNI_FN(") + name + ")");
+            assert(start != std::string::npos);
+            const auto end = playerCode.find("\n}", start);
+            const auto body = playerCode.substr(start, end-start);
+            assert(body.find("Version++") != std::string::npos);
+            assert(body.find("->refresh()") == std::string::npos);
+        }
+        assert(videoCode.find("if((changed||reset) && z518") == std::string::npos);
+        assert(videoCode.find("if(reset && z518 && z518->qnn)") != std::string::npos);
         assert(videoCode.find("uBandRange") != std::string::npos);
         assert(videoCode.find("uLdiEnabled") != std::string::npos);
         assert(videoCode.find("evalLocalLdiOrBase") != std::string::npos);

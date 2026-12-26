@@ -21,6 +21,7 @@ void check(bool cond, const std::string& msg) {
 }
 
 constexpr int64_t kFramePeriodNs = 33333333LL;
+constexpr int64_t kFastPeriodNs = 16666667LL;
 
 int pushFrame(VodLookaheadRing& ring, int64_t ptsNs, bool sceneCut, VodEmitDecision& out) {
     const int s = ring.acquireWriteSlot();
@@ -57,6 +58,7 @@ void testLiveMode() {
 }
 
 void testVodWarmupAndSteadyState() {
+    // At 60 Hz three intervals leave headroom even for two late frames.
     VodLookaheadRing ring;
     ring.configure(3, false);
     check(ring.targetK() == 3 && ring.isActive(), "VOD K=3 active");
@@ -69,7 +71,7 @@ void testVodWarmupAndSteadyState() {
         check(s >= 0 && s < VodLookaheadRing::kCapacity, "acquire returns valid slot index");
         check(s != lastRender, "acquireWriteSlot never returns lastEmittedSlot (frame " + std::to_string(f) + ")");
 
-        const VodEmitDecision d = ring.commitPush(s, f * kFramePeriodNs, false, true);
+        const VodEmitDecision d = ring.commitPush(s, f * kFastPeriodNs, false, true);
         if (f == 0) {
             check(d.emitReady && d.renderSlot == s, "frame 0 emits immediately with zero stall");
             check(d.futureCount == 0 && !d.cutTruncated && d.effectiveK == 0,
@@ -87,7 +89,7 @@ void testVodWarmupAndSteadyState() {
             for (int j = 0; j < d.futureCount; ++j) {
                 const int fs = d.futureSlots[j];
                 check(fs >= 0 && fs != d.renderSlot, "future slot valid and distinct from render slot");
-                check(ring.slot(fs).ptsNs == (f - 2 + j) * kFramePeriodNs,
+                check(ring.slot(fs).ptsNs == (f - 2 + j) * kFastPeriodNs,
                       "future slot chronological PTS order");
             }
         }
@@ -95,7 +97,7 @@ void testVodWarmupAndSteadyState() {
 
     check(emittedPts.size() == 17, "f0..f16 emitted (17 frames)");
     for (size_t i = 0; i < emittedPts.size(); ++i) {
-        check(emittedPts[i] == static_cast<int64_t>(i) * kFramePeriodNs,
+        check(emittedPts[i] == static_cast<int64_t>(i) * kFastPeriodNs,
               "emitted PTS strictly monotonic f" + std::to_string(i) + " with zero drops/duplicates");
     }
 }
@@ -304,21 +306,25 @@ void testExpectedDelayMs() {
 
 void testDuplicateAndBudget() {
     constexpr int64_t ms = 1000000;
-    for (int period : {16, 40, 50, 60, 80, 100, 160}) {
+    for (int period : {16, 33, 40, 50, 60, 75, 80, 100, 150, 160}) {
         VodLookaheadRing ring;
         ring.configure(3, false);
         const int k = std::min(3, 150 / period);
-        for (int i=0; i<12; ++i) {
+        int64_t displayed = 0;
+        for (int i=0; i<40; ++i) {
             const int64_t pts = (i+1)*period*ms;
             VodEmitDecision d;
             pushFrame(ring, pts, false, d);
-            check(d.emitReady == (i == 0 || i > k), "warmup respects time budget");
             if (d.emitReady) {
-                const auto lag = pts - ring.slot(d.renderSlot).ptsNs;
-                check(lag == (i == 0 ? 0 : k*period*ms), "steady delay follows adaptive K");
-                check(lag <= 150*ms && ring.activeDelayMs() == lag/ms, "actual PTS and audio delay match");
-                check(d.effectiveK == (i == 0 ? 0 : k), "effective K reflects available slots");
+                displayed = ring.slot(d.renderSlot).ptsNs;
+                check(d.effectiveK == ring.pendingCount(), "effective K reflects available slots");
             }
+            const auto lag = pts - displayed;
+            check(lag >= 0 && lag <= 150*ms && ring.activeDelayMs() == lag/ms,
+                  "actual PTS and audio delay match, including warmup");
+            if (i == 0) check(d.emitReady && lag == 0, "first frame is immediate");
+            if (i >= 32) check(d.emitReady && d.effectiveK == k && lag == k*period*ms,
+                               "stable cadence uses full lookahead within budget");
             const int pending = ring.pendingCount(), delay = ring.activeDelayMs();
             pushFrame(ring, pts, true, d);
             check(!d.emitReady && ring.pendingCount()==pending && ring.activeDelayMs()==delay,
@@ -366,6 +372,100 @@ void testVariablePtsAndGpuFailure() {
     check(d.emitReady, "reset allows repeated PTS on seek");
 }
 
+void testFrameConservation() {
+    // Check all PTS after drain. Monotonicity alone does not catch skipped frames.
+    auto replay = [](const std::vector<int64_t>& intervalsUs, int frames) {
+        VodLookaheadRing ring;
+        ring.configure(3, false);
+        for (int pass = 0; pass < 2; ++pass) {
+            std::vector<int64_t> input, output;
+            int64_t pts = 1000000000LL;
+            auto render = [&](const VodEmitDecision& d) {
+                const auto& s = ring.slot(d.renderSlot);
+                check(!s.sceneCut && s.hasFlow, "cadence jitter must not invalidate motion");
+                output.push_back(s.ptsNs);
+                check(ring.finishRender(d.renderSlot, true), "successful render");
+            };
+            bool delayOk = true;
+            for (int i = 0; i < frames; ++i) {
+                if (i) pts += 1000 * intervalsUs[(i-1) % intervalsUs.size()];
+                input.push_back(pts);
+                VodEmitDecision d;
+                pushFrame(ring, pts, false, d);
+                if (d.emitReady) render(d);
+                if (output.empty()) {
+                    check(false, "no initial display frame");
+                    return;
+                }
+                const int64_t lag = pts - output.back();
+                delayOk &= lag >= 0 && lag <= VodLookaheadRing::kBudgetNs &&
+                           ring.activeDelayMs() == (lag + 500000) / 1000000;
+            }
+            while (ring.pendingCount()) render(ring.flushNext());
+            check(delayOk, "bounded and correctly reported delay from the first hold");
+            check(output == input, "every distinct PTS must be rendered exactly once after drain");
+            check(ring.activeDelayMs() == 0, "no delay after draining");
+        }
+    };
+    replay({49999, 50001}, 201);
+    replay({50001, 49999}, 201);
+    replay({40000, 60000}, 201);
+    replay({74999, 75001}, 201);
+    replay({80000, 68000, 50000, 50000, 50000, 50000}, 7);
+    replay({150000, 75000, 50000, 50000, 50000, 50000}, 7);
+    replay({33333,33334,33333,33333,33334,66666,66667,66667}, 257);
+    replay({40000}, 201);
+    replay({50000}, 201);
+    replay({80000}, 201);
+    // A slightly late tick followed by long stretches at the exact limit.
+    for (int64_t period : {50000, 75000}) {
+        std::vector<int64_t> intervals(37, period);
+        intervals[0]++;
+        replay(intervals, 601);
+    }
+}
+
+void testSparseCadenceSpikes() {
+    // Start with a perfectly regular source at the full budget. A previously
+    // unseen late tick may force one expiry, but must not trigger repeated loss.
+    for (int64_t interval : {33333333, 50000000, 75000000}) {
+        VodLookaheadRing ring;
+        ring.configure(3, false);
+        VodEmitDecision d;
+        int64_t pts = 1000000000LL, displayed = pts;
+        int rendered = 0, cuts = 0;
+        constexpr int frames = 901;
+        for (int i = 0; i < frames; ++i) {
+            if (i > 0) {
+                const bool paired = interval == 33333333;
+                if (paired && (i % 30 == 29 || i % 30 == 0)) pts += 2 * interval;
+                else pts += interval + (!paired && i % 30 == 0 ? 1000 : 0);
+            }
+            pushFrame(ring, pts, false, d);
+            if (d.emitReady) {
+                const auto& s = ring.slot(d.renderSlot);
+                check(!rendered || s.ptsNs > displayed, "no duplicated or reordered frames");
+                if (s.sceneCut) {
+                    check(!s.hasFlow && i == 30, "only the first unexpected expiry resets motion");
+                    ++cuts;
+                }
+                displayed = s.ptsNs;
+                ++rendered;
+            }
+            check(pts - displayed <= VodLookaheadRing::kBudgetNs, "sparse spikes respect budget");
+        }
+        const int missing = frames - rendered - ring.pendingCount();
+        check(missing >= 0 && missing <= 1 && cuts == missing, "no recurrent grow/drop cycle");
+        // After a real speedup, three future frames are useful again.
+        for (int i = 0; i < 90; ++i) {
+            pts += kFastPeriodNs;
+            pushFrame(ring, pts, false, d);
+        }
+        check(d.emitReady && d.effectiveK == 3 && d.futureCount == 3,
+              "sustained fast playback restores K=3");
+    }
+}
+
 void testJitterAndStalls() {
     VodLookaheadRing ring;
     ring.configure(3, false);
@@ -381,10 +481,8 @@ void testJitterAndStalls() {
             if (i%16==11) check(s.sceneCut && !s.hasFlow, "stall invalidates stale motion");
             displayed = s.ptsNs;
         }
-        if (ring.isWarmedUp()) {
-            check(pts-displayed <= VodLookaheadRing::kBudgetNs, "budget during cadence changes");
-            check(ring.activeDelayMs() == (pts-displayed)/1000000, "PTS tracks held and emitted frames");
-        }
+        check(pts-displayed <= VodLookaheadRing::kBudgetNs, "budget during cadence changes");
+        check(ring.activeDelayMs() == (pts-displayed)/1000000, "PTS tracks held and emitted frames");
     }
 }
 
@@ -396,10 +494,10 @@ void testFlushThenResume() {
 
     VodEmitDecision d;
     for (int64_t f = 0; f <= 4; ++f) {
-        pushFrame(ring, f*kFramePeriodNs, false, d);
+        pushFrame(ring, f*kFastPeriodNs, false, d);
     }
     check(ring.isWarmedUp(), "steady state reached before flush");
-    check(ring.activeDelayMs() > 0 && ring.activeDelayMs() == 100,
+    check(ring.activeDelayMs() == 50,
           "activeDelayMs > 0 at steady state");
     check(d.emitReady && d.effectiveK == 3 && d.futureCount == 3,
           "steady state decision before flush");
@@ -414,20 +512,21 @@ void testFlushThenResume() {
     check(!ring.isWarmedUp(), "isWarmedUp false after draining flush");
     check(ring.activeDelayMs() == 0, "activeDelayMs drops to 0 once drained");
 
-    const int64_t base = 100*kFramePeriodNs;
+    const int64_t base = 100*kFastPeriodNs;
     pushFrame(ring, base, false, d);
     check(d.emitReady && d.effectiveK == 0 && d.futureCount == 0,
           "very first resumed frame emits immediately with effectiveK=0");
     check(ring.activeDelayMs() == 0, "resumed frame 0 activeDelayMs is 0");
 
     for (int64_t f = 1; f <= 3; ++f) {
-        pushFrame(ring, base + f*kFramePeriodNs, false, d);
+        pushFrame(ring, base + f*kFastPeriodNs, false, d);
         check(!d.emitReady && d.renderSlot == -1, "resumed frames 1..3 buffer cleanly");
         check(ring.pendingCount() == static_cast<int>(f), "resumed pendingCount grows");
-        check(ring.activeDelayMs() == 0, "activeDelayMs stays 0 during re-warm-up");
+        check(ring.activeDelayMs() == (f*kFastPeriodNs+500000)/1000000,
+              "re-warm-up reports the age of the held frame");
     }
 
-    pushFrame(ring, base + 4*kFramePeriodNs, false, d);
+    pushFrame(ring, base + 4*kFastPeriodNs, false, d);
     check(d.emitReady && d.effectiveK == 3 && d.futureCount == 3,
           "resumed frame 4 resumes steady-state effectiveK=3 futureCount=3");
     check(ring.isWarmedUp() && ring.activeDelayMs() > 0,
@@ -466,6 +565,8 @@ int main() {
     testDuplicateAndBudget();
     testVariablePtsAndGpuFailure();
     testJitterAndStalls();
+    testFrameConservation();
+    testSparseCadenceSpikes();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) FAILED\n";

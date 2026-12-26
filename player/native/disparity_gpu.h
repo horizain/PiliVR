@@ -2589,6 +2589,18 @@ void main(){
     }
     void resetLdi(){ ldiHasHistory=false; lastRangeSerial=0; }
 
+    // Check submission before publishing a frame. No GPU readback or fence wait.
+    bool dispatchSucceeded(){
+        const GLenum error=glGetError();
+        if(error==GL_NO_ERROR) return true;
+        LOGE("Disparity dispatch GL error 0x%x", unsigned(error));
+        while(glGetError()!=GL_NO_ERROR){}
+        resetTemporal();
+        poolColorFresh=false;
+        bOutLast=0;
+        return false;
+    }
+
     bool run(const float* rawDepth,GLuint guideTex,GLuint outDepthTex,int w,int h,float shift,float aspect,
              const pilivr::TemporalFrameParams* temporal=nullptr,
              GLuint forward=0, GLuint reverse=0,
@@ -2597,7 +2609,8 @@ void main(){
              GLuint outBgTex=0, GLuint outFgTex=0,
              const LdiLookaheadInputs* lookahead=nullptr,
              GLuint colorGuideTex=0, int colorW=0, int colorH=0){
-        if(!init()||!rawDepth||w<=0||h<=0||!std::isfinite(shift)||shift<=0.f) return false;
+        lastRunHadLdi=false;
+        if(!init()||!rawDepth||!outDepthTex||w<=0||h<=0||!std::isfinite(shift)||shift<=0.f) return false;
         if(outRgba16f&&!hasImgStore) return false;
         if(!std::isfinite(aspect)||aspect<=0.f) aspect=float(w)/float(std::max(1,h));
         if(!ensureSize(w,h)) return false;
@@ -2605,6 +2618,20 @@ void main(){
         const GLuint gy=(GLuint(h)+7u)/8u;
         const GLuint gh=(GLuint(h)+63u)/64u;
         const GLuint gw=(GLuint(w)+63u)/64u;
+
+        // Allocation helpers check/clear GL errors. Finish them before dispatch
+        // so that resizing an LDI buffer cannot mask an earlier shader failure.
+        const bool useColorHalf = (colorGuideTex!=0 && colorW>0 && colorH>0);
+        const GLuint cGuide = useColorHalf ? colorGuideTex : guideTex;
+        const int cw = useColorHalf ? colorW : w;
+        const int ch = useColorHalf ? colorH : h;
+        const bool runLdi = ldiEnabled && hasLdi && outRgba16f && outBgTex!=0 && outFgTex!=0 && w<=648
+                         && ensureLdiSize(w,h) && ensureLdiColorSize(cw,ch);
+        if(lookahead && ldiEnabled && !runLdi){
+            resetTemporal();
+            poolColorFresh=false;
+            return false;
+        }
 
         // Ring-buffered orphan upload: avoids stalling CPU on in-flight GPU compute.
         const GLuint bRaw = bRawRing[rawSlot];
@@ -2788,14 +2815,7 @@ void main(){
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
         // 9e. Vertical Lipschitz Upper + merge max(s_base, u_prot) -> bOut (+ imageStore when RGBA16F)
-        const bool useColorHalf = (colorGuideTex!=0 && colorW>0 && colorH>0);
-        const GLuint cGuide = useColorHalf ? colorGuideTex : guideTex;
-        const int cw = useColorHalf ? colorW : w;
-        const int ch = useColorHalf ? colorH : h;
-        const bool runLdi = ldiEnabled && hasLdi && outRgba16f && outBgTex!=0 && outFgTex!=0 && w<=648
-                         && ensureLdiSize(w,h) && ensureLdiColorSize(cw,ch);
         if(outRgba16f&&hasImgStore&&!runLdi){
-            lastRunHadLdi=false;
             if(ldiEnabled){ ldiHasHistory=false; poolColorFresh=false; }
             bindProg(pLipProtVImg,lLipProtVImg);
             glUniform1f(lLipProtVImg.uExtra1,dx);
@@ -2808,7 +2828,6 @@ void main(){
             glBindImageTexture(0,0,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA16F);
             glBindBuffer(GL_SHADER_STORAGE_BUFFER,0);
         }else if(runLdi){
-            lastRunHadLdi=true;
             // Compute final d_base into bOut (SSBO only; pLdiVertCtrl writes packed RGBA16F uLdiCtrl).
             bindProg(pLipProtV,lLipProtV);
             glUniform1f(lLipProtV.uExtra1,dx);
@@ -3071,13 +3090,15 @@ void main(){
             glBindBuffer(GL_SHADER_STORAGE_BUFFER,0);
             glUseProgram(0);
 
+            if(!dispatchSucceeded()) return false;
+            lastRunHadLdi = true;
             ldiSlot = curLdiIdx;
             bgPoolSlot = curPoolIdx;
             ldiHasHistory = true;
             poolColorFresh = true;
             ++ldiSerial;
+            return true;
         }else{
-            lastRunHadLdi=false;
             if(ldiEnabled){ ldiHasHistory=false; poolColorFresh=false; }
             bindProg(pLipProtV,lLipProtV);
             glUniform1f(lLipProtV.uExtra1,dx);
@@ -3092,7 +3113,25 @@ void main(){
             glTexSubImage2D(GL_TEXTURE_2D,0,0,0,w,h,GL_RED,GL_FLOAT,nullptr);
             glBindBuffer(GL_PIXEL_UNPACK_BUFFER,0);
         }
-        return true;
+        return dispatchSucceeded();
+    }
+
+    // CPU fallback reuses the output of the failed dispatch. If that texture
+    // itself lacked storage, a plain glTexSubImage2D would also silently fail.
+    static bool uploadFallbackDepth(GLuint texture,int w,int h,const float* rgba){
+        if(!texture || !rgba || w<=0 || h<=0) return false;
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D,texture);
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER,0);
+        GLint width=0;
+        glGetTexLevelParameteriv(GL_TEXTURE_2D,0,GL_TEXTURE_WIDTH,&width);
+        if(glGetError()!=GL_NO_ERROR) return false;
+        if(!width){
+            glTexStorage2D(GL_TEXTURE_2D,1,GL_RGBA16F,w,h);
+            if(glGetError()!=GL_NO_ERROR) return false;
+        }
+        glTexSubImage2D(GL_TEXTURE_2D,0,0,0,w,h,GL_RGBA,GL_FLOAT,rgba);
+        return glGetError()==GL_NO_ERROR;
     }
 
     // Stateless remapped pre-Lipschitz depth (stages 1..7 only, bBoxTmp -> outPreDepthTex RGBA16F R).
@@ -3226,6 +3265,10 @@ void main(){
         glBindBuffer(GL_SHADER_STORAGE_BUFFER,0);
         glBindTexture(GL_TEXTURE_2D,0);
         glUseProgram(0);
+        if(glGetError()!=GL_NO_ERROR){
+            lastRangeSerial=0;
+            return false;
+        }
         lastRangeTex=outRangeTex; lastRangeFgTex=fgTex; lastRangeSerial=ldiSerial;
         lastRangeW=w; lastRangeH=h;
         lastRangeShift=shift; lastRangeConv=convBase; lastRangeHpX=hpX;
