@@ -5,13 +5,14 @@ R5TemporalHead (r5_convgru or r4_coupled), and verifies PyTorch <-> ONNX closed-
 """
 import os, sys, json, copy, hashlib, argparse
 from pathlib import Path
+from da2_paths import ROOT
 import numpy as np
 import onnx
 import onnxruntime as ort
 from onnx import helper as H, numpy_helper as N, TensorProto as T
 from safetensors.numpy import load_file
 
-BASE_ONNX = Path('/mnt/d/Pico_Dev/PiliVR_DA2_Opt/r3_depth_1224/joint/onnx/da2_vits_518x294_fused_fp32.onnx')
+BASE_ONNX = (ROOT / 'r3_depth_1224/joint/onnx/da2_vits_518x294_fused_fp32.onnx')
 OFFSETS_3X3 = [(-1,-1),(-1,0),(-1,1),(0,-1),(0,0),(0,1),(1,-1),(1,0),(1,1)]
 
 
@@ -322,7 +323,7 @@ def export_and_verify(run_dir):
             assert max(metrics['torch_max']) < 0.006, f"Parity failed: {metrics['torch_max']}"
 
     # Verify zero-state frame-0 invariant & multi-cadence finiteness
-    p = next(Path('/mnt/d/Pico_Dev/PiliVR_DA2_Opt/next_depth_1224/replay_cache').glob('cadence--*Dancers*.npz'))
+    p = next((ROOT / 'next_depth_1224/replay_cache').glob('cadence--*Dancers*.npz'))
     with np.load(p) as z:
         rgb = z['rgb']
     h = np.zeros((1, 16, 21, 37), 'f')

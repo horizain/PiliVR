@@ -5,22 +5,19 @@ QAIRT 2.53 HTP V69 MatMul -> corr=0.15!). Tests:
   Gate 2: R6-A Asymmetric K-L2Norm (all 12 ViT layers, 0 net ops!) -> V69 compile, spill/opData, K U8 steps, real W8A16 parity!
   Gate 3: R6-B 4-Port Causal Compressed 84-Token Cross-Frame Attn (L9 & L11, 0 APK changes!) -> V69 compile, spill/opData, real W8A16 parity!
 """
-import os, sys, json, time
+import json
 from pathlib import Path
+from da2_paths import ROOT, CALIB_DIR
 import numpy as np
 import onnx
 import onnxruntime as ort
 from onnx import helper as H, numpy_helper as N, TensorProto as T
 
-sys.path.insert(0, '/mnt/d/Pico_Dev/PiliVR_DA2_Opt/r5_depth_1225')
-sys.path.insert(0, '/mnt/d/Pico_Dev/PiliVR_DA2_Opt/r6_depth_1225')
 import r5_local_eval as ev
 import r6_export as r6e
 
-R5_ONNX = Path('/mnt/d/Pico_Dev/PiliVR_DA2_Opt/r5_depth_1225/R5_main/da2_r1_518.onnx')
-CALIB_DIR = Path('/mnt/d/Pico_Dev/PiliVR_DA2_Opt/r5_depth_1225/r5_calib_clips')
-OUT = Path('/mnt/d/Pico_Dev/PiliVR_DA2_Opt/r6_depth_1225/gates_clean')
-OUT.mkdir(parents=True, exist_ok=True)
+R5_ONNX = (ROOT / 'r5_depth_1225/R5_main/da2_r1_518.onnx')
+OUT = (ROOT / 'r6_depth_1225/gates_clean')
 
 
 def inspect_net(workdir_txt):
@@ -199,12 +196,13 @@ def build_r6b_dryrun_onnx(src_kl2_onnx, dst_onnx):
 
 
 if __name__ == '__main__':
+    OUT.mkdir(parents=True, exist_ok=True)
     res = {}
-    base_lq = Path('/mnt/d/Pico_Dev/PiliVR_DA2_Opt/r5_depth_1225/eval_r5/R5_qat250_long_q.json')
+    base_lq = (ROOT / 'r5_depth_1225/eval_r5/R5_qat250_long_q.json')
     print("=== BASELINE: R5_qat250 (--use_per_channel_quantization) ===", flush=True)
     res['R5_base'] = summarize_long_q('R5_base', base_lq)
-    res['R5_base']['meta'] = json.loads(Path('/mnt/d/Pico_Dev/PiliVR_DA2_Opt/r5_depth_1225/R5_main/qnn/meta.json').read_text())['meta']
-    res['R5_base']['net'] = inspect_net('/mnt/d/Pico_Dev/PiliVR_DA2_Opt/r5_depth_1225/R5_main/qnn/workdir.txt')
+    res['R5_base']['meta'] = json.loads((ROOT / 'r5_depth_1225/R5_main/qnn/meta.json').read_text())['meta']
+    res['R5_base']['net'] = inspect_net(ROOT / 'r5_depth_1225/R5_main/qnn/workdir.txt')
 
     # GATE 1: Safe SmoothQuant-KV (0 extra ops, 0 retraining!)
     print("\n=== GATE 1: R5_main + Safe SmoothQuant-KV (0 extra ops, --use_per_channel_quantization) ===", flush=True)

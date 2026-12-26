@@ -20,7 +20,7 @@ import torch.nn.functional as F
 from safetensors.torch import save_file, load_file
 from transformers import AutoModelForDepthEstimation
 
-sys.path.insert(0, '/content')
+from r6_probe import restore_checkpoint, save_checkpoint_probes
 from r5_model import R5TemporalHead, decay_r1
 from r6_model import DA2BackboneR6, DualDPTAuxHead, compute_3d_normals_from_depth
 import r5_train as r5t
@@ -427,16 +427,7 @@ def main():
         if in_qat and not qat_calibrated:
             # Load best joint checkpoint into EMA & active params, then clean-calibrate & FREEZE QAT observers!
             if (out_dir / 'pre_qat/backbone.safetensors').exists():
-                b_pre = load_file(str(out_dir / 'pre_qat/backbone.safetensors'))
-                bb.da2.load_state_dict({k: v for k, v in b_pre.items() if not k.startswith('r6.')}, strict=False)
-                with torch.no_grad():
-                    for idx in k_l2_layers:
-                        if f'r6.q_scale.{idx}' in b_pre: bb.q_scales[idx].copy_(b_pre[f'r6.q_scale.{idx}'].to(device))
-                    if enable_cf:
-                        bb.mem_compress.load_state_dict({k.replace('r6.mem_compress.', ''): v for k, v in b_pre.items() if k.startswith('r6.mem_compress.')})
-                        bb.cross_l9.load_state_dict({k.replace('r6.cross_l9.', ''): v for k, v in b_pre.items() if k.startswith('r6.cross_l9.')}, strict=False)
-                        bb.cross_l11.load_state_dict({k.replace('r6.cross_l11.', ''): v for k, v in b_pre.items() if k.startswith('r6.cross_l11.')}, strict=False)
-                head.load_state_dict(load_file(str(out_dir / 'pre_qat/head.safetensors')), strict=True)
+                restore_checkpoint(out_dir / 'pre_qat', bb, head)
                 ema = [p.detach().clone() for p in all_params]
             # Fresh optimizer state for clean QAT stage (prevents stale FP32 Adam moments kicking weights!)
             opt = torch.optim.AdamW(groups, betas=(0.9, 0.99), weight_decay=5e-4)
@@ -523,42 +514,10 @@ def main():
                 torch._foreach_copy_(all_params, backup)
 
     # Finalize: load best QAT checkpoint (or pre_qat fallback), run full NYU-654 + TUM-19 + save 10-step probe!
-    best_src = out_dir if (out_dir / 'backbone.safetensors').exists() else (out_dir / 'pre_qat')
-    bb_fin = load_file(str(best_src / 'backbone.safetensors'))
-    bb.da2.load_state_dict({k: v for k, v in bb_fin.items() if not k.startswith('r6.')}, strict=False)
-    with torch.no_grad():
-        for idx in k_l2_layers:
-            if f'r6.q_scale.{idx}' in bb_fin: bb.q_scales[idx].copy_(bb_fin[f'r6.q_scale.{idx}'].to(device))
-        if enable_cf:
-            bb.mem_compress.load_state_dict({k.replace('r6.mem_compress.', ''): v for k, v in bb_fin.items() if k.startswith('r6.mem_compress.')})
-            bb.cross_l9.load_state_dict({k.replace('r6.cross_l9.', ''): v for k, v in bb_fin.items() if k.startswith('r6.cross_l9.')}, strict=False)
-            bb.cross_l11.load_state_dict({k.replace('r6.cross_l11.', ''): v for k, v in bb_fin.items() if k.startswith('r6.cross_l11.')}, strict=False)
-    head.load_state_dict(load_file(str(best_src / 'head.safetensors')), strict=True)
-    bb.set_qat(False, False, False, False); head.set_qat(False, False, False)
-    bb.eval(); head.eval()
-
-    # Save exact 10-step FP32 probe (with frame 7 == frame 8 static invariance check!)
     raw0 = sorted(Path('r5_raw').glob('dev--*.npz'))[0]
     with np.load(raw0) as z:
-        rgb_p = z['rgb'][:10].copy()
-    rgb_p[8] = rgb_p[7]
-    ms_p = np.array([0.0, 17.0, 33.0, 50.0, 67.0, 80.0, 85.0, 33.0, 33.0, 17.0], dtype=np.float32)
-    h = torch.zeros((1, 16, 21, 37), device=device)
-    depths, states = [], []
-    with torch.no_grad():
-        for i in range(10):
-            im = torch.from_numpy(rgb_p[i:i + 1]).to(device).permute(0, 3, 1, 2).float() / 255.0
-            beta = float(math.exp(-ms_p[i] / 180.0) if 0 < ms_p[i] <= 80 else 0.0)
-            st_in = h * beta
-            f, g, d = bb.forward_frames(im, state_in=st_in if enable_cf else None)
-            z_o, a_o = head.encode_obs(f.float(), g.float(), F.avg_pool2d(d[:, None].float(), 14, 14))
-            out, h = head.step_one(z_o, a_o, d[:, None].float(), st_in)
-            depths.append(out[0, 0].cpu().numpy()); states.append(h[0].cpu().numpy())
-    np.savez(out_dir / 'probe.npz', rgb=rgb_p, ms=ms_p, depth=np.stack(depths), state=np.stack(states))
-    if (out_dir / 'pre_qat').exists():
-        # Also save pre_qat probe so we can export & compare pre_qat vs qat locally!
-        import shutil
-        shutil.copyfile(out_dir / 'config.json', out_dir / 'pre_qat/config.json')
+        frames = z['rgb'][:10].copy()
+    save_checkpoint_probes(out_dir, bb, head, frames)
 
     # Full Held-Out NYU-654 + TUM-19 FP32 evaluation
     nyu_res = []

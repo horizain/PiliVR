@@ -1,11 +1,106 @@
-"""Single-session Colab driver for R6-A & R6-B (active streaming heartbeats -> 0 idle timeout!)."""
-import os, sys, time, glob, tarfile, argparse, subprocess
+"""Run R6 data preparation and training on Colab with bounded stage supervision."""
+import argparse
+import os
 from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
 
-def spawn(name, cmd):
-    fp = open(f'/content/{name}.log', 'w')
-    p = subprocess.Popen(cmd, shell=True, cwd='/content', stdin=subprocess.DEVNULL, stdout=fp, stderr=subprocess.STDOUT)
-    return p, fp
+
+def prepare(work, prep_dir, multiview, timeout, poll_interval=2):
+    required = ['fetch_r6_models.py', 'r5_acquire.py', 'r5_manifest.json', 'nyu.py',
+                'groundtruth.py', 'motion_truth.py', 'r6_teachers.py']
+    missing = [name for name in required if not (work / name).is_file()]
+    if missing:
+        raise FileNotFoundError(f"Missing preparation inputs in {work}: {', '.join(missing)}")
+    if timeout <= 0:
+        raise ValueError('Preparation timeout must be positive')
+    started = time.monotonic()
+    procs = {}
+    markers = dict(models='versions.json', acquire='r5_raw/raw.done', nyu='nyu/done',
+                   groundtruth='gt.done', teachers=f'{prep_dir}/done', tracks='tracks/done')
+    def marker_version(name):
+        path = work / markers[name]
+        if path.is_file():
+            stat = path.stat()
+            return stat.st_ino, stat.st_mtime_ns
+        return None
+
+    # Only accept markers written by this run. If an earlier raw.done exists,
+    # wait for acquisition before letting the streaming teacher see it.
+    previous = {name: marker_version(name) for name in markers}
+
+    def start(name, *args):
+        log = work / ('r6_tum.log' if name == 'groundtruth' else f'r6_{name}.log')
+        with log.open('w') as fp:
+            proc = subprocess.Popen([sys.executable, '-u', *args], cwd=work, stdin=subprocess.DEVNULL,
+                                    stdout=fp, stderr=subprocess.STDOUT, start_new_session=True)
+        procs[name] = (proc, log)
+
+    def send(sig):
+        for proc, _ in procs.values():
+            try:
+                os.killpg(proc.pid, sig)
+            except ProcessLookupError:
+                pass
+
+    try:
+        start('models', 'fetch_r6_models.py')
+        start('acquire', 'r5_acquire.py', '--manifest', 'r5_manifest.json', '--out', 'r5_raw',
+              '--workers', '16', '--splits', 'train,dev')
+        start('nyu', 'nyu.py')
+        start('groundtruth', 'groundtruth.py')
+        next_report = started
+        while True:
+            done = set()
+            for name, (proc, log) in procs.items():
+                rc = proc.poll()
+                if rc is None:
+                    continue
+                if rc:
+                    with log.open('rb') as f:
+                        f.seek(max(0, log.stat().st_size - 1024))
+                        tail = f.read().decode(errors='replace').strip()
+                    raise RuntimeError(f"{name} failed ({rc}) in {log}: {tail}")
+                current = marker_version(name)
+                if current is None or current == previous[name]:
+                    raise RuntimeError(f"{name} exited without updating {markers[name]} (see {log})")
+                done.add(name)
+            if len(done) == len(markers):
+                return
+            now = time.monotonic()
+            remaining = timeout - (now - started)
+            if remaining <= 0:
+                raise TimeoutError(f"Preparation exceeded {timeout}s. Pending: {sorted(markers.keys() - done)}")
+            if ('models' in done and 'teachers' not in procs and
+                    (previous['acquire'] is None or 'acquire' in done)):
+                start('teachers', 'r6_teachers.py', '--raw_dir', 'r5_raw', '--out_dir', prep_dir,
+                      '--multiview', str(multiview))
+            if 'groundtruth' in done and 'tracks' not in procs:
+                start('tracks', '-c', "import motion_truth\nfrom pathlib import Path\n"
+                      "for f in sorted(Path('depth_gt').glob('*.npz')): motion_truth.make(f)\n"
+                      "Path('tracks/done').touch()")
+            if now >= next_report:
+                counts = {d: len(list((work / d).glob('*.npz'))) for d in
+                          ('r5_raw', prep_dir, 'nyu', 'depth_gt', 'tracks')}
+                print(f"[{now-started:5.0f}s] {counts} running={sorted(procs.keys() - done)}", flush=True)
+                next_report = now + 20
+            time.sleep(min(remaining, poll_interval))
+    except BaseException:
+        # Cancel the entire process group, including downloaders started by the driver.
+        send(signal.SIGTERM)
+        deadline = time.monotonic() + 3
+        for proc, _ in procs.values():
+            try:
+                proc.wait(timeout=max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                break
+        send(signal.SIGKILL)
+        for proc, _ in procs.values():
+            proc.wait()
+        raise
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -15,6 +110,7 @@ def main():
     ap.add_argument('--warmup_steps', type=int, default=150)
     ap.add_argument('--joint_steps', type=int, default=1600)
     ap.add_argument('--qat_steps', type=int, default=500)
+    ap.add_argument('--prepare-timeout', type=int, default=7200, help='Maximum preparation time in seconds')
     args = ap.parse_args()
 
     os.chdir('/content')
@@ -23,44 +119,15 @@ def main():
     out_dir = f'/content/r6_runs/{"R6_A" if args.mode == "r6a" else "R6_B"}'
 
     print(f"=== {args.mode.upper()} Stage 1: Models + Train/Dev Clips + NYU + TUM + R6 Teachers (mv={args.multiview}) ===", flush=True)
-    procs = {
-        'models':      spawn('r6_models',  'python3 -u /content/fetch_r6_models.py'),
-        'acquire':     spawn('r6_acquire', 'python3 -u /content/r5_acquire.py --manifest /content/r5_manifest.json --out /content/r5_raw --workers 16 --splits train,dev'),
-        'nyu':         spawn('r6_nyu',     'python3 -u /content/nyu.py'),
-        'groundtruth': spawn('r6_tum',     'python3 -u /content/groundtruth.py'),
-    }
-    teachers_started = False
-    tracks_started = False
-
-    while True:
-        if not teachers_started and Path('/content/versions.json').exists():
-            procs['teachers'] = spawn('r6_teachers', f'python3 -u /content/r6_teachers.py --raw_dir /content/r5_raw --out_dir /content/{prep_dir} --multiview {args.multiview}')
-            teachers_started = True
-            print(f"[{time.time()-t0:5.0f}s] models ready -> started streaming r6_teachers (mv={args.multiview})!", flush=True)
-        if not tracks_started and Path('/content/gt.done').exists():
-            Path('/content/build_tracks.py').write_text(
-                "import motion_truth\nfrom pathlib import Path\n"
-                "for f in sorted(Path('depth_gt').glob('*.npz')): motion_truth.make(f)\n"
-                "Path('tracks/done').touch()\n"
-            )
-            procs['tracks'] = spawn('r6_tracks', 'python3 -u /content/build_tracks.py')
-            tracks_started = True
-            print(f"[{time.time()-t0:5.0f}s] TUM ready -> started build_tracks!", flush=True)
-
-        st = {k: ('RUN' if p.poll() is None else f'EXIT({p.returncode})') for k, (p, _) in procs.items()}
-        gpu = subprocess.getoutput('nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv,noheader').strip()
-        print(f"[{time.time()-t0:5.0f}s] raw={len(glob.glob('/content/r5_raw/*.npz'))} prep={len(glob.glob(f'/content/{prep_dir}/*.npz'))} nyu={len(glob.glob('/content/nyu/*.npz'))} tum={len(glob.glob('/content/depth_gt/*.npz'))} tr={len(glob.glob('/content/tracks/*.npz'))} | GPU={gpu} | {st}", flush=True)
-        if teachers_started and tracks_started and all(p.poll() is not None for p, _ in procs.values()):
-            break
-        time.sleep(20)
-
-    for k, (p, fp) in procs.items():
-        fp.close()
-        assert p.returncode == 0, f"{k} failed ({p.returncode}): " + Path(f'/content/r6_{k}.log' if k in ('models','acquire','nyu','teachers','tracks') else f'/content/r6_tum.log').read_text()[-800:]
+    for name in ('r6_train.py', 'r6_model.py', 'r5_model.py', 'r5_train.py', 'r6_probe.py', 'r5_teachers.py',
+                 Path(args.init_dir) / 'backbone.safetensors', Path(args.init_dir) / 'head.safetensors'):
+        if not Path(name).is_file():
+            raise FileNotFoundError(name)
+    prepare(Path('/content'), prep_dir, args.multiview, args.prepare_timeout)
 
     print(f"\n>>> STARTING {args.mode.upper()} TRAINING at {time.time()-t0:.0f}s <<<", flush=True)
     cmd = [
-        'python3', '-u', '/content/r6_train.py',
+        sys.executable, '-u', '/content/r6_train.py',
         '--mode', args.mode, '--init_dir', args.init_dir,
         '--prep_dir', f'/content/{prep_dir}', '--out_dir', out_dir,
         '--warmup_steps', str(args.warmup_steps),
@@ -73,7 +140,8 @@ def main():
             sys.stdout.write(line); sys.stdout.flush()
             lf.write(line); lf.flush()
         rc = p.wait()
-        assert rc == 0, f"r6_train failed with {rc}"
+        if rc:
+            raise RuntimeError(f"r6_train failed with {rc}")
     print(f"\n=== {args.mode.upper()} ALL DONE in {(time.time()-t0)/60:.1f} min ===", flush=True)
 
 if __name__ == '__main__':

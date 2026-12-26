@@ -11,21 +11,17 @@ Runs ALL apples-to-apples real HTP V69 W8A16 benchmarks comparing R3, R3-PC, R4,
 """
 import os, sys, json, time, math, ctypes, argparse
 from pathlib import Path
+from da2_paths import R4_DIR, R5_DIR, RC_DIR
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
 import cv2 as cv
 import numpy as np
 import onnxruntime as ort
 
-sys.path.insert(0, '/mnt/d/Pico_Dev/PiliVR_DA2_Opt/r5_depth_1225')
-import r5_export as r5e
+from model_pipeline import export_r5_candidate, compile_candidate
 import r5_local_eval as ev
 
 cv.setNumThreads(1)
-R4_DIR = Path('/mnt/d/Pico_Dev/PiliVR_DA2_Opt/r4_depth_1225')
-R5_DIR = Path('/mnt/d/Pico_Dev/PiliVR_DA2_Opt/r5_depth_1225')
-RC_DIR = Path('/mnt/d/Pico_Dev/PiliVR_DA2_Opt/next_depth_1224/replay_cache')
-CALIB_DIR = R5_DIR / 'r5_calib_clips'
 H, W = 294, 518
 
 
@@ -43,8 +39,13 @@ def make_stress_hud(h=H, w=W):
 
 def run_w8a16_hud_strobe_stress(models_dict, out_json, n_clips=10, n_frames=12):
     """Compare real QNN HTP V69 W8A16 HUD & Stage-Strobe invariance across models on unseen Blind-R5 clips!"""
-    if Path(out_json).exists():
-        return json.loads(Path(out_json).read_text())
+    all_files = ev.blind_files()
+    cache = ev.evaluation_cache(out_json, 'hud_strobe', [
+        *models_dict.values(), __file__, *ev.blind_inputs(all_files)
+    ], models=list(models_dict), n_clips=n_clips, n_frames=n_frames)
+    cached = cache.load_json()
+    if cached is not None:
+        return cached
     hud_rgba = make_stress_hud()
     alpha = hud_rgba[..., 3:4].astype(np.float32) / 255.0
     hud_rgb = hud_rgba[..., :3].astype(np.float32)
@@ -52,7 +53,7 @@ def run_w8a16_hud_strobe_stress(models_dict, out_json, n_clips=10, n_frames=12):
 
     # Pick 1 unseen Blind-R5 clip per domain (10 domains!)
     by_dom = {}
-    for f in sorted((R5_DIR / 'blind_r5_cache').glob('blind_r5--*.npz')):
+    for f in all_files:
         info = json.loads(f.with_suffix('.json').read_text())
         if info['domain'] not in by_dom:
             by_dom[info['domain']] = f
@@ -98,21 +99,27 @@ def run_w8a16_hud_strobe_stress(models_dict, out_json, n_clips=10, n_frames=12):
             per_domain_strobe=str_errs,
         )
         print(f"[W8A16 Stress {tag:8s}] HUD_rel={out[tag]['hud_mean_rel']:.5f} Strobe_rel={out[tag]['strobe_mean_rel']:.5f} ({time.time()-t0:.1f}s)", flush=True)
-    Path(out_json).write_text(json.dumps(out, indent=2))
+    cache.save_json(out)
     return out
 
 
 def run_fp32_legacy_suite(tag, onnx_path, out_json):
     """Run legacy 39-blind + 54-test + 4-cadence FP32 ONNX replay.so suite (apples-to-apples with R3/R4!)."""
-    if Path(out_json).exists():
-        return json.loads(Path(out_json).read_text())
+    files = sorted(f for f in RC_DIR.glob('*.npz') if f.stem.split('--')[0] in ('blind', 'test', 'cadence'))
+    if not files:
+        raise FileNotFoundError(f"No replay clips in {RC_DIR}")
+    cache = ev.evaluation_cache(out_json, 'fp32_legacy', [
+        onnx_path, __file__, R4_DIR / 'host/replay.so', *files
+    ], qnn=False, tag=tag)
+    cached = cache.load_json()
+    if cached is not None:
+        return cached
     fn_3ba = ev.load_replay(R4_DIR / 'host/replay.so')
     opt = ort.SessionOptions(); opt.intra_op_num_threads = 4
     sess = ort.InferenceSession(str(onnx_path), sess_options=opt, providers=['CPUExecutionProvider'])
 
     res = defaultdict(dict)
     t0 = time.time()
-    files = sorted(RC_DIR.glob('*.npz'))
     for i, f in enumerate(files, 1):
         prefix = f.stem.split('--')[0]
         if prefix not in ('blind', 'test', 'cadence'):
@@ -135,7 +142,7 @@ def run_fp32_legacy_suite(tag, onnx_path, out_json):
         if i % 20 == 0 or i == len(files):
             print(f"  [{tag} FP32 legacy {i}/{len(files)}] ({time.time()-t0:.0f}s)", flush=True)
     out = dict(res)
-    Path(out_json).write_text(json.dumps(out, indent=2))
+    cache.save_json(out)
     for k in ('blind', 'test', 'cadence'):
         if k in out and out[k]:
             st_m = np.mean([v['stereo'] for v in out[k].values()])
@@ -261,10 +268,7 @@ def main():
     tag = args.tag
 
     # Step 1: Export ONNX & verify PyTorch <-> ONNX parity + static frame 7==8 invariance!
-    onnx_p = run_dir / 'da2_r1_518.onnx'
-    if not onnx_p.exists():
-        print(f"\n>>> [1/7] Exporting & Verifying {tag} ONNX <<<", flush=True)
-        r5e.export_and_verify(str(run_dir))
+    onnx_p = export_r5_candidate(run_dir)
     # Explicit static 7==8 check on probe.npz!
     if (run_dir / 'probe.npz').exists():
         opt = ort.SessionOptions(); opt.intra_op_num_threads = 4
@@ -281,11 +285,7 @@ def main():
                 print(f"[{tag}] ONNX EXACT STATIC FRAME 7==8 MAX DIFF = {sd:.2e}", flush=True)
 
     # Step 2: Compile QNN HTP V69 context binary (160-frame closed-loop calib, --use_per_channel_quantization)
-    qnn_dir = run_dir / 'qnn'
-    bin_p = qnn_dir / 'da2_r1_518_htp_v69.bin'
-    if not bin_p.exists():
-        print(f"\n>>> [2/7] Compiling {tag} QNN HTP V69 Binary <<<", flush=True)
-        ev.build_r5_qnn_context(onnx_p, qnn_dir, CALIB_DIR, extra_flags=('--use_per_channel_quantization',), max_calib=160)
+    bin_p = compile_candidate(onnx_p)
 
     # Step 3: Legacy long_q (11x12f W8A16 closed-loop)
     print(f"\n>>> [3/7] Running {tag} Legacy long_q (11x12f W8A16) <<<", flush=True)

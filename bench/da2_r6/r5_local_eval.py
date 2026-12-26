@@ -12,6 +12,8 @@ All paired comparisons report Ratio-of-Means, Median, Mean-of-Rel, Win-Rate, Boo
 """
 import os, sys, json, time, math, ctypes, argparse, shutil, tempfile, subprocess, re
 from pathlib import Path
+from da2_paths import ROOT, R4_DIR, R5_DIR, RC_DIR
+from artifact_cache import ArtifactCache
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
 import numpy as np
@@ -20,11 +22,7 @@ import onnxruntime as ort
 
 cv.setNumThreads(1)
 
-ROOT = Path('/mnt/d/Pico_Dev/PiliVR_DA2_Opt')
 R3_DIR = ROOT / 'r3_depth_1224'
-R4_DIR = ROOT / 'r4_depth_1225'
-R5_DIR = ROOT / 'r5_depth_1225'
-RC_DIR = ROOT / 'next_depth_1224/replay_cache'
 BLIND_R5_DIR = R5_DIR / 'blind_r5_cache'
 RUNNER_SO = R5_DIR / 'qnn_seq_runner.so'
 QNN_LIB_DIR = Path(os.environ.get('QNN_SDK_ROOT', '/root/qairt/2.53.0.261127')) / 'lib/x86_64-linux-clang'
@@ -177,7 +175,7 @@ def paired_stats(base_vals, cand_vals, seed=42):
 def build_r5_qnn_context(onnx_path, out_dir, calib_clips_dir, extra_flags=('--use_per_channel_quantization',), max_calib=256):
     """Build QNN HTP V69 context binary using closed-loop FP32 ONNX state calibration across diverse domains!"""
     out_dir = Path(out_dir); out_dir.mkdir(parents=True, exist_ok=True)
-    wd = Path(tempfile.mkdtemp(prefix='r5_qnn_', dir='/root/pili-stage'))
+    wd = Path(tempfile.mkdtemp(prefix='r5_qnn_', dir=os.environ.get('PILIVR_QNN_STAGE')))
     (out_dir / 'workdir.txt').write_text(str(wd))
 
     # 1. Generate diverse closed-loop calibration frames (image_rgb_u8 + realistic state_in from ONNX!)
@@ -187,7 +185,7 @@ def build_r5_qnn_context(onnx_path, out_dir, calib_clips_dir, extra_flags=('--us
 
     lines = []
     # Base 20 static frames (frame 0 zero-state calibration; qnn-onnx-converter reads float32 NHWC 0..255!)
-    base_raws = sorted(Path('/mnt/d/Pico_Dev/PiliVR_DA2_Opt/calib_data/raw_u8_518x294').glob('*.raw'))
+    base_raws = sorted((ROOT / 'calib_data/raw_u8_518x294').glob('*.raw'))
     z_state = cal_dir / 'zero.state'
     np.zeros((1, 21, 37, 16), np.float32).tofile(z_state)
     for bi, p in enumerate(base_raws):
@@ -221,6 +219,8 @@ def build_r5_qnn_context(onnx_path, out_dir, calib_clips_dir, extra_flags=('--us
             _, h = sess.run(None, {'image_rgb_u8': rgb[t].transpose(2, 0, 1)[None].astype(np.float32), 'state_in': st_in})
             cnt += 1
 
+    if max_calib == 160 and (len(base_raws) != 20 or cnt != 140):
+        raise ValueError(f"Expected 20 static + 140 sequence frames, got {len(base_raws)} + {cnt}")
     (wd / 'calib.txt').write_text('\n'.join(lines) + '\n')
     print(f"Built closed-loop calibration list: {len(lines)} frames ({cnt} dynamic sequence frames + {len(base_raws)} zero-state)", flush=True)
 
@@ -283,16 +283,40 @@ def build_r5_qnn_context(onnx_path, out_dir, calib_clips_dir, extra_flags=('--us
 # ---------------------------------------------------------------------------
 # Benchmark Runners
 # ---------------------------------------------------------------------------
+def evaluation_cache(out_json, stage, inputs, *, qnn=True, replay=False, **options):
+    files = [*inputs, __file__]
+    if qnn:
+        files.extend([RUNNER_SO, QNN_LIB_DIR / 'libQnnHtp.so', QNN_LIB_DIR / 'libQnnSystem.so'])
+    if replay:
+        files.extend([R4_DIR / 'host/replay.so', R4_DIR / 'h976/replay.so'])
+    return ArtifactCache(out_json, stage, files, ort=ort.__version__, numpy=np.__version__,
+                         opencv=cv.__version__, **options)
+
+
+def blind_files():
+    files = sorted(BLIND_R5_DIR.glob('blind_r5--*.npz'))
+    if not files:
+        raise FileNotFoundError(f"No blind_r5 clips in {BLIND_R5_DIR}")
+    return files
+
+
+def blind_inputs(files):
+    return [p for f in files for p in (f, f.with_suffix('.json'))]
+
+
 def run_blind_r5(tag, bin_path, onnx_path, out_json, workers=10, max_frames=32, want_fp=True):
     """Run strictly unseen Blind-R5 (31 clips across 10 domains) in full closed-loop W8A16 (+ optional FP32)."""
-    if Path(out_json).exists():
+    files = blind_files()
+    cache = evaluation_cache(out_json, 'blind_r5', [
+        bin_path, *([onnx_path] if want_fp else []), *blind_inputs(files)
+    ], replay=True, tag=tag, max_frames=max_frames, want_fp=want_fp, workers=workers)
+    cached = cache.load_json()
+    if cached is not None:
         print(f"[{tag}] Blind-R5 cached: {out_json}", flush=True)
-        return json.loads(Path(out_json).read_text())
+        return cached
 
     fn_3ba = load_replay(R4_DIR / 'host/replay.so')
     fn_976 = load_replay(R4_DIR / 'h976/replay.so')
-    files = sorted(BLIND_R5_DIR.glob('blind_r5--*.npz'))
-    assert files, f"No blind_r5 clips in {BLIND_R5_DIR}"
 
     jobs = []
     meta_map = {}
@@ -332,15 +356,20 @@ def run_blind_r5(tag, bin_path, onnx_path, out_json, workers=10, max_frames=32, 
             if i % 5 == 0 or i == len(jobs):
                 print(f"  [{tag}] {i:2d}/{len(jobs)} {key:36s} w8_st={row['w8a16_3ba']['stereo']:.4f} ({time.time()-t0:.0f}s)", flush=True)
 
-    Path(out_json).write_text(json.dumps(results, indent=2))
+    cache.save_json(results)
     print(f"[{tag}] Blind-R5 DONE in {time.time()-t0:.1f}s -> {out_json}", flush=True)
     return results
 
 
 def run_irregular_and_drift(tag, bin_path, onnx_path, out_json):
     """Test ms=17 (60fps spike), ms=80/81 cliff, and 300-frame long-rollout hidden-state stability on W8A16!"""
-    if Path(out_json).exists():
-        return json.loads(Path(out_json).read_text())
+    clips = sorted(RC_DIR.glob('cadence--*Dancers*.npz'))
+    if not clips:
+        raise FileNotFoundError(f"No cadence Dancers clip in {RC_DIR}")
+    cache = evaluation_cache(out_json, 'drift', [bin_path, onnx_path, *clips], tag=tag)
+    cached = cache.load_json()
+    if cached is not None:
+        return cached
     lib = ctypes.CDLL(str(RUNNER_SO))
     lib.qnn_open.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p]
     lib.qnn_open.restype = ctypes.c_void_p
@@ -351,7 +380,7 @@ def run_irregular_and_drift(tag, bin_path, onnx_path, out_json):
     opt = ort.SessionOptions(); opt.intra_op_num_threads = 4
     sess = ort.InferenceSession(str(onnx_path), sess_options=opt, providers=['CPUExecutionProvider'])
 
-    p = next(RC_DIR.glob('cadence--*Dancers*.npz'))
+    p = clips[0]
     with np.load(p) as z:
         rgb_d = z['rgb']
 
@@ -392,16 +421,22 @@ def run_irregular_and_drift(tag, bin_path, onnx_path, out_json):
         long_120f_span_ratio=float(np.ptp(np.percentile(qd_l[-10:, ::5, ::5], [5, 95])) / max(1e-6, float(np.ptp(np.percentile(qd_l[:10, ::5, ::5], [5, 95]))))),
     )
     lib.qnn_close(h_q)
-    Path(out_json).write_text(json.dumps(res, indent=2))
+    cache.save_json(res)
     print(f"[{tag}] irregular & 120f drift: ms17_dMAE={res['ms17_depth_rel_mae']:.5f} ms17_sMAE={res['ms17_state_mae']:.5f} sat98={res['long_120f_state_sat98_pct']:.2f}% drift={drift:.5f}", flush=True)
     return res
 
 
 def run_sensor_q_fast(tag, bin_path, out_json, workers=6):
     """Run legacy sensorq (24 NYU + 4 TUM sequences incl. 3_walking_static) in full W8A16 closed-loop!"""
-    if Path(out_json).exists():
-        return json.loads(Path(out_json).read_text())
-    sys.path.insert(0, str(R4_DIR))
+    cache = evaluation_cache(out_json, 'sensorq', [
+        bin_path, R4_DIR / 'sensor4.npz', R4_DIR / 'physical4.py',
+        R4_DIR / 'gt_metrics.py', R4_DIR / 'motion_truth.py'
+    ], tag=tag, workers=workers)
+    cached = cache.load_json()
+    if cached is not None:
+        return cached
+    if str(R4_DIR) not in sys.path:
+        sys.path.append(str(R4_DIR))
     from physical4 import single, sequence
 
     with np.load(R4_DIR / 'sensor4.npz') as z:
@@ -430,18 +465,25 @@ def run_sensor_q_fast(tag, bin_path, out_json, workers=6):
         else:
             tum[s] = sequence(y, z_gt, rgb, s)
     res = dict(nyu=nyu, tum=tum)
-    Path(out_json).write_text(json.dumps(res, indent=2))
+    cache.save_json(res)
     print(f"[{tag}] sensorq DONE in {time.time()-t0:.1f}s | nyu_mae={np.mean([v['inv_mae'] for v in nyu.values()]):.5f} tum_mae={np.mean([v['inv_mae'] for v in tum.values()]):.5f} walk_trans={tum['3_walking_static']['transition_strength']:.4f}", flush=True)
     return res
 
 
 def run_legacy_long_q_fast(tag, bin_path, onnx_path, out_json, workers=8):
     """Run legacy 11x12f long_q using fast persistent qnn_seq_runner.so (bit-exact to stage0_quant_audit.py)."""
-    if Path(out_json).exists():
-        return json.loads(Path(out_json).read_text())
+    plan_path = R4_DIR / 'R4-review/long_q/plan.json'
+    plan = json.loads(plan_path.read_text())
+    clips = [RC_DIR / (rec['key'] + '.npz') for rec in plan.values()]
+    if not clips:
+        raise ValueError(f"Empty long_q plan in {plan_path}")
+    cache = evaluation_cache(out_json, 'long_q', [bin_path, onnx_path, plan_path, *clips],
+                             replay=True, tag=tag, workers=workers)
+    cached = cache.load_json()
+    if cached is not None:
+        return cached
     fn_3ba = load_replay(R4_DIR / 'host/replay.so')
     fn_976 = load_replay(R4_DIR / 'h976/replay.so')
-    plan = json.loads((R4_DIR / 'R4-review/long_q/plan.json').read_text())
     jobs = []
     meta_map = {}
     for dom, rec in plan.items():
@@ -465,7 +507,7 @@ def run_legacy_long_q_fast(tag, bin_path, onnx_path, out_json, workers=8):
                 fp32_976=eval_player_replay(fp_d, rgb, vis, fl, skip, fn_976),
                 w8a16_976=eval_player_replay(q_d, rgb, vis, fl, skip, fn_976),
             )
-    Path(out_json).write_text(json.dumps(results, indent=2))
+    cache.save_json(results)
     print(f"[{tag}] legacy long_q DONE in {time.time()-t0:.1f}s -> {out_json}", flush=True)
     return results
 

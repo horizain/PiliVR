@@ -27,8 +27,6 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-import sys
-sys.path.insert(0, '/mnt/d/Pico_Dev/PiliVR_DA2_Opt/r5_depth_1225')
 from r5_model import (
     H, W, decay_r1, fq_weight_per_channel, fq_weight_per_tensor, ActFakeQuant, R5TemporalHead
 )

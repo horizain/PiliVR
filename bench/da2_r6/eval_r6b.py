@@ -7,24 +7,33 @@ Compares R6B_preqat1600 & R6B_qat1800 head-to-head against R3, R3-PC, R4, R5_v2,
   5. Real W8A16 strictly unseen Blind-R5 (31 clips x 24f = 744 frames, all 10 domains) with full paired stats
   6. Real W8A16 HUD & Stage-Strobe stress test (10 domains)
 """
-import os, sys, json, time
+import json
 from pathlib import Path
+from da2_paths import R4_DIR, R5_DIR, R6_DIR
 from collections import defaultdict
 import numpy as np
 
-sys.path.insert(0, '/mnt/d/Pico_Dev/PiliVR_DA2_Opt/r5_depth_1225')
-sys.path.insert(0, '/mnt/d/Pico_Dev/PiliVR_DA2_Opt/r6_depth_1225')
 import r5_local_eval as ev
 import run_r5v2_full_eval as sc
-import r6_export as r6e
+from model_pipeline import prepare_candidates
 import stage0_r6_gates_clean as g0
 
-R4_DIR = Path('/mnt/d/Pico_Dev/PiliVR_DA2_Opt/r4_depth_1225')
-R5_DIR = Path('/mnt/d/Pico_Dev/PiliVR_DA2_Opt/r5_depth_1225')
-R6_DIR = Path('/mnt/d/Pico_Dev/PiliVR_DA2_Opt/r6_depth_1225')
-CAL_DIR = R5_DIR / 'r5_calib_clips'
 EV_OUT = R6_DIR / 'eval_r6b'
-EV_OUT.mkdir(parents=True, exist_ok=True)
+
+
+def r6a_result(metric):
+    # New runs may select pre-QAT or use a different training schedule.
+    folder = R6_DIR / 'eval_r6a'
+    winner = folder / 'winner.json'
+    if winner.is_file():
+        tag = json.loads(winner.read_text())['tag']
+    else:
+        # Old archives only evaluated the winning model on the blind set.
+        matches = list(folder.glob('R6A_*_blind_r5.json'))
+        if len(matches) != 1:
+            raise FileNotFoundError(f"Run eval_r6a.py to identify the winner in {folder}")
+        tag = matches[0].name.removesuffix('_blind_r5.json')
+    return folder / f'{tag}_{metric}.json'
 
 
 def print_6gen_summary(r6b_tags):
@@ -36,7 +45,7 @@ def print_6gen_summary(r6b_tags):
         'R3-PC': json.loads((R5_DIR / 'stage0/R3-PC_long_q.json').read_text()),
         'R4':    json.loads((R4_DIR / 'R4-review/long_q/selected.json').read_text()),
         'R5_v2': json.loads((R5_DIR / 'eval_r5v2/R5_v2_long_q.json').read_text()),
-        'R6-A':  json.loads((R6_DIR / 'eval_r6a/R6A_qat1800_long_q.json').read_text()),
+        'R6-A':  json.loads(r6a_result('long_q').read_text()),
     }
     for t in r6b_tags:
         p = EV_OUT / f'{t}_long_q.json'
@@ -60,7 +69,7 @@ def print_6gen_summary(r6b_tags):
         ('R3-PC', R5_DIR / 'baselines/R3-PC_sensorq.json'),
         ('R4',    R4_DIR / 'R4-review/sensorq/selected.json'),
         ('R5_v2', R5_DIR / 'eval_r5v2/R5_v2_sensorq.json'),
-        ('R6-A',  R6_DIR / 'eval_r6a/R6A_qat1800_sensorq.json'),
+        ('R6-A',  r6a_result('sensorq')),
     ] + [(t, EV_OUT / f'{t}_sensorq.json') for t in r6b_tags]
     for k, fp in sq_files:
         if not fp.exists(): continue
@@ -77,7 +86,7 @@ def print_6gen_blind_r5(w_tag):
     b_r3p = json.loads((R5_DIR / 'baselines/R3-PC_blind_r5.json').read_text())
     b_r4  = json.loads((R5_DIR / 'baselines/R4_blind_r5.json').read_text())
     b_r5  = json.loads((R5_DIR / 'eval_r5v2/R5_v2_blind_r5.json').read_text())
-    b_r6a = json.loads((R6_DIR / 'eval_r6a/R6A_qat1800_blind_r5.json').read_text())
+    b_r6a = json.loads(r6a_result('blind_r5').read_text())
     b_r6b = json.loads((EV_OUT / f'{w_tag}_blind_r5.json').read_text())
     keys = sorted(b_r6b.keys())
 
@@ -111,31 +120,15 @@ def print_6gen_blind_r5(w_tag):
 
 
 def main():
-    cands_dirs = []
-    if (R6_DIR / 'R6_B/backbone.safetensors').exists():
-        cands_dirs.append(('R6B_qat', R6_DIR / 'R6_B'))
-    if (R6_DIR / 'R6_B/pre_qat/backbone.safetensors').exists():
-        cands_dirs.append(('R6B_preqat', R6_DIR / 'R6_B/pre_qat'))
-    assert cands_dirs, "No R6_B checkpoints found!"
+    cands = prepare_candidates('R6_B')
+    if not cands:
+        return
+    EV_OUT.mkdir(parents=True, exist_ok=True)
+    for tag, bp, _ in cands:
+        work = bp.parent / 'workdir.txt'
+        if work.is_file() and (Path(work.read_text().strip()) / 'da2_r1_518_net.json').is_file():
+            print(f"[{tag}] HTP V69 net stats: {json.dumps(g0.inspect_net(work))}", flush=True)
 
-    # 1. Export ONNX + lossless SmoothQuant-V & verify 10-step closed-loop parity!
-    for tag, d in cands_dirs:
-        if not (d / 'da2_r1_518.onnx').exists():
-            print(f"\n>>> [EXPORT] {tag} ({d}) <<<", flush=True)
-            r6e.export_r6(str(d), smooth_v=True)
-
-    # 2. Compile QNN HTP V69 binaries (160-frame closed-loop calib, --use_per_channel_quantization)
-    cands = []
-    for tag, d in cands_dirs:
-        bp = d / 'qnn/da2_r1_518_htp_v69.bin'
-        if not bp.exists():
-            print(f"\n>>> [COMPILE V69] {tag} <<<", flush=True)
-            ev.build_r5_qnn_context(d / 'da2_r1_518.onnx', d / 'qnn', CAL_DIR, extra_flags=('--use_per_channel_quantization',), max_calib=160)
-        net_info = g0.inspect_net(d / 'qnn/workdir.txt')
-        print(f"[{tag}] HTP V69 net stats: {json.dumps(net_info)}", flush=True)
-        cands.append((tag, bp, d / 'da2_r1_518.onnx'))
-
-    # 3. Evaluate BOTH on real W8A16 long_q + sensorq
     for tag, bp, ox in cands:
         print(f"\n>>> [W8A16 EVAL] {tag}: long_q + sensorq <<<", flush=True)
         ev.run_legacy_long_q_fast(tag, bp, ox, EV_OUT / f'{tag}_long_q.json', workers=8)

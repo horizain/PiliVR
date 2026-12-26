@@ -9,17 +9,17 @@ Supports:
 """
 import os, sys, json, hashlib, argparse
 from pathlib import Path
+from da2_paths import CALIB_DIR
 import numpy as np
 import onnx
 import onnxruntime as ort
 from onnx import helper as H, numpy_helper as N, TensorProto as T
 from safetensors.numpy import load_file
 
-sys.path.insert(0, '/mnt/d/Pico_Dev/PiliVR_DA2_Opt/r5_depth_1225')
 import r5_export as r5e
+from artifact_cache import atomic_write
 
 BASE_ONNX = r5e.BASE_ONNX
-CALIB_DIR = Path('/mnt/d/Pico_Dev/PiliVR_DA2_Opt/r5_depth_1225/r5_calib_clips')
 
 
 def inject_asymmetric_k_l2norm(graph, weights, k_l2norm_layers):
@@ -158,6 +158,8 @@ def apply_lossless_smoothquant_v(model, n_calib=16, alpha_v=0.70):
     opt = ort.SessionOptions(); opt.intra_op_num_threads = 4
     sess = ort.InferenceSession(m_probe.SerializeToString(), sess_options=opt, providers=['CPUExecutionProvider'])
     calib_npzs = sorted(CALIB_DIR.glob('*.npz'))[::max(1, len(list(CALIB_DIR.glob('*.npz'))) // n_calib)][:n_calib]
+    if not calib_npzs:
+        raise FileNotFoundError(f"No SmoothQuant calibration clips in {CALIB_DIR}")
     h0 = np.zeros((1, 16, 21, 37), np.float32)
 
     v_max = [np.zeros(384, np.float32) for _ in range(12)]
@@ -195,8 +197,39 @@ def apply_lossless_smoothquant_v(model, n_calib=16, alpha_v=0.70):
     return gains
 
 
+def load_probe(root):
+    path = Path(root) / 'probe.npz'
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing {path}. Generate it from this checkpoint with r6_probe.py.")
+    shapes = {'rgb': (10, 294, 518, 3), 'ms': (10,), 'depth': (10, 294, 518), 'state': (10, 16, 21, 37)}
+    with np.load(path) as z:
+        probe = {key: z[key] for key in shapes}
+    for key, shape in shapes.items():
+        if probe[key].shape != shape or not np.isfinite(probe[key]).all():
+            raise ValueError(f"Invalid {key} probe in {path}")
+    if probe['rgb'].dtype != np.uint8 or not np.array_equal(probe['rgb'][7], probe['rgb'][8]):
+        raise ValueError(f"Expected uint8 video with identical frames 7 and 8 in {path}")
+    return probe
+
+
+def verify_parity(sess, probe):
+    h = np.zeros((1, 16, 21, 37), 'f')
+    errs, outs = [], []
+    for i, ms in enumerate(probe['ms']):
+        beta = np.float32(np.exp(-ms / 180.0) if 0 < ms <= 80 else 0.0)
+        im = probe['rgb'][i:i + 1].transpose(0, 3, 1, 2).astype('f')
+        out, h = sess.run(None, {'image_rgb_u8': im, 'state_in': h * beta})
+        outs.append(out[0, 0])
+        errs.append([np.max(np.abs(out[0, 0] - probe['depth'][i])), np.max(np.abs(h[0] - probe['state'][i]))])
+    maxima = np.max(errs, axis=0)
+    if not np.isfinite(maxima).all() or np.max(maxima) >= 0.006:
+        raise ValueError(f"R6 PyTorch/ONNX parity failed: {maxima}")
+    return dict(torch_max=maxima.tolist(), static_7_8_maxdiff=float(np.max(np.abs(outs[8] - outs[7]))))
+
+
 def export_r6(run_dir, smooth_v=True):
     root = Path(run_dir)
+    probe = load_probe(root)
     cfg = json.loads((root / 'config.json').read_text())
     arch = cfg.get('arch', 'r5_convgru_v2')
     k_l2_layers = cfg.get('k_l2norm_layers', list(range(12)))
@@ -220,7 +253,7 @@ def export_r6(run_dir, smooth_v=True):
 
     onnx.checker.check_model(m)
 
-    # Verify raw FP32 parity BEFORE SmoothQuant-V (and also AFTER SmoothQuant-V!)
+    # Verify the final graph, including SmoothQuant when enabled.
     if smooth_v:
         smooth_gains = apply_lossless_smoothquant_v(m)
         onnx.checker.check_model(m)
@@ -228,35 +261,20 @@ def export_r6(run_dir, smooth_v=True):
         smooth_gains = []
 
     out_onnx = root / 'da2_r1_518.onnx'
-    onnx.save(m, str(out_onnx))
+    graph = m.SerializeToString()
 
     opt = ort.SessionOptions(); opt.intra_op_num_threads = 4
-    sess = ort.InferenceSession(str(out_onnx), sess_options=opt, providers=['CPUExecutionProvider'])
+    sess = ort.InferenceSession(graph, sess_options=opt, providers=['CPUExecutionProvider'])
     metrics = dict(
         arch=arch, k_l2norm_layers=k_l2_layers, enable_cross_frame=enable_cf,
         smooth_v_gains=smooth_gains, patch_stats=patch_stats,
-        onnx_sha=r5e.sha256_file(out_onnx),
+        onnx_sha=hashlib.sha256(graph).hexdigest(),
     )
 
-    if (root / 'probe.npz').exists():
-        with np.load(root / 'probe.npz') as z:
-            h = np.zeros((1, 16, 21, 37), 'f')
-            errs = []
-            outs = []
-            for i, ms in enumerate(z['ms']):
-                beta = np.float32(np.exp(-ms / 180.0) if 0 < ms <= 80 else 0.0)
-                im = z['rgb'][i:i + 1].transpose(0, 3, 1, 2).astype('f')
-                out, h = sess.run(None, {'image_rgb_u8': im, 'state_in': h * beta})
-                outs.append(out[0, 0])
-                errs.append([float(np.max(np.abs(out[0, 0] - z['depth'][i]))), float(np.max(np.abs(h[0] - z['state'][i])))])
-            metrics['torch_max'] = np.max(errs, 0).tolist()
-            if len(outs) >= 9 and np.array_equal(z['rgb'][7], z['rgb'][8]):
-                metrics['static_7_8_maxdiff'] = float(np.max(np.abs(outs[8] - outs[7])))
-            print(f"R6 PyTorch <-> ONNX closed-loop max diff: depth={metrics['torch_max'][0]:.6f}, state={metrics['torch_max'][1]:.6f}, static78={metrics.get('static_7_8_maxdiff')}", flush=True)
-            assert max(metrics['torch_max']) < 0.006, f"R6 Parity failed: {metrics['torch_max']}"
-
-    (root / 'onnx.json').write_text(json.dumps(metrics, indent=2))
-    print("R6 Export & Verification PASS!", flush=True)
+    metrics.update(verify_parity(sess, probe))
+    atomic_write(out_onnx, graph)
+    atomic_write(root / 'onnx.json', json.dumps(metrics, indent=2).encode())
+    print(f"R6 export passed ten-step PyTorch/ONNX parity: {metrics['torch_max']}", flush=True)
 
 
 if __name__ == '__main__':

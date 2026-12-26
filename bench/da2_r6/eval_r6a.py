@@ -3,19 +3,16 @@ Compares R6_A_preqat1400 vs R6_A_qat1800 on long_q + sensorq against R3, R3-PC, 
 then runs full Blind-R5 (31 clips x 24f = 744 W8A16 frames) + irregular/120f drift + W8A16 HUD/Strobe stress
 on the winning R6-A checkpoint!
 """
-import os, sys, json, time, subprocess
-from pathlib import Path
+import json, time, subprocess
+from artifact_cache import atomic_write
+from da2_paths import R4_DIR, R5_DIR, R6_DIR
 import numpy as np
 
-sys.path.insert(0, '/mnt/d/Pico_Dev/PiliVR_DA2_Opt/r5_depth_1225')
 import r5_local_eval as ev
 import run_r5v2_full_eval as sc
+from model_pipeline import prepare_candidates
 
-R4_DIR = Path('/mnt/d/Pico_Dev/PiliVR_DA2_Opt/r4_depth_1225')
-R5_DIR = Path('/mnt/d/Pico_Dev/PiliVR_DA2_Opt/r5_depth_1225')
-R6_DIR = Path('/mnt/d/Pico_Dev/PiliVR_DA2_Opt/r6_depth_1225')
 EV_OUT = R6_DIR / 'eval_r6a'
-EV_OUT.mkdir(parents=True, exist_ok=True)
 
 
 def wait_for_r5v2_eval():
@@ -79,11 +76,11 @@ def summarize_cands(tags):
 
 
 def main():
+    cands = prepare_candidates('R6_A')
+    if not cands:
+        return
+    EV_OUT.mkdir(parents=True, exist_ok=True)
     wait_for_r5v2_eval()
-    cands = [
-        ('R6A_preqat1400', R6_DIR / 'R6_A/pre_qat/qnn/da2_r1_518_htp_v69.bin', R6_DIR / 'R6_A/pre_qat/da2_r1_518.onnx'),
-        ('R6A_qat1800',    R6_DIR / 'R6_A/qnn/da2_r1_518_htp_v69.bin',         R6_DIR / 'R6_A/da2_r1_518.onnx'),
-    ]
     for tag, bp, ox in cands:
         print(f"\n>>> Evaluating {tag} on long_q + sensorq (W8A16) <<<", flush=True)
         ev.run_legacy_long_q_fast(tag, bp, ox, EV_OUT / f'{tag}_long_q.json', workers=8)
@@ -109,6 +106,7 @@ def main():
     # Run W8A16 HUD/Strobe stress test on winner (reusing R5_v2 + R4 reference from eval_r5v2!)
     sc.run_w8a16_hud_strobe_stress({w_tag: w_bp}, EV_OUT / f'{w_tag}_hud_strobe_w8a16.json')
     sc.print_full_scorecard(w_tag, w_ox.parent, EV_OUT)
+    atomic_write(EV_OUT / 'winner.json', json.dumps({'tag': w_tag}).encode())
 
 
 if __name__ == '__main__':
