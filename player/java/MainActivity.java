@@ -45,6 +45,7 @@ public final class MainActivity extends Activity {
     private native void shutdown();
     private native void recenter();
     native void newFrame();
+    native void frameCounters(long[] counts);
     private native void newSubtitle();
     private native void danmakuMode(boolean enabled);
     native void newDanmaku();
@@ -119,6 +120,7 @@ public final class MainActivity extends Activity {
         public void run(){
             if(dead)return;
             long now=SystemClock.uptimeMillis();
+            if(video!=null&&booted)video.pollFrames(now);
             if(resumed){
                 if(video!=null&&!menu&&now>=saveAt){video.save();saveAt=now+10000;}
                 if(video!=null&&now>=statsAt&&(Flags.TEST||allowed())){
@@ -152,7 +154,7 @@ public final class MainActivity extends Activity {
         if(getIntent().hasExtra("hudMask"))
             hudMaskEnabled=getIntent().getBooleanExtra("hudMask",hudMaskEnabled);
         browser=new AndroidPortal(this);
-        danmakuOverlay=new DanmakuOverlay(()->video!=null?video.time():0L, ()->{if(booted&&!dead)newDanmaku();});
+        danmakuOverlay=new DanmakuOverlay();
         danmakuOverlay.setConfig(browser.danmakuConfig());
         display=new ScreenSettings(library.prefs.getInt("eye",2400),library.prefs.getInt("screenWidth",52),
             library.prefs.getInt("screenDistance",31));
@@ -308,7 +310,11 @@ public final class MainActivity extends Activity {
         st.setDefaultBufferSize(1920,1080);
         // Keep draining output across a decoder handover, including VLC's final clear frame.
         // Replacing the listener can strand a buffer and suppress future frame notifications.
-        st.setOnFrameAvailableListener(t->{if(!dead)newFrame();},new Handler(frames.getLooper()));
+        st.setOnFrameAvailableListener(t->{
+            if(dead)return;
+            danmakuOverlay.onVideoFrame(SystemClock.uptimeMillis());
+            newFrame();
+        },new Handler(frames.getLooper()));
         nativeUsesTextures=true;
         texture=st;return st;
     }
@@ -421,11 +427,15 @@ public final class MainActivity extends Activity {
         if(!booted||dead||browser==null)return;
         if(theaterActive()){
             SceneSnapshot snap=browser.snapshot();
+            danmakuOverlay.setViewport(video.aspect,snap.getCoverFit());
             theaterLayout(snap.getMode()==AppMode.THEATER_DUAL,snap.getPlaylistVisible(),snap.getSettingsVisible(),snap.getDockVisible(),snap.getCoverFit());
         }else{
+            if(video!=null)danmakuOverlay.setViewport(video.aspect,false);
             theaterLayout(false,false,false,false,false);
         }
     }
+    void onVideoPosition(long ms){danmakuOverlay.onPosition(ms);}
+    void onVideoSeek(long ms){danmakuOverlay.onSeek(ms);}
     private void syncAudioSync(){
         if(video==null||browser==null)return;
         boolean active3d=strength>0&&video.resolvedStereoMode()==0&&video.stereoOverride!=Playback.STEREO_2D;
@@ -436,7 +446,7 @@ public final class MainActivity extends Activity {
     }
     private void syncDanmakuNative(){
         if(booted&&!dead&&browser!=null){
-            boolean on=browser.danmakuEnabled()&&video!=null&&video.item!=null&&(!video.item.getLocal());
+            boolean on=!ended&&browser.danmakuEnabled()&&video!=null&&video.item!=null&&(!video.item.getLocal());
             Log.i(TAG,"DANMAKU sync on="+on+" enabled="+browser.danmakuEnabled()+" hasItem="+(video!=null&&video.item!=null)
                 +" cid="+(video!=null&&video.item!=null?video.item.getCid():0L));
             danmakuMode(on);
@@ -518,6 +528,7 @@ public final class MainActivity extends Activity {
                 }
                 if(action==Cinema.DOCK_LOCAL){exitTheaterToRoute(Route.LOCAL);return;}
                 if(action==Cinema.DOCK_FOCUS){browser.getUi().setFocusMode(true);syncTheaterNative();hidePlayback();return;}
+                if(action==Cinema.DOCK_DECODER){if(video!=null)video.switchDecoder();return;}
                 if(action==Cinema.DOCK_DANMAKU){
                     boolean next=!browser.danmakuEnabled();
                     browser.getUi().setDanmakuEnabled(next);
@@ -781,10 +792,11 @@ public final class MainActivity extends Activity {
     private void commitSeek(){
         if(video==null){seekPreview=-1;return;}
         long target=seekPreview;seekPreview=-1;
-        if(danmakuOverlay!=null)danmakuOverlay.onSeek(target);
         if(ended||video.ended){
             ended=false;
             video.open(video.key,false,video.item,video.network,target);
+            onVideoSeek(target);
+            syncDanmakuNative();
             sync();
         }else video.seekTo(target);
     }
@@ -795,6 +807,9 @@ public final class MainActivity extends Activity {
         return Math.max(8000,Math.min(12500,Math.round(tenths*10000f/systemTenths)));
     }
     private void applyConfig(){
+        // The depth view requests inference even at zero disparity. Switch back to
+        // plain playback on entering 2D; the depth button can still opt in explicitly.
+        if(strength==0&&inspection!=0){inspection=0;inspectDepth(0);}
         config(mode,strength,baseline(virtualTenths),spaceDepth,convBiasSteps*6);
         applyImmersiveConfig();
     }
@@ -950,6 +965,10 @@ public final class MainActivity extends Activity {
             pendingItem=null;pendingTracks=null;pendingTime=-1;
             activeVideo(allowed());
             video.open(key,resume,info,tracks,start);
+            if(info==null||info.getLocal()){
+                danmakuOverlay.close();
+                syncDanmakuNative();
+            }
         }
         boolean run=allowed();
         activeVideo(run);
@@ -988,12 +1007,14 @@ public final class MainActivity extends Activity {
             long startPos=video!=null?video.startAt:Math.max(0L,ms);
             if(item.isLive())danmakuOverlay.openLive(item,browser.api());
             else if(!item.getLocal()&&item.getCid()>0)danmakuOverlay.openVod(item,browser.api(),startPos);
-            else danmakuOverlay.close();
+            else if(!item.getLocal())danmakuOverlay.close();
             danmakuOverlay.setPlaying(allowed()&&!paused&&!ended);
         }
         syncDanmakuNative();reveal(5200);
     }
     void ended(){
+        danmakuOverlay.setPlaying(false);
+        danmakuMode(false);
         if(browser!=null&&video!=null&&!video.isLive&&video.started)browser.reportCloudHistory(video.item,video.time());
         if(video!=null&&!video.isLive&&browser!=null&&browser.autoNext()&&browser.getUi().playNextInTheater()){
             message("自动连播下一集");return;
@@ -1122,6 +1143,8 @@ public final class MainActivity extends Activity {
     void error(String message){
         failure=message;paused=true;
         Log.e(TAG,message);
+        if(danmakuOverlay!=null)danmakuOverlay.setPlaying(false);
+        if(theaterActive())browser.getUi().setFocusMode(false);
         activeVideo(false);
         if(video!=null)video.active(false);
         reveal(10000);
@@ -1141,6 +1164,7 @@ public final class MainActivity extends Activity {
         if(theaterActive()&&!quickSettings){
             browser.beginFrame();
             SceneSnapshot snap=browser.snapshot();
+            danmakuOverlay.setViewport(video.aspect,snap.getCoverFit());
             theaterLayout(snap.getMode()==AppMode.THEATER_DUAL,snap.getPlaylistVisible(),snap.getSettingsVisible(),snap.getDockVisible(),snap.getCoverFit());
             if(snap.getPlaylistVisible()){
                 playlistPanel(hud.drawPlaylist(this),hud.playlistTargets());
@@ -1493,7 +1517,7 @@ public final class MainActivity extends Activity {
             if(!menu&&ready){
                 if(hidden){playFocus=0;reveal(6000);return;}
                 int action=theaterActive()
-                    ?Cinema.navigate(browser.snapshot().getSettingsVisible(),playFocus,0,strength,true)
+                    ?Cinema.navigate(browser.snapshot().getSettingsVisible(),playFocus,0,strength,true,video.localDecoderAvailable())
                     :Cinema.navigate(quickSettings,playFocus,0,strength);
                 onPointer(panelKind(),action,0,0);
                 return;
@@ -1550,7 +1574,7 @@ public final class MainActivity extends Activity {
             strength=strength==0?savedStrength:0;applyConfig();syncAudioSync();
             message(strength==0?"2D 原画":"实时 3D 已开启");
         }else if(key>=LEFT&&key<=DOWN){
-            if(theaterActive())playFocus=Cinema.navigate(browser.snapshot().getSettingsVisible(),hidden?0:playFocus,key,strength,true);
+            if(theaterActive())playFocus=Cinema.navigate(browser.snapshot().getSettingsVisible(),hidden?0:playFocus,key,strength,true,video.localDecoderAvailable());
             else playFocus=Cinema.navigate(quickSettings,hidden?0:playFocus,key,strength);
             reveal(6500);
         }else if(key==OK){

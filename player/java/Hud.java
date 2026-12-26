@@ -317,6 +317,8 @@ final class Hud {
             v==null||!v.started?"正在打开影片…":a.muted?"测试静音":"";
         if(a.failure.isEmpty()&&a.noteUntil>SystemClock.uptimeMillis())status=a.note;
         if(a.seekPreview>=0)status="松开跳转    "+time(t);
+        if(status.isEmpty()&&!a.paused&&v!=null&&!v.cadence.isEmpty())
+            status=v.cadence+(a.rateTenths>0?" · 屏幕 "+rate(a):"");
         boolean expanded=a.quickSettings||(a.theaterActive()&&a.browser.snapshot().getSettingsVisible());
         return new NowPlaying(title,t,v!=null?v.duration():0,a.paused,a.ended,
             a.seekPreview>=0,status,a.mode,a.strength,a.inspection,a.actualEye>0?a.actualEye:a.display.eye,
@@ -329,7 +331,8 @@ final class Hud {
             a.browser!=null?a.browser.danmakuArea():0.50f,
             a.video!=null&&a.video.isLive,
             a.browser!=null&&a.browser.passthroughMode(),
-            a.ldiMode, a.contentPreset, a.hudMaskEnabled);
+            a.ldiMode, a.contentPreset, a.hudMaskEnabled,
+            v!=null&&v.localDecoderAvailable(),v!=null&&v.softwareDecoder());
     }
     void bar(MainActivity a) {
         NowPlaying view=buildNowPlaying(a);

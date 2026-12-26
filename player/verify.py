@@ -25,9 +25,11 @@ def screen_logic():
     with tempfile.TemporaryDirectory(dir=BUILD) as d:
         subprocess.run([JAVA/"javac.exe","-encoding","UTF-8","-d",d,
                         ROOT/"java/ScreenSettings.java",ROOT/"tests/ScreenSettingsTest.java",
-                        ROOT/"java/VideoLayout.java",ROOT/"tests/VideoLayoutTest.java"],check=True)
+                        ROOT/"java/VideoLayout.java",ROOT/"tests/VideoLayoutTest.java",
+                        ROOT/"java/PlaybackTiming.java",ROOT/"tests/PlaybackTimingTest.java"],check=True)
         subprocess.run([JAVA/"java.exe","-cp",d,"dev.pilivr.zipplayer.ScreenSettingsTest"],check=True)
         subprocess.run([JAVA/"java.exe","-cp",d,"dev.pilivr.zipplayer.VideoLayoutTest"],check=True)
+        subprocess.run([JAVA/"java.exe","-cp",d,"dev.pilivr.zipplayer.PlaybackTimingTest"],check=True)
 
 def package(path=None):
     if path is None:path=APK

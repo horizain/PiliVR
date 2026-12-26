@@ -63,10 +63,11 @@ def status():
         if re.fullmatch(r"AUTH stage=[A-Z_]{2,24} code=-?\d{1,10}",msg):
             auth.append(t+" "+msg)
             continue
-        if not msg.startswith(("VIDEO stream=","DELIVERY samples=","XR focused=","WINDOW film=",
+        if not msg.startswith(("VIDEO stream=","CADENCE stream=","LOCAL stream=","DELIVERY samples=","XR focused=","WINDOW film=",
                                "DEPTH rendered=","HUD hidden","STATS stream=","IME inline","FOCUS ")):continue
         # Only print allowlisted counts, switches, durations and dimensions.
         keys=set("stream mode level frames skipped fps avg max infer inferred ncnn mot dispHostMs pts misses waits prefetched trackFps signalFps graphMs scale eye samples omitted latchToEndAvg p95 focused display newVideo HUD menu rate film resize width distance rendered view source paused lost shown played focus requested".split())
+        keys.update(("latchFps","outputFps","presentFps","software","decoderError","started","latched","video"))
         parts=[s for s in msg.split() if s.split("=")[0] in keys and
                re.fullmatch(r"\w+=(?:true|false|[0-9.]+(?:x\d+)?)",s)]
         label=msg.split()[0]

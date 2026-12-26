@@ -13,6 +13,17 @@ from verify import video_windows
 class VideoTiming(unittest.TestCase):
     window = "VIDEO stream=1 mode=518 frames=90 inferred=90 fps=30.0 skipped=0"
 
+    def test_status_reports_rates_and_first_frame_without_paths(self):
+        log = ("12-26 12:00:00.000 I/PiliPlayer(  123): CADENCE stream=3 level=0 view=0 trackFps=25.00 "
+               "signalFps=25.00 latchFps=24.98 outputFps=24.98 presentFps=24.97 software=false file=private.mp4\n"
+               "12-26 12:00:01.000 I/PiliPlayer(  123): LOCAL stream=4 decoderError=true latched=0 path=/private\n")
+        with patch.object(collect, "adb", side_effect=["123", log]), patch("builtins.print") as out:
+            collect.status()
+        lines = " ".join(str(call) for call in out.call_args_list)
+        self.assertIn("presentFps=24.97", lines)
+        self.assertIn("decoderError=true latched=0", lines)
+        self.assertNotIn("private", lines)
+
     def test_stages(self):
         trace = "\n".join([
             "GPU_TIMING width=518 stage=disp gpuMs=99.0",

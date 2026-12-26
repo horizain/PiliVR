@@ -21,14 +21,14 @@ import java.util.concurrent.atomic.AtomicInteger;
 import kotlin.Unit;
 
 public final class DanmakuOverlay {
-    interface TimeSource { long nowMs(); }
-
     private static final String TAG = "PiliDanmaku";
-    private static final int WIDTH = 1280, HEIGHT = 720;
+    private static final int HEIGHT = 720;
     private static final long FRAME_MS = 16L;
 
-    private final TimeSource timeSource;
-    private final Runnable onFramePosted;
+    private final PlaybackTiming.VodClock clock = new PlaybackTiming.VodClock();
+    private volatile long positionMs, lastFrameUptimeMs;
+    private volatile int logicalWidth = 1280;
+    private boolean surfaceEmpty;
     private final DanmakuEngine engine = new DanmakuEngine();
     private final HandlerThread thread;
     private final Handler handler;
@@ -49,8 +49,6 @@ public final class DanmakuOverlay {
     private volatile float playbackRate = 1.0f;
     private volatile long displayDelayMs = 0L;
     private volatile long activeCid;
-    private long anchorVideoMs, anchorUptimeMs, lastRawVideoMs, lastSmoothMs;
-    private boolean smoothClockValid;
     private Catalogue api;
 
     private final Runnable drawTick = new Runnable() {
@@ -69,13 +67,7 @@ public final class DanmakuOverlay {
         }
     };
 
-    public DanmakuOverlay(TimeSource timeSource) {
-        this(timeSource, null);
-    }
-
-    public DanmakuOverlay(TimeSource timeSource, Runnable onFramePosted) {
-        this.timeSource = timeSource;
-        this.onFramePosted = onFramePosted;
+    public DanmakuOverlay() {
         Typeface bold = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD);
         strokePaint.setTypeface(bold);
         strokePaint.setStyle(Paint.Style.STROKE);
@@ -136,65 +128,37 @@ public final class DanmakuOverlay {
     }
 
     public void setPlaying(boolean playing) {
-        if (this.playing != playing) smoothClockValid = false;
+        if (this.playing == playing) return;
+        clock.reset();
         this.playing = playing;
         if (playing) kick();
     }
 
     public void setPlaybackRate(float rate) {
         playbackRate = Math.max(0.5f, Math.min(2.0f, rate));
-        smoothClockValid = false;
+        clock.reset();
     }
 
     public void setDisplayDelayMs(long delayMs) { displayDelayMs = Math.max(0L, Math.min(300L, delayMs)); }
 
-    private long smoothVodTimeMs() {
-        long raw = Math.max(0L, (timeSource != null ? timeSource.nowMs() : 0L) - displayDelayMs);
-        long up = SystemClock.uptimeMillis();
-        float rate = playbackRate;
-        boolean jumped = false;
-        if (!smoothClockValid) {
-            anchorVideoMs = raw;
-            anchorUptimeMs = up;
-            lastRawVideoMs = raw;
-            lastSmoothMs = raw;
-            smoothClockValid = true;
-            return raw;
-        }
-        if (raw != lastRawVideoMs) {
-            long predicted = anchorVideoMs + Math.round((up - anchorUptimeMs) * rate);
-            if (raw < lastRawVideoMs - 200L || Math.abs(raw - predicted) > 650L) {
-                // Real seek or large discontinuity
-                anchorVideoMs = raw;
-                anchorUptimeMs = up;
-                lastSmoothMs = raw;
-                jumped = true;
-            } else {
-                // Normal coarse LibVLC tick (~250ms): gently re-anchor without backward jump
-                anchorVideoMs = raw;
-                anchorUptimeMs = up;
-            }
-            lastRawVideoMs = raw;
-        }
-        // Cap free-run to 700ms so danmaku pauses cleanly if video stalls/buffers
-        long dt = Math.max(0L, Math.min(700L, up - anchorUptimeMs));
-        long est = anchorVideoMs + Math.round(dt * rate);
-        if (!jumped && est < lastSmoothMs && (lastSmoothMs - est) < 300L) {
-            est = lastSmoothMs;
-        }
-        lastSmoothMs = est;
-        return est;
+    public void setViewport(float aspect, boolean cover) {
+        logicalWidth = PlaybackTiming.overlayWidth(aspect, cover);
     }
 
-    public void openVod(Video item, Catalogue api) {
-        openVod(item, api, Math.max(0L, timeSource != null ? timeSource.nowMs() : 0L));
+    public void onVideoFrame(long uptimeMs) { lastFrameUptimeMs = uptimeMs; }
+    public void onPosition(long ms) { if (ms >= 0) positionMs = ms; }
+
+    private long smoothVodTimeMs() {
+        return clock.sample(positionMs - displayDelayMs, SystemClock.uptimeMillis(),
+                lastFrameUptimeMs, playbackRate);
     }
 
     public void openVod(Video item, Catalogue api, long initialTimeMs) {
         stopLiveClient();
         int gen = generation.incrementAndGet();
         engine.reset();
-        smoothClockValid = false;
+        positionMs = Math.max(0, initialTimeMs);
+        clock.reset();
         loggedFirstDraw = false;
         synchronized (loadingSegments) {
             loadingSegments.clear();
@@ -261,7 +225,8 @@ public final class DanmakuOverlay {
     }
 
     public void onSeek(long timeMs) {
-        smoothClockValid = false;
+        positionMs = Math.max(0, timeMs);
+        clock.reset();
         engine.seek(Math.max(0L, timeMs));
         if (!isLive && activeMedia) {
             int seg = (int) (Math.max(0L, timeMs) / DanmakuEngine.SEGMENT_MS) + 1;
@@ -278,7 +243,7 @@ public final class DanmakuOverlay {
         isLive = false;
         activeCid = 0L;
         api = null;
-        smoothClockValid = false;
+        clock.reset();
         engine.reset();
         synchronized (loadingSegments) {
             loadingSegments.clear();
@@ -373,15 +338,17 @@ public final class DanmakuOverlay {
             if (s == null || !s.isValid()) return;
             DanmakuConfig cfg = config;
             if (!clearOnly && (!playing || !cfg.getEnabled() || !activeMedia)) return;
+            int width = logicalWidth;
             List<ActiveDanmaku> items = null;
             if (!clearOnly) {
                 long now = isLive ? SystemClock.uptimeMillis() : smoothVodTimeMs();
                 int seg = (int) (Math.max(0L, now) / DanmakuEngine.SEGMENT_MS) + 1;
                 if (!isLive) ensureSegment(seg);
-                items = engine.step(now, WIDTH, HEIGHT, cfg, (text, px) -> {
+                items = engine.step(now, width, HEIGHT, cfg, (text, px) -> {
                     fillPaint.setTextSize(px);
                     return fillPaint.measureText(text);
                 });
+                if (items.isEmpty() && surfaceEmpty) return;
             }
             Canvas c = null;
             try {
@@ -398,6 +365,7 @@ public final class DanmakuOverlay {
                 }
                 if (c == null) return;
                 c.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR);
+                c.scale((float)c.getWidth() / width, (float)c.getHeight() / HEIGHT);
                 if (items != null) {
                     if (!items.isEmpty() && !loggedFirstDraw) {
                         loggedFirstDraw = true;
@@ -424,7 +392,7 @@ public final class DanmakuOverlay {
                 if (c != null) {
                     try {
                         s.unlockCanvasAndPost(c);
-                        if (onFramePosted != null) onFramePosted.run();
+                        surfaceEmpty = items == null || items.isEmpty();
                     } catch (Exception ex) {
                         if (!loggedDrawErr) {
                             loggedDrawErr = true;

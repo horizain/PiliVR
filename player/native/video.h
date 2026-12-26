@@ -510,7 +510,7 @@ struct Movie {
     GLenum sourceFormat = GL_RGBA8; bool sourceFormatProbed = false;
     int rgbW=0, rgbH=0, maxTexSize=4096;
     GLint reduceTransform=-1,reduceMovie=-1,reduce2dSrc=-1,reduceBox2dSrc=-1,reduceBox2dHalf=-1,lumaSrc=-1;
-    GLint stereoTransform=-1,stereoMovie=-1,stereoDepth=-1,stereoOffset=-1;
+    GLint stereoTransform=-1,stereoMovie=-1,flatCrop=-1,flatFade=-1;
     GLint stereo2dMovie=-1,stereo2dDepth=-1,stereo2dOffset=-1,stereo2dConv=-1,stereo2dSbs=-1,stereo2dEye=-1,stereo2dRect=-1,stereo2dEyeOrigin=-1;
     GLint stereo2dInvMovieSize=-1,stereo2dEdgeMode=-1,stereo2dFadeStrength=-1;
     GLint stereo2dBandRange=-1,stereo2dBgFilled=-1,stereo2dFgClean=-1,stereo2dLdiEnabled=-1;
@@ -763,15 +763,19 @@ void main(){
 #extension GL_OES_EGL_image_external_essl3 : require
 precision highp float;
 uniform highp samplerExternalOES movie;
-uniform highp sampler2D depthMap;
 uniform mat4 transform;
-uniform float offset;
+uniform vec2 crop;
+uniform float fade;
 in vec2 uv;
 out vec4 color;
 void main(){
-    float d=offset==0.?0.5:texture(depthMap,vec2(uv.x,1.-uv.y)).r;
-    vec2 p=vec2(clamp(uv.x+offset*(d-.5),0.,1.),uv.y);
-    color=vec4(texture(movie,(transform*vec4(p,0.,1.)).xy).rgb,1.);
+    vec2 p=0.5+(uv-0.5)*crop;
+    float alpha=1.;
+    if(fade>=0.){
+        vec2 a=smoothstep(vec2(0.),max(vec2(.025,.03)*fade,vec2(1e-5)),min(uv,1.-uv));
+        alpha=a.x*a.y;
+    }
+    color=vec4(texture(movie,(transform*vec4(p,0.,1.)).xy).rgb*alpha,alpha);
 }
 )glsl");
         gray=program(R"glsl(#version 300 es
@@ -1517,7 +1521,7 @@ void main(){
         reduceBox2dHalf=uniform(reduceBox2d,"halfTexel");
         lumaSrc=uniform(luma,"src");
         stereoTransform=uniform(stereo,"transform");stereoMovie=uniform(stereo,"movie");
-        stereoDepth=uniform(stereo,"depthMap");stereoOffset=uniform(stereo,"offset");
+        flatCrop=uniform(stereo,"crop");flatFade=uniform(stereo,"fade");
         stereo2dMovie=uniform(stereo2d,"movie");stereo2dDepth=uniform(stereo2d,"depthMap");
         stereo2dOffset=uniform(stereo2d,"offset");stereo2dConv=uniform(stereo2d,"convBase");
         stereo2dSbs=uniform(stereo2d,"sbs");
@@ -2017,6 +2021,27 @@ void main(){
     static float effectiveShift(int strength,int baseline,float sceneScale,int spaceDepth){
         return eyeShift(strength,baseline)*sceneScale*float(std::clamp(spaceDepth,75,135))/100.f;
     }
+    // With no depth preview or packed stereo, both eyes can sample the decoder
+    // directly. The old OES -> RGB -> eye path flipped Y twice and copied a full frame.
+    void drawFlat(Frame& frame,int W,float aspect,bool cover,int edgeMode,float fade){
+        ensureFrame(frame,W);
+        const int H=videoHeight(W);
+        const int w=cover?W:std::clamp(int(std::lround(H*aspect)),1,W);
+        const int h=cover?H:std::clamp(int(std::lround(W/aspect)),1,H);
+        attach(fbo,frame.tex);
+        glClearColor(0,0,0,edgeMode==1?0.f:1.f);glClear(GL_COLOR_BUFFER_BIT);
+        use(stereo,stereoTransform,stereoMovie);
+        const float ratio=cover?float(W)/H/aspect:1.f;
+        glUniform2f(flatCrop,std::min(1.f,ratio),std::min(1.f,1.f/ratio));
+        glUniform1f(flatFade,edgeMode==1?std::clamp(fade/.16f,0.f,8.f):-1.f);
+        for(int i=0;i<2;i++){
+            glViewport(i*W+(W-w)/2,(H-h)/2,w,h);
+            glDrawArrays(GL_TRIANGLES,0,3);
+        }
+        drawSubtitle(W,H,w,h,0.f);
+        drawDanmaku(W,H,w,h,0.f);
+        glcheck("flat video");
+    }
     void draw2d(Frame& frame,GLuint source,GLuint depthTex,int W,float aspect,int strength,
                 int baseline,int inspection,int spaceDepth=100,int sbs=0,float convBase=0.06f,float sceneScale=1.f,
                 const Zip* captured=nullptr,bool coverFit=false,int edgeMode=0,float fadeStrength=0.16f,
@@ -2152,8 +2177,8 @@ void main(){
         if(strength<=0)return 0.f;
         return std::clamp(effectiveShift(strength,app.baseline.load(),1.f,spaceDepth)*0.14f,0.f,0.008f);
     }
-    void drawDanmaku(int W,int H,int w,int h,float disparityShift=0.f){
-        if(!danmakuTexture||!app.danmakuEnabled.load())return;
+    void latchDanmaku(){
+        if(!danmakuTexture)return;
         const auto version=app.danmakuSerial.load();
         if(version!=lastDanmaku||!hasDanmaku){
             glActiveTexture(GL_TEXTURE0);
@@ -2174,6 +2199,10 @@ void main(){
                 }
             }
         }
+    }
+    void drawDanmaku(int W,int H,int w,int h,float disparityShift=0.f){
+        if(!danmakuTexture||!app.danmakuEnabled.load())return;
+        latchDanmaku();
         if(hasDanmaku)captions.overlay(danmakuInput,danmakuTransform,W,H,w,h,disparityShift);
     }
     void drawMid(Frame& frame,GLuint A,GLuint B,GLuint DA,GLuint DB,GLuint F,GLuint R,
@@ -2375,6 +2404,7 @@ void main(){
             const int64_t now=ASurfaceTexture_getTimestamp(texture.get());
             if(latched&&!reset&&now>0&&now==timestamp)return false;
             timestamp=now;latched=true;
+            ++app.latchedFrames;
             return true;
         };
         auto copySource=[&](int index){
@@ -2389,12 +2419,18 @@ void main(){
             if(!pending.valid){
                 std::unique_lock lock(app.workMutex);
                 const bool woken=app.cv.wait_for(lock,100ms,[&]{
-                    return app.quit||app.signaled.load()!=got||app.revision.load()!=serial;
+                    return app.quit||app.signaled.load()!=got||app.revision.load()!=serial||
+                        (danmakuTexture && app.danmakuSerial.load()!=lastDanmaku);
                 });
                 if(!woken && !(!app.playing.load() && vodRing.pendingCount()>0)) continue;
             }
             if(app.quit)break;
+            // A paused movie or depth preview may never call drawDanmaku. Drain the
+            // producer without counting an overlay as a decoded frame or running QNN.
+            if(danmakuTexture && app.danmakuSerial.load()!=lastDanmaku)latchDanmaku();
             const auto rev=app.revision.load(), signal=app.signaled.load();
+            if(!pending.valid && signal==got && rev==serial &&
+               (app.playing.load()||vodRing.pendingCount()==0))continue;
             bool changed=rev!=serial;
             bool signalFresh=signal!=got;
             serial=rev;
@@ -2403,7 +2439,7 @@ void main(){
             int convBias=app.convBias.load();
             int stereoModeNow=std::clamp(app.videoStereoMode.load(),0,3);
             if(stereoModeNow==0&&app.videoSbs.load())stereoModeNow=1;
-            bool interpolation=app.interpolate&&motionReady&&stereoModeNow==0;
+            bool interpolation=app.interpolate&&motionReady&&stereoModeNow==0&&strength>0;
             bool videoSbs=stereoModeNow!=0;
             bool sourceChanged=stream!=lastStream||epoch!=lastEpoch;
             const int captionsNow=app.captionMode.load();
@@ -2417,6 +2453,7 @@ void main(){
                 LOGI("INTERPOLATE active=%d requested=%d capability=%d",interpolation?1:0,app.interpolate?1:0,motionReady?1:0);
             int inspect=app.inspection;
             bool inspectionChanged=lastInspect!=inspect;
+            if(inspectionChanged && strength==0)reset=true;
             lastInspect=inspect;
             // A theater redraw is not a decoder signal. Keep the existing frame,
             // recurrent state and motion history until the next distinct PTS.
@@ -2494,7 +2531,17 @@ void main(){
             const bool coverFit=app.coverFit.load();
             const int edgeMode=app.edgeMode.load();
             const float fadeStrength=app.fadeStrength.load();
-            if(stream==0){latched=false;continue;}
+            if(stream==0){
+                // VLC may still post a clear frame during stop/detach. Consume it
+                // so signaled != got cannot spin the worker after a failed open.
+                if(signalFresh){
+                    got=signal;
+                    glActiveTexture(GL_TEXTURE0);
+                    ASurfaceTexture_updateTexImage(texture.get());
+                }
+                latched=false;
+                continue;
+            }
 
             if(pending.valid){
                 double aiMs=0,ncnnMs=0,motionMs=0,dispHostMs=0; bool cut=false;
@@ -2726,29 +2773,14 @@ void main(){
 
             const auto started=Clock::now();
             const int cur=previousIndex<0?0:(previousIndex+1)&1;
-            copySource(cur);
-            if(videoSbs){
+            if(videoSbs || strength>0 || inspect!=0)copySource(cur);
+            if(videoSbs || (strength==0 && inspect==0)){
                 int slot=reserveFrame();if(slot<0)break;
                 auto& frame=app.frames[slot];
-                draw2d(frame,rgb[cur],0,W,app.aspect.load(),0,baseline,inspect,spaceDepth,stereoModeNow,
+                if(videoSbs)draw2d(frame,rgb[cur],0,W,app.aspect.load(),0,baseline,inspect,spaceDepth,stereoModeNow,
                     0.06f,1.f,nullptr,coverFit,edgeMode,fadeStrength);
-                if(!publish(frame,slot,stream,mode,0,timestamp,count,Clock::now()))break;
-                frames++;++fpsRealCnt;++fpsOutCnt;flushFps(false);
-                if(havePrevious&&timestamp>previousPts){
-                    const int64_t delta=timestamp-previousPts;
-                    if(delta>=1000000LL&&delta<=200000000LL)
-                        sourcePeriod=sourcePeriod?std::llround(.8*double(sourcePeriod)+.2*double(delta)):delta;
-                    app.outputPeriodNs=sourcePeriod;
-                }
-                previousIndex=cur;previousPts=timestamp;havePrevious=true;
-                continue;
-            }
-            if(strength==0 && inspect==0){
-                int slot=reserveFrame();if(slot<0)break;
-                auto& frame=app.frames[slot];
-                draw2d(frame,rgb[cur],0,W,app.aspect.load(),0,baseline,0,spaceDepth,0,
-                    0.06f,1.f,nullptr,coverFit,edgeMode,fadeStrength);
-                if(!publish(frame,slot,stream,mode,0,timestamp,count,Clock::now()))break;
+                else drawFlat(frame,W,app.aspect.load(),coverFit,edgeMode,fadeStrength);
+                if(!publish(frame,slot,stream,mode,0,timestamp,count,started))break;
                 frames++;++fpsRealCnt;++fpsOutCnt;flushFps(false);
                 if(havePrevious&&timestamp>previousPts){
                     const int64_t delta=timestamp-previousPts;

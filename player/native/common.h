@@ -208,6 +208,7 @@ struct App {
     int windowMm=2050,windowWidthMm=2895;
     std::atomic<float> aspect{16.f/9};
     std::atomic<uint64_t> signaled{0},revision{0},produced{0},consumed{0};
+    std::atomic<uint64_t> latchedFrames{0},presentedFrames{0};
     std::atomic<int64_t> outputPeriodNs{0};
     std::atomic<float> realFps{0.f}, interpFps{0.f}, trackFps{0.f};
     std::atomic<bool> interpActive{false};

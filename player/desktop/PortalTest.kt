@@ -991,6 +991,15 @@ object PortalTest {
         checkCinemaBoxes(vBoxes, 1536, 640, "dockVod")
         vImg.flush()
 
+        val (localImg, localTargets) = h.paintDock(baseState.copy(localDecoder = true, softwareDecoder = true,
+            message = "软解 片源 25.0 · 到帧 25.0 · 生成 25.0 · 提交 25.0 FPS · 屏幕 90 Hz"), 1536)
+        val localButtons = localTargets.toList().chunked(5)
+        check(localButtons.any { it[0] == Cinema.DOCK_DECODER } && localButtons.none { it[0] == Cinema.DOCK_DANMAKU })
+        check(Cinema.navigate(false, Cinema.FLAT, 7, 0, true, true) == Cinema.DOCK_DECODER)
+        check(Cinema.navigate(false, Cinema.FLAT, 7, 0, true) == Cinema.DOCK_DANMAKU)
+        checkCinemaBoxes(localButtons, 1536, 640, "dockLocal")
+        localImg.flush()
+
         val (lImg, lRaw) = h.paintDock(baseState.copy(isLive = true), 1536)
         val lBoxes = lRaw.toList().chunked(5)
         val lIds = lBoxes.map { it[0] }.toSet()

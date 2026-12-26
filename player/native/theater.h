@@ -978,6 +978,7 @@ void main(){
             }
             if(fid!=0&&fid!=submittedMovieId){
                 ++changes;
+                ++app.presentedFrames;
                 if(submittedMovieId&&fid>submittedMovieId+1)omitted+=fid-submittedMovieId-1;
                 submittedMovieId=fid;
                 if(app.playing)deliveryMs.push_back(millis(latchedAt));

@@ -16,7 +16,8 @@ data class NowPlaying @JvmOverloads constructor(val title:String, val elapsed:Lo
                       val fadeStrength:Float=0.16f,val playlistOpen:Boolean=false,val stereoFormat:Int=0,
                       val audioOffsetMs:Int=0, val playbackRate:Float=1.0f, val danmakuEnabled:Boolean=true,
                       val danmakuArea:Float=0.50f, val isLive:Boolean=false, val passthroughMode:Boolean=false,
-                      val ldiMode:Int=0, val contentPreset:Int=0, val hudMask:Boolean=false)
+                      val ldiMode:Int=0, val contentPreset:Int=0, val hudMask:Boolean=false,
+                      val localDecoder:Boolean=false, val softwareDecoder:Boolean=false)
 
 object Cinema {
     const val PLAY=5
@@ -46,6 +47,7 @@ object Cinema {
     const val DOCK_FOCUS=206
     const val DOCK_DANMAKU=207
     const val DOCK_PASSTHROUGH=208
+    const val DOCK_DECODER=209
     const val STEREO_FORMAT_BASE=210
     const val AUDIO_OFFSET_LESS=216
     const val AUDIO_OFFSET_MORE=217
@@ -87,8 +89,8 @@ object Cinema {
         }
         // Authored in the 1536x640 independent Dock quad coordinate space (PH=640).
         if(state.message.isNotEmpty()){
-            val msg=state.message.take(48)
-            val mw=(c.measure(msg,26,false)+76).toInt().coerceAtMost(980)
+            val msg=state.message.take(64)
+            val mw=(c.measure(msg,26,false)+76).toInt().coerceAtMost(1344)
             val mb=Box(768-mw/2,152,mw,68)
             c.smoke(mb,34,true)
             mid(msg,768,mb.cy,26,white)
@@ -139,9 +141,15 @@ object Cinema {
         hit(FLAT,flat)
 
         val dm=Box(684,cy-28,60,56)
-        c.veil(dm,state.danmakuEnabled,useLens=false)
-        mid("弹",dm.cx,dm.cy,23,white,true)
-        hit(DOCK_DANMAKU,dm)
+        if(state.localDecoder){
+            c.veil(dm,state.softwareDecoder,useLens=false)
+            mid("软解",dm.cx,dm.cy,19,white,true)
+            hit(DOCK_DECODER,dm)
+        }else{
+            c.veil(dm,state.danmakuEnabled,useLens=false)
+            mid("弹",dm.cx,dm.cy,23,white,true)
+            hit(DOCK_DANMAKU,dm)
+        }
 
         val map=Box(752,cy-28,56,56)
         c.veil(map,state.inspection!=0,useLens=false)
@@ -397,14 +405,14 @@ object Cinema {
         val other=rows[(i+if(key==8)-1 else 1).coerceIn(0,rows.lastIndex)]
         return other[((j+.5f)*other.size/rows[i].size).toInt().coerceIn(0,other.lastIndex)]
     }
-    @JvmStatic fun navigate(open:Boolean,current:Int,key:Int,strength:Int,theater:Boolean):Int {
+    @JvmStatic @JvmOverloads fun navigate(open:Boolean,current:Int,key:Int,strength:Int,theater:Boolean,localDecoder:Boolean=false):Int {
         if(!theater)return navigate(open,current,key,strength)
         val rows=if(open)listOf(listOf(OPTIONS),List(4){STRENGTH+it},depths,
             List(5){STEREO_FORMAT_BASE+it},List(5){PLAYBACK_RATE_BASE+it},List(4){DANMAKU_AREA_BASE+it},
             List(3){INSPECT+it},listOf(INTERPOLATE,INTERPOLATE+1),listOf(LDI_MODE,CONTENT_PRESET,HUD_MASK),List(3){CAPTIONS+it},
             listOf(AUDIO_OFFSET_LESS,AUDIO_OFFSET_MORE),listOf(CALIBRATE))
             else listOf(listOf(DOCK_HOME,DOCK_TOGGLE_LIST,DOCK_EDGE_GLASS,DOCK_EDGE_FADE,
-                DOCK_PASSTHROUGH,DOCK_LOCAL,FLAT,DOCK_DANMAKU,MAP,OPTIONS,DOCK_FOCUS,PLAY))
+                DOCK_PASSTHROUGH,DOCK_LOCAL,FLAT,if(localDecoder)DOCK_DECODER else DOCK_DANMAKU,MAP,OPTIONS,DOCK_FOCUS,PLAY))
         val i=rows.indexOfFirst {current in it}
         if(i<0)return if(open) STRENGTH+strength.coerceIn(0,3) else PLAY
         if(key !in 6..9)return current

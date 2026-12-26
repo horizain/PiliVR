@@ -118,6 +118,13 @@ JNI_FN(newFrame)(JNIEnv* env,jobject self){
         app->cv.notify_one();
     }
 }
+JNI_FN(frameCounters)(JNIEnv* env,jobject self,jlongArray out){
+    if(auto app=get(env,self);app && out && env->GetArrayLength(out)>=4){
+        const jlong values[]={jlong(app->signaled.load()),jlong(app->latchedFrames.load()),
+                              jlong(app->produced.load()),jlong(app->presentedFrames.load())};
+        env->SetLongArrayRegion(out,0,4,values);
+    }
+}
 JNI_FN(subtitles)(JNIEnv* env,jobject self,jint mode){
     if(auto app=get(env,self)){
         app->captionMode=std::clamp(int(mode),0,2);
@@ -140,6 +147,7 @@ JNI_FN(danmakuMode)(JNIEnv* env,jobject self,jboolean enabled){
 JNI_FN(newDanmaku)(JNIEnv* env,jobject self){
     if(auto app=get(env,self)){
         app->danmakuSerial++;
+        app->cv.notify_one();
     }
 }
 JNI_FN(passthroughMode)(JNIEnv* env,jobject self,jboolean enabled){

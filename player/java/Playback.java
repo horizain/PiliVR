@@ -16,6 +16,7 @@ import org.videolan.libvlc.interfaces.IVLCVout;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Locale;
 
 // Only the UI thread calls into the player. The GL worker owns SurfaceTexture.updateTexImage.
 final class Playback {
@@ -46,6 +47,13 @@ final class Playback {
     private long appliedSpuDelayUs=Long.MIN_VALUE;
     int stream=0;
     long startAt=0,lastGoodTimeMs=0L;
+    private final PlaybackTiming.LocalStartup startup=new PlaybackTiming.LocalStartup();
+    private final long[] counts=new long[4], baseline=new long[4];
+    private long sampleAt=-1, initialFrames;
+    private int sampleLevel, samplePreview;
+    private float trackFps;
+    private boolean software, retryPending;
+    String cadence="";
     int audio=0;
     Playback(MainActivity app,Surface surface,Library library) {
         this.app=app;this.surface=surface;this.library=library;
@@ -59,11 +67,32 @@ final class Playback {
         Log.i(MainActivity.TAG,"LibVLC "+LibVLC.version());
     }
     void open(String newKey,boolean resume,Video content,Tracks tracks,long offsetMs) {
+        boolean keepSoftware=software&&tracks==null&&newKey.equals(key)&&player!=null&&!ended;
+        open(newKey,resume,content,tracks,offsetMs,keepSoftware);
+    }
+    boolean localDecoderAvailable(){
+        return player!=null&&network==null&&!Library.DEMO.equals(key)&&!ended;
+    }
+    boolean softwareDecoder(){return software;}
+    void switchDecoder(){
+        if(!localDecoderAvailable()||retryPending)return;
+        long position=started?time():0;
+        long at=position>0?position:Math.max(lastGoodTimeMs,startAt);
+        boolean next=!software;
+        if(!app.failure.isEmpty()){app.failure="";app.paused=false;}
+        open(key,false,item,null,at,next);
+        app.sync();
+        if(player!=null)app.message(next?"已切换至软件解码":"已恢复自动解码");
+    }
+    private void open(String newKey,boolean resume,Video content,Tracks tracks,long offsetMs,boolean useSoftware) {
         basePipelineDelayUs=65000L;
         lookaheadDelayUs=0L;
         appliedAudioDelayUs=Long.MIN_VALUE;
         appliedSpuDelayUs=Long.MIN_VALUE;
         close();
+        software=useSoftware;
+        retryPending=false;
+        sampleAt=-1;cadence="";trackFps=0;
         key=newKey;
         item=content;network=tracks;buffering=network==null?100:0;
         isLive=(item!=null&&item.isLive())||(tracks!=null&&tracks.isLive());
@@ -117,7 +146,10 @@ final class Playback {
             boolean separate=app.captionMode==2 && app.subtitleSurface!=null;
             film.addOption(!separate?":no-spu":":sub-track=0");
             // Prefer direct MediaCodec surfaces for video. Decode the AC-3 track to PCM for the headset.
-            film.addOption(":codec=mediacodec_ndk,avcodec,all");
+            if(software){
+                film.setHWDecoderEnabled(false,false);
+                film.addOption(":vout=android-display,any");
+            }else film.addOption(":codec=mediacodec_ndk,avcodec,all");
             MediaPlayer p=player=new MediaPlayer(engine);
             p.setAudioOutputDevice("stereo");
             IVLCVout out=p.getVLCVout();
@@ -133,6 +165,9 @@ final class Playback {
             p.setEventListener(event->{
                 if(player!=p||seq!=stream)return;
                 switch(event.type){
+                    case MediaPlayer.Event.TimeChanged:
+                        if(!isLive&&network!=null)app.onVideoPosition(event.getTimeChanged());
+                        break;
                     case MediaPlayer.Event.Buffering:
                         if(network!=null){
                             int prev=buffering;
@@ -158,6 +193,7 @@ final class Playback {
                         Log.i(MainActivity.TAG,"PAUSED stream="+stream+" ms="+p.getTime());
                         app.repaint();break;
                     case MediaPlayer.Event.EndReached:
+                        if(retryPending)return;
                         ended=true;
                         if(!muted){
                             if(network==null)library.prefs.edit().putLong("time."+key,0).apply();
@@ -166,7 +202,9 @@ final class Playback {
                         app.ended();
                         break;
                     case MediaPlayer.Event.EncounteredError:
-                        if(network!=null&&!app.dead&&(!network.getBackupVideo().isEmpty()||!network.getBackupAudio().isEmpty())){
+                        if(network==null){
+                            recoverLocal(true);
+                        }else if(!app.dead&&(!network.getBackupVideo().isEmpty()||!network.getBackupAudio().isEmpty())){
                             Tracks t=network;
                             Tracks alt=new Tracks(t.getBackupVideo().isEmpty()?t.getVideo():t.getBackupVideo(),
                                 t.getBackupAudio().isEmpty()?t.getAudio():t.getBackupAudio(),
@@ -175,7 +213,7 @@ final class Playback {
                             app.ui.post(()->{
                                 if(!app.dead&&seq==stream&&p==player)open(key,false,item,alt,at);
                             });
-                        }else app.error(network==null?"打开失败，按 B 换一部影片":"网络播放失败，按 B 返回后重试");
+                        }else app.error("网络播放失败，按 B 返回后重试");
                         break;
                     case MediaPlayer.Event.Vout:
                         if(event.getVoutCount()>0)metadata();
@@ -187,19 +225,77 @@ final class Playback {
             if(silent)p.setVolume(0);
             wantPlay=true;
             p.setRate(isLive?1.0f:playbackRate);
-            Log.i(MainActivity.TAG,"OPEN stream="+stream+" slot="+library.indexOfFile(key)+" resume="+startAt+" live="+isLive);
+            app.frameCounters(counts);
+            initialFrames=counts[1];
+            startup.reset(initialFrames);
+            Log.i(MainActivity.TAG,"OPEN stream="+stream+" slot="+library.indexOfFile(key)+" resume="+startAt+" live="+isLive+" software="+software);
             p.play();
+        }catch(SecurityException denied){
+            if(film!=null)film.release();
+            Log.e(MainActivity.TAG,"Local access denied stream="+stream);
+            close();app.error(network==null?"读取权限已失效，请从系统文件选择器重新打开":"网络播放权限受限");
         }catch(Exception ex) {
             if(film!=null)film.release();
             Log.e(MainActivity.TAG,"Open failed "+ex.getClass().getSimpleName());
             close();app.error("无法读取影片，按 B 重新选取");
         }
     }
+    private void recoverLocal(boolean decoderError){
+        if(network!=null||retryPending||ended||player==null||app.dead)return;
+        app.frameCounters(counts);
+        Log.i(MainActivity.TAG,"LOCAL stream="+stream+" software="+software+" decoderError="+decoderError+
+                " started="+started+" latched="+(counts[1]-initialFrames));
+        if(software||Library.DEMO.equals(key)){
+            app.error(decoderError?"本地解码失败，请检查文件或编码格式":"未收到连续视频帧，请换片或重新打开");
+            return;
+        }
+        // Reopen the descriptor and rebuild the VLC output once. Do not destroy the
+        // player inside its own event callback, or reopen a movie after a user switch.
+        final int seq=stream;
+        final MediaPlayer failed=player;
+        final long current=time();
+        final long at=counts[1]-initialFrames>=2?(current>0?current:lastGoodTimeMs):startAt;
+        retryPending=true;
+        app.ui.post(()->{
+            if(app.dead||player!=failed||stream!=seq||ended)return;
+            open(key,false,item,null,at,true);
+            if(player!=null)app.message("正在使用软件解码重试");
+        });
+    }
+    void pollFrames(long now){
+        if(player==null||ended||retryPending)return;
+        app.frameCounters(counts);
+        boolean running=app.allowed();
+        if(network==null&&startup.timedOut(now,counts[1],running,started)){
+            recoverLocal(false);
+            return;
+        }
+        if(!started||!running){sampleAt=-1;cadence="";return;}
+        if(sampleAt<0||sampleLevel!=app.strength||samplePreview!=app.inspection){
+            sampleAt=now;sampleLevel=app.strength;samplePreview=app.inspection;
+            cadence="";
+            System.arraycopy(counts,0,baseline,0,counts.length);
+            return;
+        }
+        if(now-sampleAt<2000)return;
+        float scale=1000f/(now-sampleAt);
+        float input=(counts[0]-baseline[0])*scale, latched=(counts[1]-baseline[1])*scale;
+        float output=(counts[2]-baseline[2])*scale, shown=(counts[3]-baseline[3])*scale;
+        sampleAt=now;
+        System.arraycopy(counts,0,baseline,0,counts.length);
+        String source=trackFps>0?String.format(Locale.ROOT,"%.1f",trackFps):"–";
+        cadence=String.format(Locale.ROOT,"%s片源 %s · 到帧 %.1f · 生成 %.1f · 提交 %.1f FPS",
+                software?"软解 ":"",source,input,output,shown);
+        Log.i(MainActivity.TAG,String.format(Locale.ROOT,
+                "CADENCE stream=%d level=%d view=%d trackFps=%.2f signalFps=%.2f latchFps=%.2f outputFps=%.2f presentFps=%.2f software=%b",
+                stream,sampleLevel,samplePreview,trackFps,input,latched,output,shown,software));
+    }
     void metadata() {
         if(player==null)return;
         IMedia.VideoTrack t=player.getCurrentVideoTrack();
         if(t!=null){
-            app.trackRate(stream,t.frameRateDen>0?(float)t.frameRateNum/t.frameRateDen:0.f);
+            trackFps=t.frameRateDen>0?(float)t.frameRateNum/t.frameRateDen:0.f;
+            app.trackRate(stream,trackFps);
             boolean rotated=t.orientation==IMedia.VideoTrack.Orientation.LeftTop
                     ||t.orientation==IMedia.VideoTrack.Orientation.LeftBottom
                     ||t.orientation==IMedia.VideoTrack.Orientation.RightTop
@@ -300,6 +396,7 @@ final class Playback {
         long ms=Math.max(0,target);
         if(duration()>0)ms=Math.min(ms,Math.max(0,duration()-500));
         player.setTime(ms);
+        app.onVideoSeek(ms);
         app.movie(stream,aspect,true);
         Log.i(MainActivity.TAG,"SEEK "+ms);
     }
@@ -397,7 +494,7 @@ final class Playback {
         lookaheadDelayUs=0L;
         appliedAudioDelayUs=Long.MIN_VALUE;
         appliedSpuDelayUs=Long.MIN_VALUE;
-        save();
+        if(!retryPending)save();
         app.movie(0,16f/9,true);
         app.streamLive(false);
         if(player!=null){
