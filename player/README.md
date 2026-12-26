@@ -85,7 +85,8 @@ PICO 4 Ultra 的 5.15.8 内置《使用引导》在“如何调整全景屏？�
 - [Android 接口](kotlin/android) 接入系统输入、授权文件和本机偏好。[Java 播放器](java/Playback.java) 支持本地文件、单段 MP4 和 DASH 音视频双轨。根据实际返回的编码和画质选择常规视频轨道，优先 AVC，音频取可用的高码率轨，网络错误时尝试同轨备用地址。
 
 - [LibVLC Android](https://repo.maven.apache.org/maven2/org/videolan/android/libvlc-all/3.7.8/) 从文件描述符读取片源，优先用 MediaCodec 硬解到 OES 外部纹理。音频输出为双声道，向后补偿 40 ms 作为初值。可选内封首轨独立合成，尚未在头显验证。不支持弹幕渲染或 DRM 播放。外部音轨与字幕未做自动匹配。
-- 视频线程将同一帧缩到指定尺寸，运行 [ZipDepth Base 移动版权重](https://github.com/fabiotosi92/ZipDepth) 和 ncnn Vulkan，归一化深度并按亮度与深度变化抑制抖动。三档共用权重和流水线缓存，进入影院时预热。切档、跳转和换片会重置深度历史。
+- 视频线程提交缩小后的 RGBA 副本。[估深线程](native/depth_backend.h) 独占模型、递归状态和功耗配置，按需加载 DA2 或旧版 ZipDepth。[异步队列](native/async_depth.h) 仅保留最新待处理帧和最新完成结果。切档、跳转、换片和镜头切换会让旧结果失效。退出播放会话时才等待线程结束。
+- 视频继续使用当前帧的颜色。有可用深度时，支持运动估计的设备可通过 GPU 将深度对齐到当前帧。播放中深度超过 100 ms 开始减弱，达到 160 ms 或尚无结果时显示平面画面。**高帧省电**仅控制高帧率视频是否隔帧提交估深，两种状态都异步。调试页 HTP 显示后台执行耗时，PIPE 显示视频线程耗时，两者可重叠。
 - 双眼从原始纹理各取样一次，按原始比例放入每眼 16∶9 影片层。标准和增强档提高了可见的双眼分离，浏览设置的 **3D 明显程度**会按 75%–135% 调整前后层次，并在增强档套用安全视差锥，避免高反差轮廓被拉伸。[水平视差约束](native/disparity.h) 限制人物轮廓处的突变，单目估深仍可能产生遮挡或运动误差。1920×816 片源上下留黑。每眼最终投在虚拟银幕上，头显上的可见像素还受视角和屏幕占比影响。
 - 依照 [PICO Native OpenXR](https://developer.picoxr.com/document/native/) 使用 Khronos Android Loader、OpenGL ES 3 和独立合成层。头部追踪与视频估深在独立线程上工作。画面按最新完整双眼帧提交，跟踪刷新不等待模型推理。
 - 首次启动和已有安装升级后会默认打开**插帧**。播放器会先检查 Adreno 的 `GL_QCOM_motion_estimation` 能力，只有能力可用时才生成中间帧，播放设置仍可关闭它。视频线程使用跨上下文 GPU fence 交接成品纹理，避免 3D 渲染在每帧末尾被 CPU `glFinish` 阻塞。
@@ -132,6 +133,16 @@ $py = '..\bench\.venv\Scripts\python.exe'
 `prepare.py` 只在本目录的 `.tools` 中放入带摘要校验的 Temurin JDK 17、Android 平台与构建工具、OpenXR、LibVLC、Kotlin 编译器和 ZXing 等依赖。保留本地调试签名文件 `.tools/pilivr-local.keystore` 以便覆盖更新。日常版用本地开发签名，仅用于试用。复编后安装包摘要会随签名和打包时间变化。`verify.py` 默认检查当前 APK 和银幕逻辑，附加 `--legacy` 时单独复核旧版真机记录。
 
 ## 电脑预览与检查
+
+在 Linux 或 WSL 的 `player` 目录下可离线检查异步估深。第一组使用播放器的实际队列和时间戳逻辑，模拟 40 ms 推理和 500 ms 卡顿。第二组用模拟驱动阻塞真实 QNN 封装的执行入口，验证切换视频后拒收旧结果。可选的第三组读取内置测试片的 300 帧，需安装 FFmpeg 并已生成测试片。这些结果只反映线程交接和深度选取，头显解码与显示帧率需单独测量。
+
+```bash
+mkdir -p build/async-depth
+g++ -std=c++17 -O2 -I native tests/AsyncDepthTest.cpp -pthread -o build/async-depth/AsyncDepthTest
+timeout 30 build/async-depth/AsyncDepthTest
+QNN_SDK_ROOT=../../qairt/2.53.0.261127 python3 -B tests/qnn_runtime.py
+ffmpeg -v error -i build/demo-clock.mp4 -an -vf scale=518:294 -pix_fmt rgba -f rawvideo - | build/async-depth/AsyncDepthTest --demo
+```
 
 双击 [启动桌面预览](preview.cmd) 可打开使用真实 B 站游客接口的桌面程序。鼠标左键选中，滚轮滚动，右键或 Esc 返回。系统键盘按钮在桌面上打开文字输入框。点播放会验证取流并显示分辨率，完整 3D 放映、账号登录和设备参数修改只在头显上进行。另可直接打开 [0.5.0 离线图册](checks/v050/index.html)。
  

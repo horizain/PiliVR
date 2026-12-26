@@ -61,7 +61,7 @@ struct DisparityGpu {
         GLint uW=-1, uH=-1, uGuide=-1, uExtra1=-1, uExtra2=-1, uExtra3=-1, uExtra4=-1;
     };
     GLuint pTemporal=0;
-    GLuint pDespike=0;
+    GLuint pDespike=0,pAlignDepth=0;
     GLuint pGuidedInitH4=0;
     GLuint pGuidedV4AB=0;
     GLuint pBoxR2AB=0;
@@ -214,6 +214,38 @@ struct DisparityGpu {
             LOGI("DisparityGpu skipped: GLES %d.%d < 3.1",maj,min);
             return false;
         }
+
+        // Align the completed prediction directly from its RGB anchor to this
+        // frame. Do not accumulate errors by repeatedly warping the last output.
+        pAlignDepth=compileCompute(R"glsl(#version 310 es
+layout(local_size_x=8,local_size_y=8) in;
+layout(std430,binding=0) readonly buffer InputDepth { float src[]; };
+layout(std430,binding=1) writeonly buffer AlignedDepth { float dst[]; };
+layout(binding=0) uniform highp sampler2D fwd;
+layout(binding=1) uniform highp sampler2D rev;
+layout(location=0) uniform ivec2 dims;
+void main(){
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(p,dims))) return;
+    int i=p.y*dims.x+p.x;
+    vec2 uv=(vec2(p)+0.5)/vec2(dims);
+    vec2 r=textureLod(rev,uv,0.0).rg;
+    vec2 q=uv+r/vec2(960.,536.);
+    if(!(dot(r,r)<=16384.) || any(lessThan(q,vec2(0))) || any(greaterThan(q,vec2(1)))){
+        dst[i]=src[i]; return;
+    }
+    vec2 f=textureLod(fwd,q,0.0).rg;
+    float err=length(f+r);
+    float limit=2.5+0.16*length(r);
+    if(!(err<limit)){dst[i]=src[i];return;}
+    vec2 t=clamp(q*vec2(dims)-0.5,vec2(0),vec2(dims-1));
+    ivec2 a=ivec2(t),b=min(a+1,dims-1);
+    vec2 m=fract(t);
+    float top=mix(src[a.y*dims.x+a.x],src[a.y*dims.x+b.x],m.x);
+    float bottom=mix(src[b.y*dims.x+a.x],src[b.y*dims.x+b.x],m.x);
+    dst[i]=mix(src[i],mix(top,bottom,m.y),1.0-err/limit);
+}
+)glsl","align_depth");
 
         // 1. despike3x3: raw(0) -> clean(1)
         pDespike=compileCompute(R"glsl(#version 310 es
@@ -2601,6 +2633,22 @@ void main(){
         return false;
     }
 
+    // bABTmp is scratch until the box-mean pass, after despike consumed
+    // this buffer. No readback or CPU fence is needed for anchor motion.
+    GLuint alignDepth(GLuint raw,int w,int h,GLuint fwd,GLuint rev){
+        if(!pAlignDepth || !fwd || !rev) return raw;
+        glUseProgram(pAlignDepth);
+        glUniform2i(0,w,h);
+        glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D,fwd);
+        glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D,rev);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,raw);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bABTmp);
+        glDispatchCompute((w+7)/8,(h+7)/8,1);
+        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+        glActiveTexture(GL_TEXTURE0);
+        return bABTmp;
+    }
+
     bool run(const float* rawDepth,GLuint guideTex,GLuint outDepthTex,int w,int h,float shift,float aspect,
              const pilivr::TemporalFrameParams* temporal=nullptr,
              GLuint forward=0, GLuint reverse=0,
@@ -2608,7 +2656,8 @@ void main(){
              bool ldiEnabled=false, GLuint overlayMaskTex=0,
              GLuint outBgTex=0, GLuint outFgTex=0,
              const LdiLookaheadInputs* lookahead=nullptr,
-             GLuint colorGuideTex=0, int colorW=0, int colorH=0){
+             GLuint colorGuideTex=0, int colorW=0, int colorH=0,
+             GLuint anchorFwd=0, GLuint anchorRev=0){
         lastRunHadLdi=false;
         if(!init()||!rawDepth||!outDepthTex||w<=0||h<=0||!std::isfinite(shift)||shift<=0.f) return false;
         if(outRgba16f&&!hasImgStore) return false;
@@ -2634,7 +2683,7 @@ void main(){
         }
 
         // Ring-buffered orphan upload: avoids stalling CPU on in-flight GPU compute.
-        const GLuint bRaw = bRawRing[rawSlot];
+        GLuint bRaw = bRawRing[rawSlot];
         rawSlot = (rawSlot + 1) % kRawSlots;
         const GLuint bOut = bOutRing[outSlot];
         outSlot = (outSlot + 1) % kOutSlots;
@@ -2642,6 +2691,7 @@ void main(){
         const GLsizeiptr rawBytes = GLsizeiptr(size_t(w)*size_t(h)*sizeof(float));
         glBindBuffer(GL_SHADER_STORAGE_BUFFER,bRaw);
         glBufferData(GL_SHADER_STORAGE_BUFFER,rawBytes,rawDepth,GL_STREAM_DRAW);
+        bRaw=alignDepth(bRaw,w,h,anchorFwd,anchorRev);
 
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D,guideTex);
@@ -3138,7 +3188,8 @@ void main(){
     // Never reads or mutates temporal/fgScale/LDI/pool history or bOutLast.
     bool computePreDepth(const float* rawDepth, GLuint guideTex, GLuint outPreDepthTex,
                          int w, int h, float shift, float aspect,
-                         DisparityPreset preset = DisparityPreset::standard()){
+                         DisparityPreset preset = DisparityPreset::standard(),
+                         GLuint anchorFwd=0, GLuint anchorRev=0){
         if(!init()||!pStorePreDepth||!rawDepth||!guideTex||!outPreDepthTex||w<=0||h<=0||!std::isfinite(shift)||shift<=0.f) return false;
         if(!std::isfinite(aspect)||aspect<=0.f) aspect=float(w)/float(std::max(1,h));
         while(glGetError()!=GL_NO_ERROR){}
@@ -3146,10 +3197,11 @@ void main(){
         const GLuint gx=(GLuint(w)+7u)/8u;
         const GLuint gy=(GLuint(h)+7u)/8u;
         const int savedRawSlot=rawSlot;
-        const GLuint bRaw=bRawRing[rawSlot];
+        GLuint bRaw=bRawRing[rawSlot];
         rawSlot=(rawSlot+1)%kRawSlots;
         glBindBuffer(GL_SHADER_STORAGE_BUFFER,bRaw);
         glBufferData(GL_SHADER_STORAGE_BUFFER,GLsizeiptr(size_t(w)*size_t(h)*sizeof(float)),rawDepth,GL_STREAM_DRAW);
+        bRaw=alignDepth(bRaw,w,h,anchorFwd,anchorRev);
 
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D,guideTex);
@@ -3379,7 +3431,7 @@ void main(){
     }
 
     ~DisparityGpu(){
-        GLuint progs[]={pTemporal,pDespike,pGuidedInitH4,pGuidedV4AB,pBoxR2AB,
+        GLuint progs[]={pAlignDepth,pTemporal,pDespike,pGuidedInitH4,pGuidedV4AB,pBoxR2AB,
                         pChromaDistBlend,pChromaBilat,pBox7Relief,pLipH,pLipV,
                         pNarrowProtect,pLipProtH,pLipProtV,pLipProtVImg,
                         pDepthPropagate,pLipVImg,

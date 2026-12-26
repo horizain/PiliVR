@@ -1,0 +1,174 @@
+// Linux host. Real video-side submission and result selection, synthetic
+// source clock and inference delay. No claim about decoder or GL throughput.
+#include "async_depth.h"
+#include "disparity.h"
+#include <cassert>
+#include <cstdio>
+#include <cmath>
+#include <string>
+using namespace std::chrono_literals;
+using namespace pilivr;
+using Stream=DepthStream<DepthFrame>;
+using Clock=Stream::Clock;
+
+struct SlowDepth {
+    int ms;
+    std::atomic<bool>* blocked=nullptr;
+    void power(bool) {}
+    void process(DepthFrame& job){
+        const auto stamp=job.rgba[0],last=job.rgba.back();
+        if(blocked && job.sequence==2){
+            blocked->store(true);
+            std::this_thread::sleep_for(500ms);
+            blocked->store(false);
+        }else std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+        assert(job.rgba.front()==stamp && job.rgba.back()==last);
+        job.raw.assign(size_t(job.w)*job.h,float(stamp));
+        job.ok=true;
+    }
+};
+
+static void simulate(int fps,int delay,bool throttle,bool stall){
+    std::atomic<bool> blocked{false};
+    Stream stream([&]{return SlowDepth{delay,stall?&blocked:nullptr};});
+    const int w=518,h=294,frames=2*fps;
+    std::vector<uint8_t> rgba(w*h*4);
+    int duringStall=0,staleFlat=0,used=0,recovered=0;
+    uint64_t lastSequence=0;
+    std::vector<double> calls;
+    double maxLateMs=0;
+    const auto start=Clock::now();
+    for(int i=0;i<frames;++i){
+        const auto offset=std::chrono::nanoseconds(int64_t(i)*1000000000/fps);
+        std::this_thread::sleep_until(start+offset);
+        std::fill(rgba.begin(),rgba.end(),uint8_t(i));
+        const auto t=Clock::now();
+        const int64_t pts=1000000000LL+offset.count();
+        const float weight=stream.sample(rgba,w,h,pts,t,false,throttle,false);
+        const auto done=Clock::now();
+        calls.push_back(std::chrono::duration<double,std::milli>(done-t).count());
+        maxLateMs=std::max(maxLateMs,std::chrono::duration<double,std::milli>(done-(start+offset)).count());
+        assert(rgba.front()==i && rgba.back()==i);
+        if(blocked) ++duringStall;
+        if(weight>0){
+            auto& a=stream.anchor;
+            assert(a.ok && a.pts<=pts && a.sequence>=lastSequence);
+            assert(a.raw.front()==a.rgba.front() && a.raw.back()==a.rgba.back());
+            assert(stream.ageMs<160.f);
+            lastSequence=a.sequence;
+            ++used;
+            if(staleFlat) ++recovered;
+        }else if(stream.ageMs>=160.f) ++staleFlat;
+    }
+    const double seconds=std::chrono::duration<double>(Clock::now()-start).count();
+    const double hz=(frames-1)/seconds;
+    std::sort(calls.begin(),calls.end());
+    const auto& s=stream.stats;
+    std::printf("source=%d delay=%dms throttle=%d stall=%d frames=%d rate=%.2f accepted=%d "
+                "reused=%d noDepth=%d replaced=%d duringStall=%d expired=%d recovered=%d "
+                "handoffP95=%.3fms maxLate=%.3fms\n",fps,delay,throttle,stall,frames,hz,
+                s.received,s.reused,frames-used,s.replaced,duringStall,staleFlat,recovered,
+                calls[calls.size()*95/100],maxLateMs);
+    assert(hz>fps*.95 && used>frames/2 && s.dropped==0);
+    assert(s.submitted==(throttle && fps>=46?frames/2:frames));
+    if(delay==40 && fps==60) assert(s.received<frames/2 && s.reused>0 && s.replaced>0);
+    if(stall) assert(duringStall>=20 && staleFlat>=10 && recovered>=20);
+    else assert(used>frames*9/10);
+}
+
+static void policy(){
+    DepthFrame a;
+    a.ok=true; a.w=518; a.h=294; a.pts=1000000000LL; a.capturedNs=0;
+    float age;
+    auto weight=[&](int ms){return DepthTimeline::weight(a,518,294,a.pts+ms*1000000LL,0,false,age);};
+    assert(weight(-1)==0 && weight(100)==1 && std::abs(weight(130)-.5f)<.001f && weight(160)==0);
+    assert(DepthTimeline::weight(a,448,252,a.pts,0,false,age)==0);
+    assert(DepthTimeline::weight(a,518,294,0,170000000,false,age)==0);
+    assert(DepthTimeline::weight(a,518,294,a.pts,3000000000LL,true,age)==1);
+    DepthTimeline clock;
+    clock.lastPts=a.pts;
+    assert(clock.discontinuity(a.pts-1) && clock.discontinuity(a.pts+201000000));
+    assert(!clock.discontinuity(a.pts+41000000));
+    DepthScene scene;
+    std::vector<uint8_t> frame(64*64*4,8);
+    auto cut=[&]{return scene.update(frame.data(),64,64,0,8,64,56);};
+    assert(!cut() && !cut());
+    std::fill_n(frame.data(),8*64*4,240);
+    assert(!cut()); // letterbox
+    std::fill(frame.begin(),frame.end(),225);
+    assert(cut() && !cut());
+    scene.reset(); assert(!cut());
+    Stream stream([]{return SlowDepth{5};});
+    assert(stream.sample(frame,64,64,1,Clock::now(),true,false,false)==0);
+    const auto deadline=Clock::now()+2s;
+    while(!stream.depthQueue.available()){assert(Clock::now()<deadline);std::this_thread::yield();}
+    assert(stream.sample(frame,64,64,1,Clock::now(),true,false,false,true)==1);
+    assert(stream.stats.submitted==1); // no self-perpetuating preview redraw
+    stream.reset();
+    assert(!stream.anchor.ok && !stream.depthQueue.available());
+    std::puts("[PASS] cuts, PTS gaps, wrong tier, expiry, paused redraw and reset");
+}
+
+static void stress(){
+    Stream stream([]{return SlowDepth{0};});
+    std::vector<uint8_t> rgba(16*16*4);
+    int resets=0;
+    for(int i=1;i<=100000;++i){
+        if(i%113==0){stream.reset();++resets;}
+        std::fill(rgba.begin(),rgba.end(),uint8_t(i));
+        float w=stream.sample(rgba,16,16,i,Clock::now(),false,false,false);
+        if(w>0){
+            const auto& a=stream.anchor;
+            assert(a.generation==uint64_t(resets+1) && a.pts<i);
+            assert(a.raw[0]==float(uint8_t(a.pts)) && a.rgba.back()==uint8_t(a.pts));
+        }
+        if(i%4==0) std::this_thread::yield();
+    }
+    assert(stream.stats.received>0 && stream.stats.dropped==0);
+    std::printf("[PASS] 100000 concurrent submissions, %d invalidations\n",resets);
+}
+
+// Optional real input from the packaged 25 fps demo, scaled to RGBA by
+// ffmpeg. Stream over stdin so tests never leave a directory of frame dumps.
+static void replay(){
+    const int w=518,h=294;
+    std::vector<uint8_t> frame(w*h*4);
+    Stream stream([]{return SlowDepth{40};});
+    DepthScene scene;
+    int frames=0,used=0,cuts=0;
+    int64_t epochStart=0;
+    Clock::time_point start{};
+    while(std::fread(frame.data(),1,frame.size(),stdin)==frame.size()){
+        if(!frames) start=Clock::now();
+        std::this_thread::sleep_until(start+frames*40ms);
+        const int64_t pts=1000000000LL+frames*40000000LL;
+        const auto a=detectActiveFrameRGBA(frame.data(),w,h);
+        if(scene.update(frame.data(),w,h,a.x0,a.y0,a.x1,a.y1)){
+            stream.reset();
+            epochStart=pts;
+            ++cuts;
+        }
+        auto weight=stream.sample(frame,w,h,pts,Clock::now(),false,true,false);
+        if(weight>0){
+            assert(stream.anchor.pts>=epochStart && stream.anchor.pts<pts);
+            ++used;
+        }
+        ++frames;
+    }
+    const double seconds=std::chrono::duration<double>(Clock::now()-start).count();
+    std::printf("demo frames=%d cuts=%d rate=%.2f accepted=%d reused=%d usable=%d noDepth=%d\n",
+                frames,cuts,(frames-1)/seconds,stream.stats.received,stream.stats.reused,used,frames-used);
+    assert(frames==300 && cuts>=2 && used>frames*8/10);
+}
+
+int main(int argc,char** argv){
+    if(argc==2 && std::string(argv[1])=="--demo"){replay();return 0;}
+    policy(); stress();
+    if(argc==1){
+        simulate(25,40,true,false);
+        simulate(30,40,true,false);
+        simulate(60,40,true,false);
+        simulate(60,40,false,false);
+        simulate(60,10,false,true);
+    }
+}

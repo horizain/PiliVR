@@ -66,7 +66,7 @@ def status():
         if not msg.startswith(("VIDEO stream=","CADENCE stream=","LOCAL stream=","DELIVERY samples=","XR focused=","WINDOW film=",
                                "DEPTH rendered=","HUD hidden","STATS stream=","IME inline","FOCUS ")):continue
         # Only print allowlisted counts, switches, durations and dimensions.
-        keys=set("stream mode level frames skipped fps avg max infer inferred ncnn mot dispHostMs pts misses waits prefetched trackFps signalFps graphMs scale eye samples omitted latchToEndAvg p95 focused display newVideo HUD menu rate film resize width distance rendered view source paused lost shown played focus requested".split())
+        keys=set("stream mode level frames skipped fps avg max infer inferred ncnn mot dispHostMs pts misses waits prefetched asyncDepth submitted replaced dropped failed reused flat expired warped maxAgeMs trackFps signalFps graphMs scale eye samples omitted latchToEndAvg p95 focused display newVideo HUD menu rate film resize width distance rendered view source paused lost shown played focus requested".split())
         keys.update(("latchFps","outputFps","presentFps","software","decoderError","started","latched","video"))
         parts=[s for s in msg.split() if s.split("=")[0] in keys and
                re.fullmatch(r"\w+=(?:true|false|[0-9.]+(?:x\d+)?)",s)]
@@ -127,8 +127,13 @@ def timing_summary(text,width):
     result["over_30fps_budget"]={name:sum(value>1000/30 for value in stages[name])
                                   for name in ("executeMs","processMs") if stages.get(name)}
     stable=[row for _,row in windows[1:]]
-    if any(int(row["inferred"])!=int(row["frames"]) for row in stable):
+    if any(row.get("asyncDepth")!="1" and int(row["inferred"])!=int(row["frames"]) for row in stable):
         raise ValueError("Expected one inference per frame with interpolation off")
+    if all(row.get("asyncDepth")=="1" for row in stable):
+        result["depth"]={key:sum(int(row[key]) for row in stable)
+                         for key in ("submitted","replaced","dropped","inferred","failed","reused","expired","flat","warped")
+                         if all(key in row for row in stable)}
+        result["depth"]["maxAgeMs"]=max(float(row.get("maxAgeMs",0)) for row in stable)
     result["window_fps"]=[float(row["fps"]) for row in stable]
     result["skipped"]=sum(int(row["skipped"]) for row in stable)
     for name in ("misses","waits","prefetched"):

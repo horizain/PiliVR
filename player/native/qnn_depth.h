@@ -340,7 +340,7 @@ public:
     bool recurrent() const { return bool(recurrent_); }
     void resetState() { if (recurrent_) recurrent_->state.reset(); }
 
-    // Borrowed until the next call. Zip normalizes synchronously on this thread.
+    // Borrowed until the next call. DepthModel copies it before publishing.
     const float* infer(const uint8_t* rgba, bool inspect, const DepthCadenceInput& frame = {}) {
         executeMs_=callMs_=-1.;
         if (!ok_ || !rgba) { resetState(); return nullptr; }

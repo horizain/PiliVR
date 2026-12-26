@@ -31,8 +31,9 @@ def main():
         subprocess.run(["g++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-no-pie",
                         "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                         "-I", root, "-I", PLAYER / "native", "-I", sdk / "include/QNN",
-                        PLAYER / "tests/QnnRuntimeTest.cpp", "-ldl", "-o", exe], check=True)
-        subprocess.run([exe], input="".join(f"{p}\n" for p in files), text=True, check=True)
+                        PLAYER / "tests/QnnRuntimeTest.cpp", "-pthread", "-ldl", "-o", exe], check=True)
+        subprocess.run([exe], input="".join(f"{p}\n" for p in files), text=True, check=True,
+                       timeout=None if files else 30)
 
 
 if __name__ == "__main__":

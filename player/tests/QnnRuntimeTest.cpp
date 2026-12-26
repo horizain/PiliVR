@@ -30,6 +30,16 @@ static void* lookup(void*,const char*);
 #undef dlclose
 #undef dlopen
 
+#define PILI_DA2_VARIANT "a16"
+#define PILI_DA2_R1 1
+#define LOGI PILIVR_QNN_LOGI
+#define LOGE PILIVR_QNN_LOGE
+static void require(bool ok,const std::string& message){
+    if(!ok) throw std::runtime_error(message);
+}
+#include "depth_backend.h"
+static std::atomic<bool> holdGraph{false},inGraph{false};
+
 using namespace pilivr_qnn;
 using Error = Qnn_ErrorHandle_t;
 static AAssetManager assets;
@@ -167,6 +177,11 @@ static void init(uint32_t w,uint32_t h,bool v2){
         registered=false;return 0;
     };
     api.graphExecute=[](auto,auto* x,auto nx,auto* y,auto ny,auto prof,auto)->Error{
+        if(holdGraph.load()){
+            inGraph.store(true);
+            while(holdGraph.load()) std::this_thread::yield();
+            inGraph.store(false);
+        }
         ++executions;
         assert(nx==ny && nx==(r1?2u:1u));
         if(r1){
@@ -320,6 +335,67 @@ static void testR1(){
         run(570,0);
         q.resetState();
         run(600,0);
+    }
+    // Exercise the actual mailbox, backend and R1 QNN wrapper. The driver
+    // cannot return until the video side finishes the seek and 120 submits.
+    {
+        using namespace std::chrono_literals;
+        using Queue=pilivr::DepthMailbox<pilivr::DepthPacket>;
+        mode=Enabled;
+        expectedState=0;
+        failStateAlloc=false;
+        const std::string path;
+        const int before=executions;
+        Queue queue([&]{ return pilivr::DepthBackend(&assets,path); });
+        auto submit=[&](int seq){
+            return queue.submit([&](pilivr::DepthPacket& p){
+                p.w=518; p.h=294; p.sequence=seq;
+                p.pts=100000000+seq*100000; p.rgba=rgba;
+                p.inspect=false; p.paused=false;
+            });
+        };
+        auto waitFor=[&](auto predicate){
+            const auto limit=std::chrono::steady_clock::now()+3s;
+            while(!predicate()){
+                assert(std::chrono::steady_clock::now()<limit);
+                std::this_thread::sleep_for(1ms);
+            }
+        };
+        pilivr::DepthPacket result;
+        holdGraph=true;
+        queue.power(true);
+        assert(submit(1)==Queue::Submitted::New);
+        waitFor([]{return inGraph.load();});
+        submit(2);
+        queue.invalidate();
+        queue.power(false);
+        for(int i=3;i<=122;++i){
+            assert(submit(i)==(i==3?Queue::Submitted::New:Queue::Submitted::Replaced));
+            assert(!queue.take(result));
+        }
+        holdGraph=false;
+        waitFor([&]{return queue.take(result);});
+        assert(result.ok && result.sequence==122 && result.generation==2);
+        assert(result.raw==depth && result.raw.data()!=depth.data());
+        assert(executions-before==2);
+        auto saved=result.raw;
+        expectedState=.5f*std::exp(-.1f/180.f);
+        depth[0]+=1.f;
+        submit(123);
+        waitFor([&]{return queue.available();});
+        assert(result.raw==saved);
+        assert(queue.take(result) && result.ok && result.raw==depth);
+        queue.invalidate();
+        expectedState=0;
+        mode=Fatal;
+        submit(124);
+        waitFor([&]{return queue.take(result);});
+        assert(!result.ok);
+        mode=Enabled;
+        submit(125);
+        waitFor([&]{return queue.take(result);});
+        assert(result.ok && result.sequence==125);
+        std::cout<<"[PASS] blocked R1 graph, 120 submissions, seek, latest-only, failure and recovery\n";
     }
     r1=overrideBinaryInfo=failStateAlloc=false;
     overrideGraphs=nullptr;

@@ -17,6 +17,9 @@ struct VodRingSlot {
     float sceneScale = 1.0f;
     int w = 0, h = 0;
     unsigned rgbTex = 0, halfRgbTex = 0, smallTex = 0, preDepthTex = 0, fwdFlowTex = 0, revFlowTex = 0, overlayMaskTex = 0;
+    // Anchor-to-frame flow is independent of adjacent-frame LDI flow.
+    unsigned anchorFwd = 0, anchorRev = 0;
+    bool hasAnchorFlow = false;
     bool hasOverlayMask = false;
     int capL = 0, capT = 0, capR = 0, capB = 0, capW = 0, capH = 0;
     std::vector<float> smoothDepth;

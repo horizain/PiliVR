@@ -1006,14 +1006,14 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
         }
         line("空间深度", 808, 542, 22, 160, sub, true)
         line("${o.spaceDepth}%", 968, 542, 22, 120, accent, true)
-        button("decoupledDepth", Box(1180, 532, 140, 54), "60fps 解耦", on = o.decoupledDepth, size = 19) { ui.host.act(Action.DECOUPLED_DEPTH, if (o.decoupledDepth) 0 else 1) }
+        button("decoupledDepth", Box(1180, 532, 140, 54), "高帧省电", on = o.decoupledDepth, size = 19) { ui.host.act(Action.DECOUPLED_DEPTH, if (o.decoupledDepth) 0 else 1) }
         button("interpolate", Box(1332, 532, 140, 54), "运动插帧", on = o.interpolate, size = 19) { ui.host.act(Action.INTERPOLATE) }
         val sdRail = Box(808, 562, 356, 12)
         c.fill(sdRail, 6, 0x2e202126)
         val sdW = ((sdRail.w - 12) * (o.spaceDepth - 75) / 60f).roundToInt().coerceIn(0, sdRail.w - 12)
         if (sdW > 0) c.fill(Box(sdRail.x, sdRail.y, sdW, sdRail.h), 6, 0xff7cc4cf.toInt())
         c.fill(Box(sdRail.x + sdW - 10, sdRail.cy - 10, 20, 20), 10, 0xffffffff.toInt())
-        line("3D 明显程度 ${if (o.spaceDepth < 90) "收敛" else if (o.spaceDepth < 108) "标准" else "明显"}  ·  ${if (o.decoupledDepth) "高帧自动 30Hz 估深满帧输出" else "逐帧估深"}", 808, 626, 20, 600, muted)
+        line("3D 明显程度 ${if (o.spaceDepth < 90) "收敛" else if (o.spaceDepth < 108) "标准" else "明显"}  ·  异步估深${if (o.decoupledDepth) "，高帧视频隔帧提交" else "，逐帧提交"}", 808, 626, 20, 600, muted)
         hit("spaceDepth", Box(808, 540, 356, 54)) { ui.host.act(Action.SPACE_DEPTH, o.spaceDepth) }
 
         glass(Box(784, 660, 712, 196), 28)

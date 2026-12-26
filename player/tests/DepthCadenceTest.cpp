@@ -326,6 +326,38 @@ void testGpuPropagation() {
         DisparityGpu gpu;
         require(gpu.init(), "DisparityGpu init failed");
 
+        // Anchor motion uses a 960x536 reference independent of the model.
+        require(gpu.pAlignDepth && gpu.ensureSize(w,h), "async alignment unavailable");
+        const GLuint anchorRaw=gpu.bRawRing[0];
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER,anchorRaw);
+        glBufferData(GL_SHADER_STORAGE_BUFFER,prevD.size()*sizeof(float),prevD.data(),GL_STREAM_DRAW);
+        auto anchorFlow=[&](float dx){
+            std::vector<float> field(120*67*4);
+            for(size_t i=0;i<field.size();i+=4) field[i]=dx;
+            return makeTex(120,67,GL_RGBA16F,GL_RGBA,GL_FLOAT,field.data(),GL_LINEAR);
+        };
+        GLuint af=anchorFlow(shiftPx*960.f/w), ar=anchorFlow(-shiftPx*960.f/w);
+        auto aligned=[&](GLuint f,GLuint r){
+            const GLuint buf=gpu.alignDepth(anchorRaw,w,h,f,r);
+            glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+            return readSsbo(buf,prevD.size()*sizeof(float));
+        };
+        auto moved=aligned(af,ar);
+        for(int x=0;x<w;++x){
+            const float expected=x>=barCurL && x<barCurR?.72f:.35f;
+            require(std::abs(moved[(h/2)*w+x]-expected)<1e-4f,"anchor depth did not follow moving bar");
+        }
+        require(aligned(af,af)==prevD && aligned(0,0)==prevD,"invalid anchor pair must use unwarped depth");
+        const auto preset=DisparityPreset::standard();
+        require(gpu.computePreDepth(prevD.data(),curGuideTex,outDepthTex,w,h,shift,aspect,preset,af,ar),
+                "async VOD pre-depth failed");
+        const auto pre=readTexRgba(outDepthTex,w,h);
+        require(gpu.computePreDepth(moved.data(),curGuideTex,outDepthTex,w,h,shift,aspect,preset),
+                "VOD reference failed");
+        require(pre==readTexRgba(outDepthTex,w,h),"VOD pre-depth ignored anchor motion");
+        glDeleteTextures(1,&af);glDeleteTextures(1,&ar);
+        std::printf("[PASS] GPU asynchronous anchor alignment and VOD pre-depth\n");
+
         // Fresh standalone propagation into RGBA16F via pLipVImg imageStore.
         require(gpu.propagateDepth(prevDepthTex, outDepthTex, curGuideTex, prevGuideTex,
                                    fwdTex, revTex, w, h, shift, aspect, true),

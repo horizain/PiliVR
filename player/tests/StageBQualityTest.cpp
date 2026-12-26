@@ -441,7 +441,11 @@ int main() {
             assert(body.find("->refresh()") == std::string::npos);
         }
         assert(videoCode.find("if((changed||reset) && z518") == std::string::npos);
-        assert(videoCode.find("if(reset && z518 && z518->qnn)") != std::string::npos);
+        assert(videoCode.find("if(reset) invalidateDepth();") != std::string::npos);
+        assert(videoCode.find("depthStream.reset();") != std::string::npos);
+        assert(videoCode.find("depthStream.sample(") != std::string::npos);
+        for(const auto* sync : {"qnn->", ".infer(", "->infer(", "graphExecute(", "setPowerMode("})
+            assert(videoCode.find(sync)==std::string::npos);
         assert(videoCode.find("uBandRange") != std::string::npos);
         assert(videoCode.find("uLdiEnabled") != std::string::npos);
         assert(videoCode.find("evalLocalLdiOrBase") != std::string::npos);

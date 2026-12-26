@@ -108,6 +108,12 @@ class VideoTiming(unittest.TestCase):
         self.assertNotIn("dispGpuMs", report)
         self.assertNotIn("flowGpuMs", report)
 
+    def test_async_windows_use_independent_depth_counts(self):
+        line=self.window.replace("inferred=90", "inferred=40")+" asyncDepth=1 reused=45 flat=5 maxAgeMs=103.5"
+        report=timing_summary("\n".join([self.window,line,line]),518)
+        self.assertEqual(report["depth"],dict(inferred=80,reused=90,flat=10,maxAgeMs=103.5))
+        self.assertEqual(report["window_fps"],[30.,30.])
+
     def test_interpolated_window_rejected(self):
         with self.assertRaises(ValueError):
             timing_summary(self.window + "\n" + self.window.replace("frames=90", "frames=180"), 518)

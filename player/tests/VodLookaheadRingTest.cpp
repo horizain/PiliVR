@@ -551,9 +551,38 @@ void testFlushThenResume() {
     check(ring.activeDelayMs() == 0 && !ring.isWarmedUp(), "reset clears warm-up");
 }
 
+void testAsyncDepthGaps() {
+    VodLookaheadRing ring;
+    ring.configure(3,false);
+    int next=1;
+    auto render=[&](const VodEmitDecision& d){
+        if(!d.emitReady) return;
+        const auto& s=ring.slot(d.renderSlot);
+        const bool flat=(next>=9 && next<=18) || next==30;
+        check(s.hasAnchorFlow==!flat, "anchor flow belongs to emitted slot");
+        for(int i=0;i<d.futureCount;++i)
+            check(ring.slot(d.futureSlots[i]).sceneScale>0, "no future lookahead across a missing prediction");
+        pilivr::CaptureRenderTarget out;
+        check(ring.finishRender(d.renderSlot,true,&out), "async VOD emit");
+        check(out.rgbTex==unsigned(next) && out.ptsNs==next*kFastPeriodNs, "no lost/reordered RGB during NPU stall");
+        check((out.sceneScale==0.f)==flat, "flat fallback follows its own RGB through flush");
+        ++next;
+    };
+    for(int i=1;i<=30;++i){
+        const int slot=ring.acquireWriteSlot();
+        auto& s=ring.slot(slot);
+        const bool flat=(i>=9 && i<=18) || i==30;
+        s.rgbTex=i; s.sceneScale=flat?0.f:1.f; s.hasAnchorFlow=!flat;
+        render(ring.commitPush(slot,i*kFastPeriodNs,flat || i==19,!flat && i!=19));
+    }
+    while(ring.pendingCount()) render(ring.flushNext());
+    check(next==31,"VOD retained all frames through pause");
+}
+
 }  // namespace
 
 int main() {
+    testAsyncDepthGaps();
     testLiveMode();
     testVodWarmupAndSteadyState();
     testNoOverwriteCollision();

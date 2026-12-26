@@ -1341,7 +1341,7 @@ public final class MainActivity extends Activity {
                 decoupledDepth=value!=0;
                 library.prefs.edit().putBoolean("decoupledDepth",decoupledDepth).apply();
                 applyImmersiveConfig();
-                message(decoupledDepth?"60fps 深度解耦：开":"60fps 深度解耦：关");
+                message(decoupledDepth?"异步估深，高帧视频隔帧提交":"异步估深，逐帧提交");
                 repaint();return;
             case LDI_MODE:
                 ldiMode=value!=0?1:0;
