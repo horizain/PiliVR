@@ -76,19 +76,20 @@ static void simulate(int fps,int delay,bool throttle,bool stall){
     else assert(used>frames*9/10);
 }
 
-static void pairedCuts(){
+static void pairedCuts(bool motion){
     Stream stream([]{return SlowDepth{2};});
     const int w=64,h=32;
     std::vector<uint8_t> rgba(w*h*4,0);
     int64_t previous=0;
     for(int i=1;i<=18;++i){
         std::fill(rgba.begin(),rgba.end(),uint8_t(i));
-        const int64_t pts=1000000000LL+i*33333333LL;
+        const int64_t pts=(motion?0:1000000000LL)+(i-1)*33333333LL;
         // Inputs in different scenes can be adjacent. The preceding output
         // should survive the reset, and no motion warp should be necessary.
-        const float weight=stream.sample(rgba,w,h,pts,Clock::now(),false,false,false,false,previous,i>1);
-        if(previous){
+        const float weight=stream.sample(rgba,w,h,pts,Clock::now(),false,false,false,false,previous,i>1,motion);
+        if(i>1){
             assert(weight==1.f && stream.anchorFresh && stream.anchor.pts==previous);
+            assert(stream.anchor.motion==motion);
             assert(stream.anchor.raw.front()==i-1 && !stream.depthQueue.current(stream.anchor.generation));
         }else assert(!weight);
         const auto deadline=Clock::now()+2s;
@@ -191,7 +192,7 @@ static void replay(){
 
 int main(int argc,char** argv){
     if(argc==2 && std::string(argv[1])=="--demo"){replay();return 0;}
-    policy(); pairedCuts(); stress();
+    policy(); pairedCuts(false); pairedCuts(true); stress();
     if(argc==1){
         simulate(25,40,true,false);
         simulate(30,40,true,false);

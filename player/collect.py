@@ -75,7 +75,7 @@ def status(package=PACKAGE):
                                "DEPTH rendered=","HUD hidden","STATS stream=","IME inline","FOCUS ")):continue
         # Only print allowlisted counts, switches, durations and dimensions.
         keys=set("stream mode level frames skipped fps avg max infer inferred ncnn mot dispHostMs pts misses waits prefetched asyncDepth submitted replaced dropped failed reused flat expired warped maxAgeMs trackFps signalFps graphMs scale eye samples omitted latchToEndAvg p95 focused display newVideo HUD menu rate film resize width distance rendered view source paused lost shown played focus requested".split())
-        keys.update(("qn","size","acceptedDepthFps","exact","latchFps","outputFps","presentFps","software","decoderError","started","latched","video"))
+        keys.update(("qn","size","acceptedDepthFps","exact","inputPts","leadUs","latchFps","outputFps","presentFps","software","decoderError","started","latched","video"))
         if msg.startswith("MOTION stream="):
             keys.update(("src","mid","predicted","pairs","cuts","unpaired","maxReady","maxGapMs","windowMs"))
             keys.update(("oneTick","twoTicks","threePlus","withXrGap"))

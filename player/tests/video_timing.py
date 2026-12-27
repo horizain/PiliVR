@@ -63,6 +63,13 @@ class VideoTiming(unittest.TestCase):
             collect.status()
         out.assert_called_once_with("12:00:02.000 "+fields)
 
+    def test_status_depth_alignment(self):
+        fields="VIDEO stream=1 pts=1000000000 inputPts=1033333000 leadUs=33333 exact=90 warped=0 flat=0"
+        log="12-26 12:00:03.000 I/PiliXR(  123): "+fields+" inputPts=private.mp4"
+        with patch.object(collect,"adb",side_effect=["123",log]),patch("builtins.print") as out:
+            collect.status()
+        out.assert_called_once_with("12:00:03.000 "+fields)
+
     def test_stages(self):
         trace = "\n".join([
             "GPU_TIMING width=518 stage=disp gpuMs=99.0",

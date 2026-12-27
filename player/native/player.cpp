@@ -127,8 +127,9 @@ JNI_FN(newFrame)(JNIEnv* env,jobject self){
 JNI_FN(frameCounters)(JNIEnv* env,jobject self,jlongArray out){
     if(auto app=get(env,self);app && out && env->GetArrayLength(out)>=4){
         const jlong values[]={jlong(app->signaled.load()),jlong(app->latchedFrames.load()),
-                              jlong(app->produced.load()),jlong(app->presentedFrames.load())};
-        env->SetLongArrayRegion(out,0,4,values);
+                              jlong(app->produced.load()),jlong(app->presentedFrames.load()),
+                              jlong(app->motionLeadUs.load())};
+        env->SetLongArrayRegion(out,0,env->GetArrayLength(out)>=5?5:4,values);
     }
 }
 JNI_FN(subtitles)(JNIEnv* env,jobject self,jint mode){
@@ -225,6 +226,8 @@ JNI_FN(movie)(JNIEnv* env,jobject self,jint stream,jfloat aspect,jboolean reset)
         if(stream==0||stream!=app->stream.load()){
             app->trackFps=0.f;
             app->orderedSurface=false;
+            app->normalRate=true;
+            app->motionLeadUs=0;
             app->sourceWidth=1920;
             app->sourceHeight=1080;
         }
@@ -238,8 +241,9 @@ JNI_FN(movie)(JNIEnv* env,jobject self,jint stream,jfloat aspect,jboolean reset)
         app->refresh();
     }
 }
-JNI_FN(trackRate)(JNIEnv* env,jobject self,jint stream,jfloat fps,jboolean ordered){
+JNI_FN(trackRate)(JNIEnv* env,jobject self,jint stream,jfloat fps,jboolean ordered,jfloat rate){
     if(auto app=get(env,self);app && app->stream.load()==stream){
+        app->normalRate=rate==1.f;
         app->orderedSurface=ordered;
         app->trackFps=fps>0.f && fps<1000.f?fps:0.f;
     }

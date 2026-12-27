@@ -626,11 +626,9 @@ void main(){
         }
     }
 #endif
-    void updateFilm(const Frame& cur,int i,const std::string& sample){
+    void updateFilm(const Frame& cur,int i,GLuint dest,int eMode,const std::string& sample){
         auto& sw=renderSet->film[i];
-        GLuint dest=sw.begin();
         bool copied=false;
-        const int eMode=app.edgeMode.load();
         if(copyImage&&cur.width==sw.w&&eMode!=0){
             while(glGetError()!=GL_NO_ERROR){}
             // Bitwise transfer. Input RGBA8 already contains display sRGB codes.
@@ -640,6 +638,7 @@ void main(){
             else{copyImage=nullptr;LOGI("FILM copy GL=%u, using shader",error);}
         }
         if(!copied){
+            sw.bind(dest);
             glUseProgram(scene);
             glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,cur.tex);
             glUniform1i(scenePanelKind,0);
@@ -652,12 +651,12 @@ void main(){
             glDrawArrays(GL_TRIANGLES,0,3);
         }
 #if PILI_TEST
+        if(copied&&!sample.empty())sw.bind(dest);
         proof(sw,sample,"film",i);
 #else
         (void)sample;
 #endif
         glcheck("film quad");
-        sw.end();
     }
     void updateUI(int i,const std::string& sample){
         auto& sw=renderSet->panelSwap(panelKind,i);
@@ -866,6 +865,7 @@ void main(){
                     snap.width=cur.width;
                     snap.stream=cur.stream;
                     snap.epoch=cur.epoch;
+                    snap.timestamp=cur.timestamp;
                     snap.kind=cur.kind;
                     snap.latchedAt=cur.latchedAt;
                     validSnap=(snap.id!=0&&snap.tex!=0&&snap.width>0&&snap.stream==activeStream&&
@@ -880,19 +880,16 @@ void main(){
                         for(int i=0;i<2;i++)submitFilm(i);
                     }
                 }else if(room(2)){
-                    bool filmUpdated=false;
-                    for(int i=0;i<2;i++){
-                        if(r.filmId==0||r.filmId!=snap.id||edgeChanged||!sample.empty()){
-                            updateFilm(snap,i,sample);
-                            filmUpdated=true;
-                        }
-                        submitFilm(i);
-                    }
-                    submittedFilm=snap;
-                    if(filmUpdated){
-                        r.filmId=snap.id;r.filmStream=snap.stream;
+                    if(r.filmId==0||r.filmId!=snap.id||edgeChanged||!sample.empty()){
+                        // Queue both eyes before releasing either swapchain.
+                        // One flush covers both copies and the reader fence.
+                        const GLuint dst[]={r.film[0].acquire(),r.film[1].acquire()};
+                        for(int i=0;i<2;i++)updateFilm(snap,i,dst[i],curEdge,sample);
+                        glBindFramebuffer(GL_FRAMEBUFFER,0);
                         GLsync newFence=glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);
                         glFlush();
+                        for(auto& sw:r.film)sw.release();
+                        r.filmId=snap.id;r.filmStream=snap.stream;
                         GLsync oldFence=nullptr;
                         {
                             std::lock_guard lock(app.frameMutex);
@@ -901,6 +898,8 @@ void main(){
                         }
                         if(oldFence)glDeleteSync(oldFence);
                     }
+                    for(int i=0;i<2;i++)submitFilm(i);
+                    submittedFilm=snap;
                 }
             }else if(r.filmId!=0&&r.filmStream==activeStream&&room(2)){
                 for(int i=0;i<2;i++)submitFilm(i);
@@ -1009,8 +1008,9 @@ void main(){
                 for(double value:deliveryMs)sum+=value;
                 std::sort(deliveryMs.begin(),deliveryMs.end());
                 size_t n=deliveryMs.size();
-                LOGI("DELIVERY samples=%zu omitted=%llu latchToEndAvg=%.2f p95=%.2f max=%.2f",
-                    n,(unsigned long long)delivery.omitted,sum/n,deliveryMs[(n*95-1)/100],deliveryMs.back());
+                LOGI("DELIVERY samples=%zu omitted=%llu latchToEndAvg=%.2f p95=%.2f max=%.2f pts=%lld",
+                    n,(unsigned long long)delivery.omitted,sum/n,deliveryMs[(n*95-1)/100],deliveryMs.back(),
+                    (long long)(f.id?f.timestamp:0));
             }
             if(delivery.sources||delivery.midpoints){
                 LOGI("MOTION stream=%d src=%d mid=%d predicted=%d pairs=%d cuts=%d unpaired=%d omitted=%llu maxReady=%llu maxGapMs=%.2f windowMs=%.2f oneTick=%d twoTicks=%d threePlus=%d withXrGap=%d",

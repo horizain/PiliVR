@@ -52,10 +52,16 @@ final class Av1Clock {
     // short catch-up interval protects SurfaceTexture without moving the audio
     // clock or defeating the existing 100 ms late-frame discard.
     long motionWaitUs(long ptsUs,long nowUs){
+        return motionWaitUs(ptsUs,nowUs,0);
+    }
+    long motionWaitUs(long ptsUs,long nowUs,int leadUs){
         long audioWait=waitUs(ptsUs,nowUs);
         long delta=ptsUs-releasedPtsUs;
         if(releasedPtsUs<0||delta<29_000||delta>46_000||speed!=1f||audioWait<-100_000)
             return audioWait;
-        return Math.max(audioWait,releasedAtUs+delta*9/10-nowUs);
+        // Only lead an ordered Surface while native holds a frame for its own
+        // depth. Keep the actual audio deadline for the late-frame decision.
+        long paced=audioWait-Math.max(0L,Math.min(delta,leadUs));
+        return Math.max(Math.max(-100_000L,paced),releasedAtUs+delta*9/10-nowUs);
     }
 }

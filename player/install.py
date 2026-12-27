@@ -51,6 +51,8 @@ if __name__=="__main__":
     parser.add_argument("--from-start",action="store_true",help="ignore saved position of selected video")
     parser.add_argument("--serial",default=SERIAL,help="ADB serial or IP:port")
     parser.add_argument("--side-by-side",action="store_true")
+    parser.add_argument("--remember-wifi",action="store_true",
+                        help="enable classic ADB on this trusted Wi-Fi and restore during future USB installs")
     args=parser.parse_args()
     SERIAL=args.serial
     apk=ROOT/"PiliVR-3D.apk"
@@ -59,6 +61,13 @@ if __name__=="__main__":
         apk=ROOT/"build/PiliVR-3D-mac.apk"
     if adb("shell","getprop","ro.product.model")!="A9210":
         raise RuntimeError("Expected one PICO 4 Ultra (A9210)")
+    if args.remember_wifi or not args.skip_install:
+        from adb_wifi import enable
+        try:
+            enable(ADB,SERIAL,args.remember_wifi)
+        except (OSError,RuntimeError,ValueError,subprocess.TimeoutExpired) as error:
+            if args.remember_wifi:raise
+            print(f"Wi-Fi ADB unavailable. Continuing over the selected transport. {error}")
     entries=find_movies() if args.open else []
     ids=[match(entries,p) for p in args.open]
     if not args.skip_install:

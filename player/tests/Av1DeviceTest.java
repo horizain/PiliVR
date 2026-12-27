@@ -53,10 +53,15 @@ public final class Av1DeviceTest implements Av1Video.Listener {
                 }
                 check(ready&&!failed&&video.matched&&video.hasAudio==audio,"AV1 track/hardware");
                 video.play(true,1f);
+                // Exercise native-style lookahead on MP4 and unshifted MKV
+                // startup, then switch both paths across pause and seek.
+                if(audio&&video.orderedSurface)video.setMotionLeadUs(33_333);
                 long start=System.nanoTime();
                 while(frames.get()<25&&System.nanoTime()-start<3_000_000_000L)Thread.sleep(10);
                 check(frames.get()>=25,"no continuous AV1 Surface frames");
                 check(first.get()>=0&&first.get()<150_000,"missing opening GOP pts="+first.get());
+                long ahead=pts.get()-video.positionMs()*1_000;
+                check(ahead<45_000,"AV1 release exceeded the one-frame lead and scheduling tolerance: "+ahead);
                 video.play(false,1f);
                 Thread.sleep(120);
                 int paused=frames.get();
@@ -69,12 +74,16 @@ public final class Av1DeviceTest implements Av1Video.Listener {
                 check(forward>=5_100_000&&forward<7_000_000,"forward seek pts="+forward);
                 video.seek(800);
                 video.play(true,1f);
+                if(video.orderedSurface)video.setMotionLeadUs(33_333);
                 Thread.sleep(720);
                 long back=pts.get();
                 check(back>=800_000&&back<2_000_000,"backward seek pts="+back);
+                video.setMotionLeadUs(0);
+                Thread.sleep(160);
+                check(pts.get()>back,"output stalled when lookahead stopped");
                 check(!failed,"unexpected software fallback");
                 System.out.println("PASS AV1 codec="+video.name+" audioTrack="+audio+" firstUs="+first+" frames="+frames+
-                        " paused="+paused+" forwardUs="+forward+" backUs="+back);
+                        " paused="+paused+" forwardUs="+forward+" backUs="+back+" aheadUs="+ahead);
             }finally{video.close();}
         }
     }

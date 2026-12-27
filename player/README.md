@@ -130,6 +130,10 @@ adb pull "$(adb shell pm path dev.pilivr.zipplayer | tr -d '\r' | cut -c9-)" .to
 python3 prepare.py --demo-apk .tools/installed.apk
 ```
 
+**保留无线 ADB**。用 USB 接入一台已授权的 PICO 4 Ultra，在可信的私有 Wi-Fi 下双击 `adb-wifi.command`，或执行 `python3 install.py --skip-install --remember-wifi`。脚本核对 USB 和无线连接的设备序列号，输出当前地址，不会安装应用或控制播放。拔线后可用 `export ANDROID_SERIAL=头显IP:5555` 选择无线连接。
+
+普通 `adb tcpip 5555` 使用设备授权，传输没有 TLS 加密。端口会保留至系统重启或手动关闭。此处记忆的是 Mac 上的部署偏好，未修改头显启动项。系统重启后，重新接上 USB，取消原来的 `ANDROID_SERIAL`，正常运行 `install.py` 安装时会为同一头显和同名 Wi-Fi 重开端口，地址可随 DHCP 改变。也可以直接双击脚本恢复。仅执行状态查询不会重开端口。删除 `.tools/adb-wifi` 可取消记忆。要关闭当前 TCP 监听，在仅连接一台 USB 设备时执行 `adb -d usb`。
+
 **覆盖安装**需要原构建机的 `.tools/pilivr-local.keystore`。可用 `--keystore` 指定现有文件。下列命令会先验证证书是否与头显里的 APK 一致，任一步失败就停止。安装使用 `adb install -r`，不会自动卸载或清除数据。
 
 ```sh
@@ -155,6 +159,10 @@ python3 collect.py --status --side-by-side
 **30 fps 真机检查**可使用 1080p、30 fps 点播源、DA2 518 增强档，关闭运动插帧、双层轮廓 LDI、硬字幕保护和内封字幕。深度图画中画和并排模式也使用共享引导图，保留原始深度预览。25 fps 片源关插帧后按 25 fps 播放。对正常帧间隔的 24–30 fps 点播源，播放器在提交下一帧估深时绘制上一帧，按时间戳配对 RGB、引导图和深度。切镜时先收取已完成的上一帧结果，再重置模型。暂停、跳转时的单帧预览、直播和插帧使用各自的处理路径。核对 `VIDEO` 的 `exact`、`frames`、`flat` 和 `reused`。其中 `acceptedDepthFps` 表示每秒收到的新深度，`XR newVideo` 表示每秒提交的新画面，`display` 是 XR 渲染循环频率。
 
 **2 倍插帧真机检查**。开启运动插帧并保持同一片段、画质和头显刷新率。用 `python3 collect.py --status --side-by-side` 核对 `VIDEO acceptedDepthFps`、`CADENCE outputFps` 和 `presentFps`。三者分别统计收到的新深度、生成的画面和成功提交到 OpenXR 的不同双眼画面。30 fps 片源的目标依次为 30、60、60。重复提交同一张视频帧只计一次。该指标无法测量屏幕实际出光。
+
+本地 23–30.1 fps AV1 在开启插帧的情况下启动硬解时，若解码器接受按序输出，DA2 常速播放会保留一帧 RGB、引导图和对应光流。两眼共享原帧时间戳匹配的深度图。遇到切镜，先取上一镜头的结果，再提交新镜头。渲染线程不等待推理。解码器最多提前一个源帧释放画面，音频时钟保持不变。暂停会排空缓存。倍速、深度预览、硬字幕保护、直播和不支持按序输出的路径不启用这项插帧缓存。
+
+检查 `VIDEO` 的 `inputPts` 和 `pts` 可比较捕获与输出的时间戳（纳秒），`leadUs` 是请求提前的时间（微秒）。`exact`、`warped` 和 `flat` 分别记录匹配同帧的新深度、通过运动矢量对齐的深度，以及无有效深度的平面帧。`DELIVERY latchToEndAvg` 包含等待下一帧的时间，不能直接当作音画偏差。`DELIVERY pts` 是该次 OpenXR 提交的画面时间戳，未测量屏幕扫描或出光。
 
 连续查看 `MOTION` 窗口。每个 `src` 原帧应有一张相邻的 `mid` 双向中间帧或 `predicted` 切镜预测帧。切镜时仅沿用上一个镜头的可靠运动，不混合新镜头。`pairs` 按原帧计入已提交的完整配对，可跨窗口。`cuts` 和 `unpaired` 记录没有中间帧的原帧，`omitted` 记录生成后跳过的画面，`maxGapMs` 是两次新画面之间最大的预测显示时间差。按预测显示周期将相邻新画面的间隔分到 `oneTick`、`twoTicks`、`threePlus` 三档。最后一档中，`withXrGap` 统计同时存在 XR 提交间隔超过 1.5 个刷新周期的次数。90 Hz 下的 60 fps 通常会交替占用一个和两个刷新周期。启动、跳转和稳态应分开统计。重复测试同一本地文件时，可在 `ACTION_VIEW` 上同时设置 `--ez fromStart true --ez preserveProgress true`，本次打开从头播放且不改写原进度。
 

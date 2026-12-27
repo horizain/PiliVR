@@ -82,7 +82,17 @@ struct GLContext {
         }
         const EGLint ca[]={EGL_CONTEXT_CLIENT_VERSION,3,EGL_NONE};
         const EGLint sa[]={EGL_WIDTH,8,EGL_HEIGHT,8,EGL_NONE};
-        ctx=eglCreateContext(d,cfg,share?share->ctx:EGL_NO_CONTEXT,ca);
+        // Let XR copies run ahead of the next pair's offscreen stereo work.
+        // Priority is a driver hint. Keep the default context as a fallback.
+        const char* extensions=eglQueryString(d,EGL_EXTENSIONS);
+        const bool priorities=extensions && std::strstr(extensions,"EGL_IMG_context_priority");
+        if(main && priorities){
+            const EGLint xr[]={EGL_CONTEXT_CLIENT_VERSION,3,EGL_CONTEXT_PRIORITY_LEVEL_IMG,
+                               EGL_CONTEXT_PRIORITY_HIGH_IMG,EGL_NONE};
+            ctx=eglCreateContext(d,cfg,EGL_NO_CONTEXT,xr);
+            if(!ctx)LOGI("XR context priority unavailable (0x%x)",eglGetError());
+        }
+        if(!ctx)ctx=eglCreateContext(d,cfg,share?share->ctx:EGL_NO_CONTEXT,ca);
         try{
             surf=eglCreatePbufferSurface(d,cfg,sa);
             require(ctx && surf && eglMakeCurrent(d,surf,surf,ctx),"eglMakeCurrent");
@@ -96,6 +106,9 @@ struct GLContext {
             throw;
         }
         LOGI("%s GL %s, %s",main?"XR":"video",glGetString(GL_VERSION),glGetString(GL_RENDERER));
+        EGLint actual=0;
+        if(priorities && eglQueryContext(d,ctx,EGL_CONTEXT_PRIORITY_LEVEL_IMG,&actual))
+            LOGI("GL priority %s=0x%x",main?"XR":"video",actual);
         glDisable(GL_DEPTH_TEST);
         glDisable(GL_CULL_FACE);
         glDisable(GL_BLEND);
@@ -215,6 +228,8 @@ struct App {
     std::atomic<int64_t> outputPeriodNs{0};
     std::atomic<float> realFps{0.f}, interpFps{0.f}, trackFps{0.f};
     std::atomic<bool> interpActive{false},orderedSurface{false};
+    std::atomic<bool> normalRate{true};
+    std::atomic<int> motionLeadUs{0};
     std::atomic<bool> xrFocused{false};
     std::atomic<int> edgeMode{1};
     std::atomic<float> fadeStrength{0.16f};

@@ -51,7 +51,7 @@ final class Playback implements Av1Video.Listener {
     int stream=0;
     long startAt=0,lastGoodTimeMs=0L;
     private final PlaybackTiming.LocalStartup startup=new PlaybackTiming.LocalStartup();
-    private final long[] counts=new long[4], baseline=new long[4];
+    private final long[] counts=new long[5], baseline=new long[5];
     private long sampleAt=-1, initialFrames;
     private int sampleLevel, samplePreview;
     private float trackFps;
@@ -149,7 +149,7 @@ final class Playback implements Av1Video.Listener {
         if(app.dead||av1!=video||retryPending)return;
         av1Ready=true;
         trackFps=video.fps;
-        app.trackRate(stream,trackFps,video.orderedSurface);
+        app.trackRate(stream,trackFps,video.orderedSurface,playbackRate);
         if(stereoOverride==STEREO_AUTO&&looksLikeFullSbs(video.width,video.height)){
             fullSbs=detectedFullSbs=true;
             app.stereoVideo(true);
@@ -334,6 +334,7 @@ final class Playback implements Av1Video.Listener {
         if(!hasMedia()||ended||retryPending)return;
         app.frameCounters(counts);
         boolean running=app.allowed();
+        if(av1Ready&&av1!=null&&av1.orderedSurface)av1.setMotionLeadUs(running?(int)counts[4]:0);
         if(network==null&&startup.timedOut(now,counts[1],running,started)){
             recoverLocal(false);
             return;
@@ -363,7 +364,7 @@ final class Playback implements Av1Video.Listener {
         IMedia.VideoTrack t=player.getCurrentVideoTrack();
         if(t!=null){
             trackFps=t.frameRateDen>0?(float)t.frameRateNum/t.frameRateDen:0.f;
-            app.trackRate(stream,trackFps,false);
+            app.trackRate(stream,trackFps,false,playbackRate);
             boolean rotated=t.orientation==IMedia.VideoTrack.Orientation.LeftTop
                     ||t.orientation==IMedia.VideoTrack.Orientation.LeftBottom
                     ||t.orientation==IMedia.VideoTrack.Orientation.RightTop
@@ -547,6 +548,7 @@ final class Playback implements Av1Video.Listener {
     }
     void setPlaybackRate(float rate){
         playbackRate=Math.max(0.5f,Math.min(2.0f,rate));
+        if(av1Ready&&av1!=null)app.trackRate(stream,trackFps,av1.orderedSurface,playbackRate);
         if(player!=null&&started&&!isLive)player.setRate(playbackRate);
         if(av1Ready&&started&&!ended)av1.play(app.allowed(),playbackRate);
     }

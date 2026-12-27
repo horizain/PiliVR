@@ -49,6 +49,18 @@ final class Av1ClockTest {
         check(motion.motionWaitUs(100_000,93_000),32_333,"resume from audio clock");
         motion.play(true,2f,93_000);
         check(motion.motionWaitUs(100_000,93_000),16_167,"playback speed change");
+        check(motion.motionWaitUs(100_000,93_000,33_333),16_167,"no lead at other speeds");
+        Av1Clock staged=new Av1Clock();
+        staged.play(true,1f,0);
+        check(staged.motionWaitUs(33_333,0,33_333),33_333,"no lead before first output");
+        staged.released(33_333,0);
+        check(staged.motionWaitUs(66_666,33_333,33_333),0,"release next frame for depth");
+        check(staged.motionWaitUs(66_666,33_333,50_000),0,"cap lead at one interval");
+        check(staged.motionWaitUs(66_666,33_333,0),33_333,"return to ordinary scheduling");
+        check(staged.motionWaitUs(66_666,150_000,33_333),-100_000,"lead cannot create late drops");
+        check(staged.motionWaitUs(66_666,170_000,33_333),-103_334,"genuinely late frame");
+        check(staged.motionWaitUs(166_666,33_333,33_333),133_333,"no lead across PTS gap");
+        check(staged.position(33_333),33_333,"unchanged audio time");
         ByteBuffer sample=ByteBuffer.allocate(160);
         sample.put(0,(byte)0x0a);
         check(Av1Sample.offset(sample,145),0,"ordinary MP4 sample");

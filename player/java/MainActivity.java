@@ -55,7 +55,7 @@ public final class MainActivity extends Activity {
     private native void interpolation(boolean enabled);
     private native boolean interpolationCapability();
     native void movie(int sequence,float aspect,boolean reset);
-    native void trackRate(int sequence,float fps,boolean orderedSurface);
+    native void trackRate(int sequence,float fps,boolean orderedSurface,float playbackRate);
     native void sourceSize(int sequence, int width, int height);
     native void stereoVideo(boolean enabled);
     native void stereoMode(int mode);

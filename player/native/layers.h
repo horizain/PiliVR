@@ -28,7 +28,7 @@ struct Swap {
         glGenFramebuffers(1,&fbo);
     }
     XrSwapchainSubImage image() const {return {handle,{{0,0},{w,h}},0};}
-    GLuint begin(){
+    GLuint acquire(){
         uint32_t idx=0;
         XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
         XR(xrAcquireSwapchainImage(handle,&ai,&idx));
@@ -40,17 +40,22 @@ struct Swap {
             xrReleaseSwapchainImage(handle,&ri);
             throw std::runtime_error("xrWaitSwapchainImage failed "+std::to_string(r));
         }
-        GLuint tex=images.at(idx).image;
+        return images.at(idx).image;
+    }
+    void bind(GLuint tex){
         attach(fbo,tex);
         glViewport(0,0,w,h);
-        return tex;
+    }
+    void begin(){bind(acquire());}
+    void release(){
+        XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        XR(xrReleaseSwapchainImage(handle,&ri));
+        valid=true;
     }
     void end(){
         glBindFramebuffer(GL_FRAMEBUFFER,0);
         glFlush();
-        XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-        XR(xrReleaseSwapchainImage(handle,&ri));
-        valid=true;
+        release();
     }
     ~Swap(){
         if(fbo)glDeleteFramebuffers(1,&fbo);

@@ -33,6 +33,7 @@ final class Av1Video implements Runnable {
     private final Av1Clock clock=new Av1Clock();
     private volatile boolean closed;
     private boolean running,usingSurface;
+    private int motionLeadUs;
     private long generation,seekUs;
     private MediaCodec codec;
     // Published to the UI thread by the prepared or fallback callback.
@@ -57,7 +58,13 @@ final class Av1Video implements Runnable {
     void start(){worker.start();}
     synchronized void play(boolean active,float rate){
         clock.play(active,rate,now());
+        if(!active)motionLeadUs=0;
         running=active;
+        notifyAll();
+    }
+    synchronized void setMotionLeadUs(int lead){
+        if(motionLeadUs==lead)return;
+        motionLeadUs=lead;
         notifyAll();
     }
     synchronized void audioTime(long ms){
@@ -66,6 +73,7 @@ final class Av1Video implements Runnable {
     }
     synchronized long positionMs(){return clock.position(now())/1000;}
     synchronized void seek(long ms){
+        motionLeadUs=0;
         seekUs=Math.max(0,ms)*1000L;
         clock.seek(seekUs,now());
         generation++;
@@ -254,7 +262,7 @@ final class Av1Video implements Runnable {
     private synchronized boolean awaitFrame(long serial,long ptsUs)throws InterruptedException{
         while(!closed&&serial==generation){
             if(!running){wait();continue;}
-            long remaining=orderedSurface?clock.motionWaitUs(ptsUs,now()):clock.waitUs(ptsUs,now());
+            long remaining=orderedSurface?clock.motionWaitUs(ptsUs,now(),motionLeadUs):clock.waitUs(ptsUs,now());
             if(remaining<=1_000)return remaining>=-100_000;
             wait(Math.min(40,remaining/1_000));
         }
