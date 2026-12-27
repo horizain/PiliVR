@@ -108,6 +108,28 @@ final class PlaybackTimingTest {
             check(clock.sample(0, t, t, .5f) == Math.round(t * .5), "fractional speed drift");
         }
 
+        PlaybackTiming.VideoOutput output = new PlaybackTiming.VideoOutput();
+        for (int i = 0; i < 30; ++i)
+            check(!output.needsSample(i * 400L, i, true), "smooth playback avoids VLC stats");
+        check(output.needsSample(12800, 29, true) && !output.stalled(12800, 450), "first sample");
+        check(!output.stalled(14000, 450), "no pictures during a slow input");
+        check(!output.needsSample(14400, 29, false), "paused or buffering");
+        check(!output.needsSample(24400, 29, true), "resume starts a new window");
+        check(output.needsSample(25600, 29, true) && !output.stalled(25600, 471), "baseline after pause");
+        check(!output.stalled(26000, 482), "short delay");
+        check(!output.needsSample(26400, 30, true), "fresh texture cancels retry");
+        check(output.needsSample(27600, 30, true) && !output.stalled(27600, 500), "new gap");
+        check(!output.stalled(28400, 504), "too few pictures");
+        check(output.stalled(28800, 532), "VLC advances but texture stopped");
+        output.reset(false);
+        check(!output.needsSample(30000, 30, true) && !output.needsSample(34000, 30, true),
+                "no retry loop across decoder restarts");
+        output.reset(true);
+        check(!output.needsSample(36000, 30, true) && output.needsSample(37200, 30, true),
+                "new movie has a new retry budget");
+        check(!output.stalled(37200, 23) && !output.stalled(38000, 2), "counter reset");
+        output.reset(false);
+        check(!output.stalled(40000, 64), "seek clears an outstanding sample");
         PlaybackTiming.LocalStartup startup = new PlaybackTiming.LocalStartup();
         startup.reset(118);
         check(!startup.timedOut(0, 118, true, true), "open");

@@ -23,7 +23,7 @@ import java.util.Locale;
 final class Playback implements Av1Video.Listener {
     final MainActivity app;
     final LibVLC engine;
-    final Surface surface;
+    Surface surface;
     final Library library;
     MediaPlayer player;
     private Av1Video av1;
@@ -51,9 +51,13 @@ final class Playback implements Av1Video.Listener {
     private long appliedAudioDelayUs=Long.MIN_VALUE;
     private long appliedSpuDelayUs=Long.MIN_VALUE;
     int stream=0;
+    // Decoder instances change on a retry. The visible film only changes
+    // when the viewer leaves the movie or opens another item.
+    private int presentation;
     long startAt=0,lastGoodTimeMs=0L;
     private long priorDashDurationMs;
     private final PlaybackTiming.DashSeek dashSeek=new PlaybackTiming.DashSeek();
+    private final PlaybackTiming.VideoOutput videoOutput=new PlaybackTiming.VideoOutput();
     private final PlaybackTiming.LocalStartup startup=new PlaybackTiming.LocalStartup();
     private final long[] counts=new long[7], baseline=new long[7];
     private long sampleAt=-1, initialFrames;
@@ -62,8 +66,8 @@ final class Playback implements Av1Video.Listener {
     private boolean software, retryPending;
     String cadence="";
     int audio=0;
-    Playback(MainActivity app,Surface surface,Library library) {
-        this.app=app;this.surface=surface;this.library=library;
+    Playback(MainActivity app,Library library) {
+        this.app=app;this.library=library;
         ArrayList<String> options=new ArrayList<>();
         Collections.addAll(options,"--no-video-title-show","--no-osd","--no-sub-autodetect-file",
                 "--quiet","--http-user-agent="+Web.USER_AGENT,"--http-referrer="+Web.REFERRER,
@@ -100,7 +104,9 @@ final class Playback implements Av1Video.Listener {
         lookaheadDelayUs=0L;
         appliedAudioDelayUs=Long.MIN_VALUE;
         appliedSpuDelayUs=Long.MIN_VALUE;
-        close();
+        // Consecutive seeks can replace the input again before its Playing
+        // event. The last visible pair still belongs to this same movie.
+        close(retry&&content==item&&!isLive&&presentation!=0);
         priorDashDurationMs=previousDuration;
         // Replaying the same local clip for a timing comparison must not
         // overwrite the viewer's bookmark. Consume this opt-in on one open,
@@ -117,6 +123,7 @@ final class Playback implements Av1Video.Listener {
         isLive=(item!=null&&item.isLive())||(tracks!=null&&tracks.isLive());
         audioFallback=dashVod()?network.fallbackAudio():null;
         stream++;
+        if(presentation==0)presentation=stream;
         startAt=offsetMs>=0?offsetMs:resume&&!Library.DEMO.equals(key)&&!muted?library.prefs.getLong("time."+key,0):0;
         if(Flags.TEST&&muted&&!Library.DEMO.equals(key)&&("movie".equals(app.getIntent().getStringExtra("testPlan"))
                 ||"sustain".equals(app.getIntent().getStringExtra("testPlan"))))
@@ -137,7 +144,14 @@ final class Playback implements Av1Video.Listener {
         if(stereoOverride!=STEREO_AUTO)fullSbs=stereoOverride==STEREO_FULL_SBS;
         basePipelineDelayUs=65000L;
         if(fullSbs)aspect*=.5f;
-        app.movie(stream,aspect,true);
+        try{
+            surface=app.createVideoSurface(stream);
+        }catch(RuntimeException e){
+            Log.e(MainActivity.TAG,"Video surface failed "+e.getClass().getSimpleName());
+            close();app.error("无法创建视频画面，请重新打开影片");
+            return;
+        }
+        app.movie(stream,aspect,presentation);
         app.streamLive(isLive);
         app.sourceSize(stream,width,height);
         app.stereoVideo(fullSbs);
@@ -369,6 +383,17 @@ final class Playback implements Av1Video.Listener {
             recoverLocal(false);
             return;
         }
+        if(dashVod()&&videoOutput.needsSample(now,counts[1],running&&started&&wantPlay&&buffering==100)){
+            IMedia.Stats s=mediaStats();
+            if(s!=null&&videoOutput.stalled(now,s.displayedPictures)){
+                // VLC is outputting pictures but the GL consumer has stopped.
+                // Replace the queue once, keeping both the current time and CDN.
+                long at=time();
+                Log.i(MainActivity.TAG,"DASH video output stalled stream="+stream+" ms="+at);
+                reopenDash(network,at);
+                return;
+            }
+        }
         if(!started||!running){sampleAt=-1;cadence="";return;}
         // A failed external audio input can leave VLC playing video without
         // an error event. Wait for decoded frames, then try only the audio CDN.
@@ -451,7 +476,7 @@ final class Playback implements Av1Video.Listener {
         if(player!=null&&!av1Ready)player.getVLCVout().setWindowSize(sdim[0],sdim[1]);
         app.stereoVideo(fullSbs);
         Log.i(MainActivity.TAG,"LAYOUT "+width+"x"+height+" aspect="+aspect);
-        app.movie(stream,aspect,true);
+        app.movie(stream,aspect,presentation);
         app.sourceSize(stream, width, height);
         app.repaint();
     }
@@ -515,6 +540,7 @@ final class Playback implements Av1Video.Listener {
             long target=dashSeek.take();
             if(target>=0)applySeek(target);
         }else{
+            videoOutput.reset(false);
             if(dashVod())dashSeek.pause(SystemClock.elapsedRealtime());
             player.pause();
         }
@@ -561,11 +587,12 @@ final class Playback implements Av1Video.Listener {
         app.onVideoSeek(ms);
     }
     private void applySeek(long ms){
+        videoOutput.reset(false);
         if(dashVod())dashSeek.submitted(ms,SystemClock.uptimeMillis());
         if(av1Ready)av1.seek(ms);
         if(player!=null)player.setTime(ms,false);
         app.onVideoSeek(ms);
-        app.movie(stream,aspect,true);
+        app.movie(stream,aspect,presentation);
         Log.i(MainActivity.TAG,"SEEK "+ms);
     }
     void cycleAudio() {
@@ -620,7 +647,7 @@ final class Playback implements Av1Video.Listener {
         if(layout!=null){
             width=layout.width;height=layout.height;
             aspect=layout.aspect*(fullSbs?.5f:1f);
-            app.movie(stream,aspect,true);
+            app.movie(stream,aspect,presentation);
         }
         if(!isActive3d())lookaheadDelayUs=0L;
         applyMediaDelays(player,true);
@@ -652,26 +679,32 @@ final class Playback implements Av1Video.Listener {
             app.browser.record(item,t,length,false);
         }
     }
+    private IMedia.Stats mediaStats(){
+        IMedia m=player.getMedia();
+        if(m==null)return null;
+        try{return m.getStats();}finally{m.release();}
+    }
     void stats(){
         if(av1Ready&&started)Log.i(MainActivity.TAG,"AV1 stream="+stream+" decoder="+av1.name+
                 " shown="+av1.rendered+" skipped="+av1.dropped+" clockMs="+av1.positionMs()+" time="+time());
         if(player==null||!started)return;
-        IMedia m=player.getMedia();
-        if(m==null)return;
-        IMedia.Stats s=m.getStats();m.release();
+        IMedia.Stats s=mediaStats();
         if(s!=null)Log.i(MainActivity.TAG,"STATS stream="+stream+" time="+time()+" playing="+player.isPlaying()+
             " audio="+player.getAudioTrack()+" decodedAudio="+s.decodedAudio+" played="+s.playedAbuffers+
             " video="+s.decodedVideo+" shown="+s.displayedPictures+" lost="+s.lostPictures);
     }
-    void close(){
+    void close(){close(false);}
+    private void close(boolean keepPicture){
         basePipelineDelayUs=65000L;
         lookaheadDelayUs=0L;
         appliedAudioDelayUs=Long.MIN_VALUE;
         appliedSpuDelayUs=Long.MIN_VALUE;
         if(!retryPending)save();
         dashSeek.clear();
+        videoOutput.reset(!keepPicture);
         audioFallback=null;
-        app.movie(0,16f/9,true);
+        if(!keepPicture)presentation=0;
+        app.movie(0,keepPicture?aspect:16f/9,presentation);
         app.streamLive(false);
         if(player!=null){
             MediaPlayer p=player;
@@ -686,6 +719,8 @@ final class Playback implements Av1Video.Listener {
             av1=null;
             av1Ready=false;
         }
+        if(surface!=null){surface.release();surface=null;}
+        app.retireVideoSurface();
         if(fd!=null) {
             try{fd.close();}catch(IOException ignored){}
             fd=null;

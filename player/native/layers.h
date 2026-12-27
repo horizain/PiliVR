@@ -73,8 +73,8 @@ struct RenderSet {
     GLuint high=0,highFbo=0,hud=0,playlistTex=0,settingsTex=0;
     int size=0,projection=0,hudWidth=0,hudHeight=0,playlistTexW=0,playlistTexH=0,settingsTexW=0,settingsTexH=0;
     bool hadPointer=false;
-    uint64_t filmId=0,hudVersion=0,drawnVersion=0,playlistVersion=0,drawnPlaylistVersion=0,settingsVersion=0,drawnSettingsVersion=0;
-    int filmStream=0;
+    uint64_t hudVersion=0,drawnVersion=0,playlistVersion=0,drawnPlaylistVersion=0,settingsVersion=0,drawnSettingsVersion=0;
+    pilivr::FilmPicture picture;
     int drawnPanel=HIDDEN,lastHover=-1,lastPlaylistHover=-1,lastSettingsHover=-1;
     void init(XrSession session,int width,int maxEye,int64_t format){
         size=width;

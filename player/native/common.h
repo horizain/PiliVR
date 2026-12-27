@@ -195,7 +195,7 @@ struct App {
     JavaVM* vm=nullptr;
     jobject activity=nullptr;
     AAssetManager* assets=nullptr;
-    jmethodID command=nullptr,focus=nullptr,makeSurface=nullptr,ready=nullptr,stopped=nullptr,failed=nullptr,pointer=nullptr,eyes=nullptr,display=nullptr;
+    jmethodID command=nullptr,focus=nullptr,attachVideo=nullptr,ready=nullptr,stopped=nullptr,failed=nullptr,pointer=nullptr,eyes=nullptr,display=nullptr;
     std::atomic<bool> quit{false},playing{false},preview{false},videoSbs{false},interpolate{false},interpolationAvailable{false};
     std::atomic<int> captionMode{0};
     std::atomic<int> contentPreset{0}; // 0=Standard, 1=Anime
@@ -214,6 +214,7 @@ struct App {
     std::atomic<int> mode{384};
 #endif
     std::atomic<int> center{1}, strength{2}, spaceDepth{100}, stream{0}, epoch{0}, baseline{10000};
+    std::atomic<int> presentation{0};
     std::atomic<int> sourceWidth{1920}, sourceHeight{1080};
     std::atomic<bool> decoupledDepth{true};
     std::atomic<bool> curvedScreen{false}, headParallax{true};
@@ -225,7 +226,9 @@ struct App {
     int windowMm=2050,windowWidthMm=2895;
     std::atomic<float> aspect{16.f/9};
     std::atomic<uint64_t> signaled{0},revision{0},produced{0},consumed{0};
+    std::atomic<uint64_t> inputStart{0};
     std::atomic<uint64_t> latchedFrames{0},presentedFrames{0},acceptedDepthFrames{0};
+    std::atomic<uint64_t> filmTicks{0},heldTicks{0},missingTicks{0};
     std::atomic<int64_t> outputPeriodNs{0};
     std::atomic<float> realFps{0.f}, interpFps{0.f}, trackFps{0.f};
     std::atomic<bool> interpActive{false},orderedSurface{false};
@@ -279,13 +282,13 @@ struct App {
             eyes=env->GetMethodID(cls,"onEyeSpacing","(I)V");
             display=env->GetMethodID(cls,"onDisplay","(IIII)V");
             focus=env->GetMethodID(cls,"onFocus","(Z)V");
-            makeSurface=env->GetMethodID(cls,"makeTexture","(I)Landroid/graphics/SurfaceTexture;");
+            attachVideo=env->GetMethodID(cls,"attachVideoTexture","(II)Landroid/graphics/SurfaceTexture;");
             ready=env->GetMethodID(cls,"onReady","()V");
             stopped=env->GetMethodID(cls,"onSessionStopped","()V");
             failed=env->GetMethodID(cls,"onFailure","(Ljava/lang/String;)V");
             env->DeleteLocalRef(cls);
             checkJNI(env);
-            require(command&&pointer&&eyes&&display&&focus&&makeSurface&&ready&&stopped&&failed,"JNI callbacks");
+            require(command&&pointer&&eyes&&display&&focus&&attachVideo&&ready&&stopped&&failed,"JNI callbacks");
         }catch(...){
             if(activity){env->DeleteGlobalRef(activity);activity=nullptr;}
             throw;

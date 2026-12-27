@@ -44,7 +44,7 @@ public final class MainActivity extends Activity {
     private native void activeVideo(boolean enabled);
     private native void shutdown();
     private native void recenter();
-    native void newFrame();
+    private native void newFrame(int sequence);
     native void frameCounters(long[] counts);
     private native void newSubtitle();
     private native void danmakuMode(boolean enabled);
@@ -54,7 +54,7 @@ public final class MainActivity extends Activity {
     private native void inspectDepth(int presentation);
     private native void interpolation(boolean enabled,boolean eco);
     private native boolean interpolationCapability();
-    native void movie(int sequence,float aspect,boolean reset);
+    native void movie(int sequence,float aspect,int presentation);
     native void trackRate(int sequence,float fps,boolean orderedSurface,float playbackRate);
     native void sourceSize(int sequence, int width, int height);
     native void stereoVideo(boolean enabled);
@@ -79,8 +79,9 @@ public final class MainActivity extends Activity {
     SearchInput searchInput;
     Playback video;
     Hud hud;
-    Surface surface;
     volatile SurfaceTexture texture,subtitleTexture;
+    private SurfaceTexture attachedTexture;
+    private int textureStream;
     private SurfaceTexture danmakuTexture;
     private Surface danmakuSurface;
     private DanmakuOverlay danmakuOverlay;
@@ -300,7 +301,6 @@ public final class MainActivity extends Activity {
         if(danmakuOverlay!=null){danmakuOverlay.detachSurface();danmakuOverlay.close();danmakuOverlay.shutdown();}
         browser.close();
         shutdown();
-        if(surface!=null)surface.release();
         if(subtitleSurface!=null)subtitleSurface.release();
         if(danmakuSurface!=null){danmakuSurface.release();danmakuSurface=null;}
         synchronized(this){
@@ -326,26 +326,44 @@ public final class MainActivity extends Activity {
         if(danmakuOverlay!=null)danmakuOverlay.detachSurface();
         if(danmakuSurface!=null){danmakuSurface.release();danmakuSurface=null;}
         if(danmakuTexture!=null){danmakuTexture.release();danmakuTexture=null;}
+        if(attachedTexture!=null&&attachedTexture!=texture)attachedTexture.release();
+        attachedTexture=null;
         if(texture!=null){texture.release();texture=null;}
         if(subtitleTexture!=null){subtitleTexture.release();subtitleTexture=null;}
     }
-    // Called synchronously with the video EGL context current, never from the UI thread.
-    @SuppressWarnings("unused") private synchronized SurfaceTexture makeTexture(int id){
-        if(dead)return null;
-        SurfaceTexture st=new SurfaceTexture(id);
+    // A VLC software output can retain the CPU producer connection on its
+    // BufferQueue. A new Surface wrapper around the same queue is not enough.
+    synchronized Surface createVideoSurface(int sequence){
+        SurfaceTexture st=new SurfaceTexture(false);
         st.setDefaultBufferSize(1920,1080);
-        // Keep draining output across a decoder handover, including VLC's final clear frame.
-        // Replacing the listener can strand a buffer and suppress future frame notifications.
         st.setOnFrameAvailableListener(t->{
-            if(dead)return;
+            if(dead||t!=texture)return;
             danmakuOverlay.onVideoFrame(SystemClock.uptimeMillis());
-            newFrame();
+            newFrame(sequence);
         },new Handler(frames.getLooper()));
-        nativeUsesTextures=true;
-        texture=st;return st;
+        textureStream=sequence;
+        texture=st;
+        return new Surface(st);
+    }
+    synchronized void retireVideoSurface(){
+        if(texture==null)return;
+        texture.setOnFrameAvailableListener(null);
+        // The GL worker still owns the attached consumer. Rapid switches can
+        // also retire a new, detached queue before the worker has seen it.
+        if(texture!=attachedTexture)texture.release();
+        texture=null;
+    }
+    // Only the video worker may bind a queue to its current EGL context.
+    @SuppressWarnings("unused") private synchronized SurfaceTexture attachVideoTexture(int sequence,int id){
+        if(dead||sequence!=textureStream||texture==null)return null;
+        texture.attachToGLContext(id);
+        if(attachedTexture!=null)attachedTexture.release();
+        attachedTexture=texture;
+        return texture;
     }
     @SuppressWarnings("unused") private synchronized SurfaceTexture makeSubtitleTexture(int id){
         if(dead)return null;
+        nativeUsesTextures=true;
         SurfaceTexture st=new SurfaceTexture(id);
         st.setDefaultBufferSize(1920,1080);
         st.setOnFrameAvailableListener(t->{if(!dead)newSubtitle();},new Handler(frames.getLooper()));
@@ -378,10 +396,9 @@ public final class MainActivity extends Activity {
             if(!interpolationAvailable)interpolationEnabled=false;
             applyInterpolation();
             Log.i(TAG,"INTERPOLATE available="+interpolationAvailable+" enabled="+interpolationEnabled);
-            surface=new Surface(texture);
             if(subtitleTexture!=null)subtitleSurface=new Surface(subtitleTexture);
             try{
-                video=new Playback(this,surface,library);
+                video=new Playback(this,library);
                 video.muted=muted;
                 video.setStereoOverride(browser.stereoFormatCode());
                 syncAudioSync();

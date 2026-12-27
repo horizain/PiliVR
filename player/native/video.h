@@ -1827,14 +1827,6 @@ void main(){
             rgbaReadback.ensure(zip.rgba.size());
             motionReadback.ensure(pending.motionForward.size()*sizeof(uint16_t));
         }
-        glActiveTexture(GL_TEXTURE0);
-        input=makeTexture(0,0,0,true);
-        auto st=env->CallObjectMethod(app.activity,app.makeSurface,jint(input));
-        app.checkJNI(env);
-        require(st,"SurfaceTexture creation");
-        texture.reset(ASurfaceTexture_fromSurfaceTexture(env,st));
-        env->DeleteLocalRef(st);
-        require(texture!=nullptr,"ASurfaceTexture");
         // The producer is attached only when an embedded track is requested.
         // Create the external texture on its owning GL thread before onReady.
         {
@@ -2763,6 +2755,26 @@ void main(){
         if(oldFence)glDeleteSync(oldFence);
         return true;
     }
+    bool bindInput(int stream){
+        texture.reset();
+        if(input)glDeleteTextures(1,&input);
+        glActiveTexture(GL_TEXTURE0);
+        // attachToGLContext requires a name that has not been bound yet.
+        glGenTextures(1,&input);
+        auto st=env->CallObjectMethod(app.activity,app.attachVideo,jint(stream),jint(input));
+        app.checkJNI(env);
+        if(!st)return false; // retired while this worker was rendering
+        texture.reset(ASurfaceTexture_fromSurfaceTexture(env,st));
+        env->DeleteLocalRef(st);
+        require(texture!=nullptr,"ASurfaceTexture");
+        glBindTexture(GL_TEXTURE_EXTERNAL_OES,input);
+        glTexParameteri(GL_TEXTURE_EXTERNAL_OES,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_EXTERNAL_OES,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_EXTERNAL_OES,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_EXTERNAL_OES,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+        glcheck("movie input");
+        return true;
+    }
     void run() {
         auto& depthStats=depthStream.stats;
         const auto& anchor=depthStream.anchor;
@@ -2770,6 +2782,7 @@ void main(){
         int lastConvBias=0,lastLdiMode=-1;
         bool lastLiveStream=false;
         uint64_t count=0,got=0,serial=0;
+        int boundStream=0;
         // Decoder history follows the newest input. The two images being
         // interpolated can be one source interval behind it.
         int64_t timestamp=0,previousPts=0,sourcePeriod=0,lastOutputPts=-1;
@@ -2981,15 +2994,18 @@ void main(){
             const int edgeMode=app.edgeMode.load();
             const float fadeStrength=app.fadeStrength.load();
             if(stream==0){
-                // VLC may still post a clear frame during stop/detach. Consume it
-                // so signaled != got cannot spin the worker after a failed open.
-                if(signalFresh){
-                    got=signal;
-                    glActiveTexture(GL_TEXTURE0);
-                    ASurfaceTexture_updateTexImage(texture.get());
-                }
+                got=signal;
                 latched=false;
                 continue;
+            }
+            if(stream!=boundStream){
+                // A quick handover may skip the stream==0 iteration. Discard
+                // old notifications without losing a queued first frame.
+                latched=false;
+                got=app.inputStart.load();
+                signalFresh=signal>got;
+                if(!bindInput(stream))continue;
+                boundStream=stream;
             }
 
             if(pending.valid){

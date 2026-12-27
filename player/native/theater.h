@@ -58,6 +58,8 @@ struct Theater {
     Clock::time_point stats=Clock::now();
     int submitted=0,changes=0;
     Frame submittedFilm{};
+    int requestedFilm=0,visibleFilm=0;
+    bool submittedPair=false;
     pilivr::MotionDelivery delivery;
     std::vector<double> deliveryMs;
     std::thread worker;
@@ -564,7 +566,9 @@ void main(){
         }
         if(!total||app.latest<0||app.frames[app.latest].stream!=stream||
            app.frames[app.latest].epoch!=epoch){
-            slot=-1;app.reading=-1;renderSet->filmId=0;renderSet->filmStream=0;
+            // Release the worker's old slot. The two XR swapchains have
+            // independent copies and can bridge a gap in the decoder.
+            slot=-1;app.reading=-1;
             return;
         }
         int64_t period=app.outputPeriodNs.load();
@@ -730,6 +734,8 @@ void main(){
     }
     bool render(XrTime when,XrDuration displayPeriod,LayerList& layers){
         submittedFilm.id=0;
+        requestedFilm=0;
+        submittedPair=false;
         XrViewLocateInfo loc{XR_TYPE_VIEW_LOCATE_INFO};
         loc.viewConfigurationType=XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
         loc.displayTime=when;loc.space=local;
@@ -781,18 +787,14 @@ void main(){
         const bool setOpen=settingsVisible;
         // Home, browse and playlist pages own the frame: never leave a stale movie quad
         // behind them, even across transient frames before menuActive settles.
-        const bool film=!latchedMenuActive&&windowSpec(panelKind).filmVisible&&(slot>=0||r.filmId!=0)&&
-            panelKind!=CALIBRATION&&panelKind!=BROWSE_HOME&&panelKind!=BROWSE&&panelKind!=LIST&&panelKind!=LOADING;
-        if(!film&&(isBrowseKind(panelKind)||panelKind==LIST||latchedMenuActive)){
-            r.filmId=0;r.filmStream=0;
+        const bool filmAllowed=!latchedMenuActive&&windowSpec(panelKind).filmVisible;
+        if(!filmAllowed&&(isBrowseKind(panelKind)||panelKind==LIST||latchedMenuActive)){
             slot=-1;
             std::lock_guard lock(app.frameMutex);
             app.reading=-1;
         }
-        const int activeStream=app.stream.load();
-        if(activeStream==0||(r.filmId!=0&&r.filmStream!=activeStream)){
-            r.filmId=0;r.filmStream=0;
-        }
+        if(filmAllowed)requestedFilm=app.presentation.load();
+        r.picture.retain(requestedFilm);
         auto room=[&](uint32_t n){
             return layers.count+n<=12&&layers.count+n+1<=maxLayerCount;
         };
@@ -851,7 +853,7 @@ void main(){
                 lake->submit(layers,local,views,blending);
             }
         }
-        if(film){
+        if(requestedFilm&&(slot>=0||r.picture.id)){
             auto pose=pointing.film.pose(origin);
             auto submitFilm=[&](int eyeIdx){
                 if(curvedFilmNow)layers.cylinder(local,r.film[eyeIdx],pose,pointing.film.width,pointing.film.distance,visibility(eyeIdx),filmAlpha);
@@ -871,19 +873,14 @@ void main(){
                     snap.timestamp=cur.timestamp;
                     snap.kind=cur.kind;
                     snap.latchedAt=cur.latchedAt;
-                    validSnap=(snap.id!=0&&snap.tex!=0&&snap.width>0&&snap.stream==activeStream&&
-                               snap.epoch==app.epoch.load());
+                    validSnap=(snap.id!=0&&snap.tex!=0&&snap.width>0&&snap.stream==app.stream.load()&&
+                               snap.epoch==app.epoch.load()&&requestedFilm==app.presentation.load());
                     if(!validSnap)app.reading=-1;
                 }
                 if(!validSnap){
                     slot=-1;
-                    if(snap.stream!=activeStream||r.filmStream!=activeStream||snap.epoch!=app.epoch.load()){
-                        r.filmId=0;r.filmStream=0;
-                    }else if(r.filmId!=0&&room(2)){
-                        for(int i=0;i<2;i++)submitFilm(i);
-                    }
                 }else if(room(2)){
-                    if(r.filmId==0||r.filmId!=snap.id||edgeChanged||!sample.empty()){
+                    if(r.picture.id!=snap.id||edgeChanged||!sample.empty()){
                         // Queue both eyes before releasing either swapchain.
                         // One flush covers both copies and the reader fence.
                         const GLuint dst[]={r.film[0].acquire(),r.film[1].acquire()};
@@ -892,7 +889,7 @@ void main(){
                         GLsync newFence=glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);
                         glFlush();
                         for(auto& sw:r.film)sw.release();
-                        r.filmId=snap.id;r.filmStream=snap.stream;
+                        r.picture={snap.id,requestedFilm};
                         GLsync oldFence=nullptr;
                         {
                             std::lock_guard lock(app.frameMutex);
@@ -901,12 +898,13 @@ void main(){
                         }
                         if(oldFence)glDeleteSync(oldFence);
                     }
-                    for(int i=0;i<2;i++)submitFilm(i);
                     submittedFilm=snap;
                 }
-            }else if(r.filmId!=0&&r.filmStream==activeStream&&room(2)){
-                for(int i=0;i<2;i++)submitFilm(i);
             }
+            if(r.picture.id&&requestedFilm==app.presentation.load()&&room(2)){
+                for(int i=0;i<2;i++)submitFilm(i);
+                submittedPair=true;
+            }else submittedFilm.id=0;
         }
         if(panel&&theaterMode){
             if(dockOpen&&room(1)){
@@ -982,7 +980,7 @@ void main(){
         if(projection)layers.pointers(local);
         if(lastLayerCount!=int(layers.count)||lastPanel!=panelKind||geometryChanged){
             LOGI("LAYERS count=%u film=%d ui=%d projection=%d panel=%d eye=%d width=%.1f distance=%.1f",
-                layers.count,film?2:0,panel?(panelKind==CALIBRATION?2:1):0,projection,panelKind,r.size,screen.width*.1f,screen.distance*.1f);
+                layers.count,submittedPair?2:0,panel?(panelKind==CALIBRATION?2:1):0,projection,panelKind,r.size,screen.width*.1f,screen.distance*.1f);
             lastLayerCount=layers.count;lastPanel=panelKind;geometryChanged=false;
         }
         return true;
@@ -992,6 +990,13 @@ void main(){
         // Count only the stereo images actually included in this successful
         // xrEndFrame. A selected slot may have been hidden by a menu.
         const auto& f=submittedFilm;
+        // A held pair is visible, but is not a newly submitted video frame.
+        if(submittedPair){
+            visibleFilm=requestedFilm;
+            ++app.filmTicks;
+            if(!f.id)++app.heldTicks;
+        }else if(requestedFilm&&requestedFilm==visibleFilm)++app.missingTicks;
+        else visibleFilm=0;
 #if PILI_TEST
         if(f.id&&f.id<delivery.lastId&&f.stream==delivery.stream&&f.epoch==delivery.epoch)
             LOGE("XR nonmonotonic video ID %llu after %llu",

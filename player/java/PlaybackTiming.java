@@ -126,6 +126,42 @@ final class PlaybackTiming {
         }
     }
 
+    // A healthy VLC clock can hide a dead SurfaceTexture listener. Only
+    // inspect VLC stats after a gap, then require continued video output.
+    static final class VideoOutput {
+        private long lastFrame, quietSince = -1, sampledAt;
+        private int pictures = -1;
+        private boolean retried;
+
+        void reset(boolean newMovie) {
+            quietSince = -1;
+            pictures = -1;
+            if (newMovie) retried = false;
+        }
+
+        boolean needsSample(long now, long frames, boolean playing) {
+            if (retried) return false;
+            if (!playing || quietSince < 0 || frames != lastFrame) {
+                lastFrame = frames;
+                quietSince = playing ? now : -1;
+                pictures = -1;
+                return false;
+            }
+            return now - quietSince >= 1000;
+        }
+
+        boolean stalled(long now, int displayed) {
+            if (retried || quietSince < 0) return false;
+            if (pictures < 0 || displayed < pictures) {
+                sampledAt = now;
+                pictures = displayed;
+            }
+            if (now - sampledAt < 800 || displayed - pictures < 5) return false;
+            retried = true;
+            return true;
+        }
+    }
+
     static final class LocalStartup {
         private long lastCheck, elapsed, firstCount;
         private boolean done, playing;

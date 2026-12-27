@@ -133,6 +133,24 @@ static void economyDisplay(int hz){
 }
 
 int main(){
+    {
+        FilmPicture picture{42,7};
+        MotionDelivery cadence;
+        check(cadence.record(42,7,1,MovieFrame::Direct,1),"first displayed frame");
+        for(int tick=2;tick<200;++tick){
+            picture.retain(7);
+            check(picture.id==42,"seek exposed the background");
+            check(!cadence.record(0,0,0,MovieFrame::Direct,tick),"held image counted as new");
+        }
+        check(cadence.record(43,8,2,MovieFrame::Direct,200),"first picture after decoder restart");
+        picture={43,7};
+        picture.retain(9);
+        check(!picture.id,"previous film visible during a switch");
+        picture={44,9};
+        picture.retain(0);
+        picture.retain(9);
+        check(!picture.id,"stale film restored after leaving playback");
+    }
     // Both microsecond and millisecond containers must stay on the same grid.
     for(double fps:{23.,24000./1001,24.,25.,30000./1001,30.,30.1})
         for(int quantumNs:{1000,1000000})economy(fps,quantumNs);

@@ -119,18 +119,24 @@ Java_dev_pilivr_zipplayer_MainActivity_interpolationCapability(JNIEnv* env,jobje
 JNI_FN(recenter)(JNIEnv* env,jobject self){
     if(auto app=get(env,self))app->center++;
 }
-JNI_FN(newFrame)(JNIEnv* env,jobject self){
+JNI_FN(newFrame)(JNIEnv* env,jobject self,jint stream){
     if(auto app=get(env,self)) {
-        {std::lock_guard lock(app->workMutex);app->signaled++;}
+        {
+            std::lock_guard lock(app->workMutex);
+            if(stream!=app->stream.load())return;
+            app->signaled++;
+        }
         app->cv.notify_one();
     }
 }
 JNI_FN(frameCounters)(JNIEnv* env,jobject self,jlongArray out){
     if(auto app=get(env,self);app && out && env->GetArrayLength(out)>=4){
+        const auto visible=app->filmTicks.load(),missing=app->missingTicks.load();
         const jlong values[]={jlong(app->signaled.load()),jlong(app->latchedFrames.load()),
                               jlong(app->produced.load()),jlong(app->presentedFrames.load()),
                               jlong(app->motionLeadUs.load()),jlong(app->acceptedDepthFrames.load()),
-                              jlong(app->ecoActive.load())};
+                              jlong(app->ecoActive.load()),jlong(visible+missing),jlong(visible),
+                              jlong(app->heldTicks.load()),jlong(missing)};
         env->SetLongArrayRegion(out,0,std::min<jsize>(env->GetArrayLength(out),std::size(values)),values);
     }
 }
@@ -224,9 +230,11 @@ JNI_FN(inspectDepth)(JNIEnv* env,jobject self,jint presentation){
         LOGI("DEPTH view=%d",view);
     }
 }
-JNI_FN(movie)(JNIEnv* env,jobject self,jint stream,jfloat aspect,jboolean reset){
+JNI_FN(movie)(JNIEnv* env,jobject self,jint stream,jfloat aspect,jint presentation){
     if(auto app=get(env,self)){
+        std::scoped_lock lock(app->workMutex,app->frameMutex);
         if(stream==0||stream!=app->stream.load()){
+            app->inputStart=app->signaled.load();
             app->trackFps=0.f;
             app->orderedSurface=false;
             app->normalRate=true;
@@ -235,13 +243,14 @@ JNI_FN(movie)(JNIEnv* env,jobject self,jint stream,jfloat aspect,jboolean reset)
             app->sourceHeight=1080;
         }
         app->aspect=(aspect>.05f&&aspect<20.f?aspect:16.f/9);
-        if(reset||stream!=app->stream.load()){
-            app->subtitleResetSerial=app->subtitleSerial.load();
-            app->danmakuResetSerial=app->danmakuSerial.load();
-        }
+        app->subtitleResetSerial=app->subtitleSerial.load();
+        app->danmakuResetSerial=app->danmakuSerial.load();
+        app->presentation=presentation;
         app->stream=stream;
-        if(reset){app->epoch++;app->preview=stream!=0;}
-        app->refresh();
+        app->epoch++;
+        app->preview=stream!=0;
+        app->revision++;
+        app->cv.notify_one();
     }
 }
 JNI_FN(trackRate)(JNIEnv* env,jobject self,jint stream,jfloat fps,jboolean ordered,jfloat rate){

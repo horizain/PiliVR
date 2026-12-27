@@ -5,6 +5,17 @@
 
 namespace pilivr {
 
+// The two released eye images outlive their decoder slot. A seek invalidates
+// motion history, but the compositor can keep using this pair until its
+// replacement is complete, including across a reconnect to the same movie.
+struct FilmPicture {
+    uint64_t id=0;
+    int presentation=0;
+    void retain(int current){
+        if(!current||presentation!=current)*this={};
+    }
+};
+
 // With frame dropping disabled one update consumes only one queued image.
 // Keep outstanding callbacks visible to the worker, even if it was busy
 // drawing the previous pair when multiple images became available.
