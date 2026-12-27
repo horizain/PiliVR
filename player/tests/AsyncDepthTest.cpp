@@ -2,6 +2,7 @@
 // source clock and inference delay. No claim about decoder or GL throughput.
 #include "async_depth.h"
 #include "eco_cadence.h"
+#include "motion_match.h"
 #include "disparity.h"
 #include <cassert>
 #include <cstdio>
@@ -220,9 +221,68 @@ static void replay(){
     assert(frames==300 && cuts>=2 && used>frames*8/10);
 }
 
+static void cameraMotion(){
+    MotionEvidence pan,invalid,staticField;
+    for(int i=0;i<120*67;++i){
+        pan.add(40.f,-8.f,-40.f,8.f);
+        invalid.add(NAN,0.f,0.f,0.f);
+        staticField.add(0.f,0.f,0.f,0.f);
+    }
+    const auto p=pan.proposal();
+    assert(pan.cut() && p && p.x==40.f && p.y==-8.f);
+    assert(invalid.cut() && !invalid.proposal());
+    assert(!staticField.cut() && !staticField.proposal());
+    // A fast pan can also trip the same-pixel luma detector. Only allow a
+    // verified shift in the correct direction, even with a letterbox.
+    constexpr int w=518,h=294,bar=26;
+    const int dx=int(std::lround(p.x*w/960.f)),dy=int(std::lround(p.y*h/536.f));
+    auto image=[](int ox,int oy,bool changeColor){
+        std::vector<uint8_t> frame(w*h*4,0);
+        for(int y=bar;y<h-bar;y++)for(int x=0;x<w;x++){
+            const int i=4*(y*w+x);
+            unsigned v=(x-ox)*19391u+(y-oy)*10993u;
+            v=(v^(v>>11))*307u;
+            const uint8_t g=uint8_t(32+(v>>9)%192);
+            frame[i]=changeColor?0:128;
+            frame[i+1]=changeColor?g+24:g;
+            frame[i+2]=changeColor?255:128;
+        }
+        return frame;
+    };
+    const auto a=image(0,0,false),b=image(dx,dy,false),cut=image(dx,dy,true);
+    DepthScene scene;
+    auto match=[&](const auto& frame,int x,int y){
+        return scene.matchesPan(frame.data(),w,h,0,bar,w,h-bar,x,y);
+    };
+    assert(!match(b,dx,dy));
+    assert(!scene.update(a.data(),w,h,0,bar,w,h-bar));
+    assert(!match(a,dx,dy) && !match(b,-dx,-dy) && !match(cut,dx,dy));
+    assert(!match(b,w,h) && !match(b,0,0));
+    assert(match(b,dx,dy));
+    assert(scene.update(b.data(),w,h,0,bar,w,h-bar));
+    assert(match(a,-dx,-dy));
+    scene.reset();
+    assert(!match(a,-dx,-dy));
+
+    // A new palette can carry almost identical luma. Reject a full-frame
+    // chroma cut, but keep a moving color patch and a mild exposure change.
+    const auto recolored=image(0,0,true);
+    auto patch=a,brighter=a;
+    std::copy_n(recolored.begin(),w*(h/2)*4,patch.begin());
+    for(size_t i=0;i<brighter.size();i+=4)
+        for(int k=0;k<3;++k)brighter[i+k]+=20;
+    auto note=[&](const auto& frame,bool color=true){
+        return scene.update(frame.data(),w,h,0,bar,w,h-bar,color);
+    };
+    assert(!note(a) && !note(patch) && !note(a));
+    assert(!note(brighter) && !note(a));
+    assert(note(recolored) && !note(recolored));
+    assert(!note(a,false));
+}
+
 int main(int argc,char** argv){
     if(argc==2 && std::string(argv[1])=="--demo"){replay();return 0;}
-    policy(); pairedCuts(false); pairedCuts(true); economy(); stress();
+    policy(); cameraMotion(); pairedCuts(false); pairedCuts(true); economy(); stress();
     if(argc==1){
         simulate(25,40,true,false);
         simulate(30,40,true,false);

@@ -10,6 +10,7 @@
 #include "video_source_sizing.h"
 #include "depth_cadence.h"
 #include "eco_cadence.h"
+#include "motion_match.h"
 #include "vod_lookahead_ring.h"
 #if PILI_TEST
 #include "video_diagnostics.h"
@@ -469,13 +470,13 @@ struct Movie {
     GLuint rgb[2]{},lum[2]{},motionMap[2]{},priorFlow[2]{};
     GLenum sourceFormat = GL_RGBA8; bool sourceFormatProbed = false;
     int rgbW=0, rgbH=0, maxTexSize=4096;
-    GLint reduceTransform=-1,reduceMovie=-1,reduce2dSrc=-1,reduceBox2dSrc=-1,reduceBox2dHalf=-1,lumaSrc=-1;
+    GLint reduceTransform=-1,reduceMovie=-1,reduce2dSrc=-1,reduceBox2dSrc=-1,reduceBox2dHalf=-1,lumaSrc=-1,lumaDetail=-1;
     GLint stereoTransform=-1,stereoMovie=-1,flatCrop=-1,flatFade=-1;
     GLint stereo2dMovie=-1,stereo2dDepth=-1,stereo2dOffset=-1,stereo2dConv=-1,stereo2dSbs=-1,stereo2dEye=-1,stereo2dRect=-1,stereo2dEyeOrigin=-1;
     GLint stereo2dInvMovieSize=-1,stereo2dEdgeMode=-1,stereo2dFadeStrength=-1;
     GLint stereo2dBandRange=-1,stereo2dBgFilled=-1,stereo2dFgClean=-1,stereo2dLdiEnabled=-1;
     GLint intermediateMid=-1,intermediateOffset=-1,intermediateConv=-1,intermediateEye=-1,intermediateEyeOrigin=-1;
-    GLint intermediateBias=-1,predictionBias=-1;
+    GLint intermediateBias=-1,intermediateCamera=-1,predictionBias=-1;
     GLuint predictionGuide=0;
     GLint intermediateInvMovieSize=-1,intermediateInvFlowSize=-1,intermediateEdgeMode=-1,intermediateFadeStrength=-1,intermediateRect=-1;
     GLint stereo2dHeadParallax=-1,intermediateHeadParallax=-1;
@@ -540,6 +541,7 @@ struct Movie {
         int64_t pts=0;
         Clock::time_point started{};
         bool cut=false, motion=false, pair=false;
+        pilivr::Pan pan{};
     } held;
     // While the decoder captures C, interpolation still needs A and B, as
     // well as A -> B. Rotate ownership without copying full-size images.
@@ -597,6 +599,7 @@ struct Movie {
     struct PendingCapture {
         bool valid=false, rgbaReady=false, motionReady=false;
         bool sceneBoundary=false;
+        pilivr::Pan pan{};
         bool motionTokenReady[2]{false,false};
         Zip* zip=nullptr;
         int sourceIndex=-1,outputIndex=-1;
@@ -610,7 +613,7 @@ struct Movie {
         std::vector<uint16_t> motionForward, motionReverse;
         PendingCapture():motionForward(120*67*4),motionReverse(120*67*4){}
         void clear(){
-            valid=false; rgbaReady=false; motionReady=false;drain=false; zip=nullptr;sceneBoundary=false;
+            valid=false; rgbaReady=false; motionReady=false;drain=false; zip=nullptr;sceneBoundary=false;pan={};
             sourceIndex=outputIndex=-1; timestamp=0; rgbaToken=-1;
             motionToken[0]=motionToken[1]=-1; motionTokenReady[0]=motionTokenReady[1]=false;
             temporalCandidate=false; reproject=false; pausedOrPreview=false; depthRedraw=false;
@@ -623,6 +626,7 @@ struct Movie {
         heldReverse.swap(pending.motionReverse);
         pending.outputIndex=output.index;
         pending.sceneBoundary=output.cut;
+        pending.pan=output.pan;
         pending.temporalCandidate=pending.reproject=output.pair;
     }
 
@@ -987,9 +991,25 @@ void main(){
         luma=program(R"glsl(#version 300 es
 precision highp float;
 uniform highp sampler2D src;
+uniform bool detail;
 in vec2 uv;out vec4 color;
-// BT.709 luminance for HD video motion estimation.
-void main(){vec3 c=texture(src,uv).rgb;color=vec4(vec3(dot(c,vec3(.2126,.7152,.0722))),1.);}
+const vec3 lumaW=vec3(.2126,.7152,.0722);
+float chromaEdge(vec3 diff){return length(diff-vec3(dot(diff,lumaW)));}
+void main(){
+    vec3 center=texture(src,uv).rgb;
+    float y=dot(center,lumaW);
+    if(detail){
+        // The estimator sees only one channel. Preserve equal-luma edges
+        // across an 8x8 block and damp fine texture that can swamp them.
+        // This is the R8 matching input only. RGB and DA2 stay untouched.
+        const vec2 px=3./vec2(960.,536.);
+        vec3 a=texture(src,uv-px).rgb,b=texture(src,uv+px).rgb;
+        vec3 c=texture(src,uv+vec2(-px.x,px.y)).rgb,d=texture(src,uv+vec2(px.x,-px.y)).rgb;
+        float edge=max(chromaEdge(a-b),chromaEdge(c-d));
+        y+=.55*dot(.25*(a+b+c+d)-center,lumaW)+clamp((edge-.025)*.85,0.,.25);
+    }
+    color=vec4(vec3(y),1.);
+}
 )glsl");
         stereo2d=program(R"glsl(#version 300 es
 precision highp float;
@@ -1346,6 +1366,7 @@ void main(){
         intermediate=program(R"glsl(#version 300 es
 precision highp float;
 uniform highp sampler2D A,B,DA,DB,F,R,guide;
+uniform vec2 cameraFlow;
 // 1 - 2 * phase. Zero retains the symmetric half-interval shader.
 uniform float phaseBias;
 #ifdef PILI_GUIDED_EYES
@@ -1392,21 +1413,77 @@ float safeDepth(float d){
 // delta is half the displacement. Translate the center once, so the two
 // samples are at q - phase * flow and q + (1 - phase) * flow.
 vec2 sampleCenter(vec2 q,vec2 delta){return q+phaseBias*delta;}
-float nearerFrame(){return phaseBias<0.?1.:0.;}
-float flowBlendWeight(vec2 q,vec2 delta){
-    q=sampleCenter(q,delta);
-    vec2 f=safeFlow(F,clamp(q-delta,0.,1.));
-    vec2 r=safeFlow(R,clamp(q+delta,0.,1.));
-    float err=length(f+r);
-    float mag=length(f)+length(r);
-    float conf=(isnan(err)||isinf(err)||isnan(mag)||isinf(mag))?0.0:clamp(1.0-err/(2.5+0.08*mag),0.0,1.0);
-    // Occlusions favor the closer endpoint. A remains the tie break.
-    return mix(nearerFrame(),0.5-0.5*phaseBias,conf);
+float phase(){return .5-.5*phaseBias;}
+float visibleWeight(vec2 center,vec2 d,float wb){
+    if(any(greaterThan(abs(center-d-.5),vec2(.5))))return 1.;
+    if(any(greaterThan(abs(center+d-.5),vec2(.5))))return 0.;
+    // Resampled playback can request a time very close to a source.
+    // Reduce the visibility correction there to meet that source exactly.
+    return mix(phase(),wb,min(1.,2.*(1.-abs(phaseBias))));
 }
 
-vec2 midDelta(vec2 q){
-    vec2 d=(safeFlow(F,q)-safeFlow(R,q))*.25/(vec2(textureSize(F,0))*8.0);
-    return clamp(d,vec2(-0.08),vec2(0.08));
+vec2 warpDelta(vec2 v,vec2 px){
+    return clamp(.5*v*px,vec2(-.08),vec2(.08));
+}
+
+// For this displacement, inspect the two *source* positions. A match
+// needs both flow directions to close and the endpoint colors to agree.
+// When two layers match, prefer the nearer surface visible in both.
+vec4 matchFlow(vec2 q,vec2 v,vec2 px){
+    vec2 d=warpDelta(v,px);
+    vec2 c=sampleCenter(q,d);
+    vec2 a=c-d,b=c+d;
+    vec2 f=safeFlow(F,a),r=-safeFlow(R,b);
+    float af=length(f-v),br=length(r-v);
+    vec3 ca=texture(A,a).rgb,cb=texture(B,b).rgb;
+    float mismatch=length(ca-cb);
+    const vec3 luma=vec3(.2126,.7152,.0722);
+    float brightness=max(dot(ca,luma),dot(cb,luma));
+    // A small absolute error is more visible in a dim scene. Use relative
+    // contrast for visibility without amplifying the input to the estimator.
+    float gain=mix(6.,1.,smoothstep(.18,.42,brightness));
+    float tol=2.5+.16*length(v);
+    float err=(af+br)/tol;
+    float da=safeDepth(texture(DA,a).r),db=safeDepth(texture(DB,b).r);
+    float consistency=min(1.,err*.5)+.3*min(1.,min(af,br));
+    float score=consistency+min(3.,mismatch*8.)-8.*min(da,db);
+    // If the match is doubtful, favor the nearer layer. Weight by depth
+    // difference so reversing the pair gives the same midpoint. A clear
+    // disocclusion is handled separately after selecting the motion.
+    float reject=min(1.,err)*smoothstep(.22,.58,mismatch*gain);
+    float lead=25.*(db-da);
+    float wb=mix(phase(),clamp(phase()+lead,0.,1.),reject);
+    return vec4(d,wb,score);
+}
+
+vec3 motionAt(vec2 q){
+    vec2 px=.125/vec2(textureSize(F,0));
+    vec2 f=safeFlow(F,q),r=-safeFlow(R,q);
+    vec2 v=.5*(f+r);
+    vec2 d=warpDelta(v,px),c=sampleCenter(q,d);
+    vec2 a=safeFlow(F,c-d),b=-safeFlow(R,c+d);
+    float err=length(a-b);
+    // Use the ordinary symmetric warp on coherent blocks. Additional
+    // matches run in the shared 960x536 guide, once for the two eyes.
+    if(max(length(f-r),err)<=1.)return vec3(d,phase());
+    if(dot(cameraFlow,cameraFlow)>0.){
+        // Even a verified pan must explain this pixel. An independently
+        // moving subject can have a completely different velocity.
+        vec2 dp=warpDelta(cameraFlow,px),p=sampleCenter(q,dp);
+        vec3 diff=texture(A,p-dp).rgb-texture(B,p+dp).rgb;
+        if(dot(diff,diff)<.0015)return vec3(dp,phase());
+    }
+    // The two blocks at q may straddle a silhouette. Also try the
+    // endpoints and a block beyond the bilinear transition on each side.
+    vec2 diff=dot(f-r,f-r)>1.?f-r:a-b;
+    vec2 side=14.*px*normalize(diff);
+    vec2 candidates[6]=vec2[6](f,r,a,b,safeFlow(F,q+side),-safeFlow(R,q-side));
+    vec4 best=vec4(0.,0.,0.,1.e4);
+    for(int i=0;i<6;++i){
+        vec4 candidate=matchFlow(q,candidates[i],px);
+        if(candidate.w<best.w)best=candidate;
+    }
+    return best.xyz;
 }
 
 float jbuColorWeight(vec3 a, vec3 b){
@@ -1471,11 +1548,57 @@ float sampleDepthJbuPair(sampler2D dTex, sampler2D rgbTex, vec2 q, float absOff)
     return mix(dV0, dV1, f.x);
 }
 
-float midDepth(vec2 q,vec2 delta,float wb,float absOff){
+// The inverse stereo warp needs a continuous depth field. Use the smooth
+// bidirectional displacement and the actual time of the sample for depth.
+// The discrete visibility decision below only affects the RGB sample.
+vec2 depthDelta(vec2 q){
+    vec2 px=.125/vec2(textureSize(F,0));
+    vec2 v=.5*(safeFlow(F,q)-safeFlow(R,q));
+    return warpDelta(v,px);
+}
+float midDepth(vec2 q,vec2 delta,float absOff){
     q=sampleCenter(q,delta);
     float dA = safeDepth(sampleDepthJbuPair(DA, A, clamp(q - delta, 0., 1.), absOff));
     float dB = safeDepth(sampleDepthJbuPair(DB, B, clamp(q + delta, 0., 1.), absOff));
-    return mix(dA, dB, wb);
+    return mix(dA,dB,mid==0?0.:phase());
+}
+
+vec3 visibleMotion(vec2 q){
+    vec3 m=motionAt(q);
+    vec2 c=sampleCenter(q,m.xy);
+    vec2 pA=c-m.xy,pB=c+m.xy;
+    float da=safeDepth(texture(DA,pA).r);
+    float db=safeDepth(texture(DB,pB).r);
+    float dz=abs(da-db);
+    vec3 colorA=texture(A,pA).rgb,colorB=texture(B,pB).rgb;
+    // A camera pan can pull stationary, high-contrast lettering along
+    // with the background. Verify the same edge at the same position in
+    // both frames. Matching only the center erases narrow moving objects.
+    if(dot(m.xy,m.xy)>1.e-6){
+        vec3 a=texture(A,q).rgb,b=texture(B,q).rgb;
+        if(max(dot(colorA-a,colorA-a),dot(colorB-b,colorB-b))>.06){
+            vec3 atA=texture(B,pA).rgb,atB=texture(A,pB).rgb;
+            float contrastA=dot(colorA-a,atA-b),contrastB=dot(atB-a,colorB-b);
+            float errorA=dot(colorA-atA,colorA-atA),errorB=dot(atB-colorB,atB-colorB);
+            bool fixedA=contrastA>.13 && errorA<.10*contrastA;
+            bool fixedB=contrastB>.13 && errorB<.10*contrastB;
+            if(dot(a-b,a-b)<.0015 && (fixedA||fixedB))
+                return vec3(0.,0.,phase());
+            // A sample landing on fixed text would make a second copy.
+            // In that case take the other endpoint for the background.
+            if(contrastA>.1 && contrastB<contrastA) m.z=mix(1.,m.z,smoothstep(.0003,.003,errorA));
+            if(contrastB>.1 && contrastA<contrastB) m.z=mix(0.,m.z,smoothstep(.0003,.003,errorB));
+        }
+    }
+    if(dz>.025){
+        // When both depth and color separate two layers, only the
+        // farther sample shows the background emerging from behind them.
+        vec3 diff=colorA-colorB;
+        float mask=smoothstep(.025,.075,dz)*smoothstep(.14,.34,dot(diff,diff));
+        m.z=mix(m.z,step(db,da),mask);
+    }
+    m.z=visibleWeight(c,m.xy,m.z);
+    return m;
 }
 
 vec3 midRgb(vec2 q,vec2 delta,float wb){
@@ -1523,10 +1646,10 @@ vec3 midRgbAdaptive(vec2 q,vec2 delta,float wb){
 void main(){
     vec4 rect=sourceRect.z>0.0?sourceRect:vec4(0.,0.,1.,1.);
     vec2 p=rect.xy+vec2(uv.x,1.-uv.y)*rect.zw;
-    if(offset==0.){
-        vec2 delta=mid==0?vec2(0.):midDelta(p);
-        float wb=mid==0?0.0:flowBlendWeight(p,delta);
-        color=vec4(midRgb(sampleCenter(p,delta),delta,wb),1.);
+    if(offset==0. && mid!=3){
+        vec3 m=mid==0?vec3(0.):motionAt(p);
+        vec2 center=sampleCenter(p,m.xy);
+        color=vec4(midRgb(center,m.xy,visibleWeight(center,m.xy,m.z)),1.);
         if(edgeMode==1){float a=edgeFadeAlpha(uv);color=vec4(color.rgb*a,a);}
         return;
     }
@@ -1537,10 +1660,9 @@ void main(){
     // Build the shared guide in source coordinates, before either eye's
     // crop or vertical flip. Use the same offset bound for both eyes.
     if(mid==2){
-        vec2 d=midDelta(uv);
-        float w=flowBlendWeight(uv,d);
-        float depth=midDepth(uv,d,w,offset+abs(hpX));
-        color=vec4(d,w,depth);
+        vec3 m=visibleMotion(uv);
+        float depth=midDepth(uv,depthDelta(uv),offset+abs(hpX));
+        color=vec4(m,depth);
         return;
     }
     // Use the same inverse as stereo2d. Flow only supplies reprojected
@@ -1553,9 +1675,8 @@ void main(){
         if(mid==3){
             d=texture(guide,q).a;
         }else{
-            vec2 delta=mid==0?vec2(0.):midDelta(q);
-            float wb=mid==0?0.0:flowBlendWeight(q,delta);
-            d=midDepth(q,delta,wb,absOff);
+            vec2 delta=mid==0?vec2(0.):depthDelta(q);
+            d=midDepth(q,delta,absOff);
         }
         finalDisp=comfortableDisp(d-.5-convBase,offset);
         finalX = p.x + s * finalDisp * rect.z;
@@ -1564,24 +1685,15 @@ void main(){
     float cx = clamp(finalX, rect.x, rect.x + rect.z);
     float cy = clamp(finalY, rect.y, rect.y + rect.w);
     vec2 q=vec2(cx,cy);
-    vec2 delta;
-    float wb;
+    vec3 motion;
     if(mid==3){
-        vec3 motion=texture(guide,q).rgb;
-        delta=motion.xy;
-        wb=motion.z;
+        motion=texture(guide,q).rgb;
     }else{
-        delta=mid==0?vec2(0.):midDelta(q);
-        wb=mid==0?0.0:flowBlendWeight(q,delta);
+        motion=mid==0?vec3(0.):visibleMotion(q);
     }
-    // If flow lands on different layers, keep the reference frame
-    // instead of double-exposing a silhouette with the other layer.
+    vec2 delta=motion.xy;
+    float wb=motion.z;
     q=sampleCenter(q,delta);
-    if(wb>0.0){
-        float da=safeDepth(texture(DA,clamp(q-delta,0.,1.)).r);
-        float db=safeDepth(texture(DB,clamp(q+delta,0.,1.)).r);
-        wb=mix(wb,nearerFrame(),smoothstep(0.015,0.045,abs(da-db)));
-    }
     vec3 fg=midRgbAdaptive(q,delta,wb);
 
     float outside = abs(finalX - cx) / max(rect.z, 1e-4);
@@ -1622,6 +1734,7 @@ void main(){
         glUseProgram(predictionGuide);
         predictionBias=uniform(predictionGuide,"phaseBias");
         intermediateBias=uniform(intermediate,"phaseBias");
+        intermediateCamera=uniform(intermediate,"cameraFlow");
         glUniform1i(uniform(predictionGuide,"DA"),2);
         glUniform1i(uniform(predictionGuide,"F"),4);
         glUniform1i(uniform(predictionGuide,"R"),5);
@@ -1630,6 +1743,7 @@ void main(){
         reduceBox2dSrc=uniform(reduceBox2d,"src");
         reduceBox2dHalf=uniform(reduceBox2d,"halfTexel");
         lumaSrc=uniform(luma,"src");
+        lumaDetail=uniform(luma,"detail");
         stereoTransform=uniform(stereo,"transform");stereoMovie=uniform(stereo,"movie");
         flatCrop=uniform(stereo,"crop");flatFade=uniform(stereo,"fade");
         stereo2dMovie=uniform(stereo2d,"movie");stereo2dDepth=uniform(stereo2d,"depthMap");
@@ -1856,19 +1970,19 @@ void main(){
         }
         return true;
     }
-    // Tightened scene-cut detection: triggers at 45% severe FB disagreement
-    // (previously 80%, which missed dark/same-background cuts).
-    bool motionCut(const std::vector<uint16_t>& a,const std::vector<uint16_t>& b){
-        int bad=0,total=120*67;
-        for(int i=0;i<total;i++){
-            const float fx=Zip::halfValue(a[i*4]),fy=Zip::halfValue(a[i*4+1]);
-            const float rx=Zip::halfValue(b[i*4]),ry=Zip::halfValue(b[i*4+1]);
-            if(!std::isfinite(fx)||!std::isfinite(fy)||!std::isfinite(rx)||!std::isfinite(ry)){++bad;continue;}
-            const float large=std::hypot(fx,fy)+std::hypot(rx,ry);
-            const float disagree=std::hypot(fx+rx,fy+ry);
-            if(large>70.f||disagree>28.f)++bad;
+    bool motionCut(const Zip& zip,const ActiveFrameRect& active){
+        pilivr::MotionEvidence evidence;
+        const auto& f=pending.motionForward;
+        const auto& r=pending.motionReverse;
+        for(int i=0;i<120*67*4;i+=4){
+            evidence.add(Zip::halfValue(f[i]),Zip::halfValue(f[i+1]),
+                         Zip::halfValue(r[i]),Zip::halfValue(r[i+1]));
         }
-        return bad*100>=total*45;
+        const auto pan=evidence.proposal();
+        if(pan && scene.matchesPan(zip.rgba.data(),zip.w,zip.h,active.x0,active.y0,active.x1,active.y1,
+                int(std::lround(pan.x*zip.w/960.f)),int(std::lround(pan.y*zip.h/536.f))))
+            pending.pan=pan;
+        return evidence.cut();
     }
     using CaptureRenderTarget = pilivr::CaptureRenderTarget;
     bool pollCapture(float aspect,float shift,bool interpolation,int64_t lastOutputPts,
@@ -1963,8 +2077,10 @@ void main(){
             confidence=depthStream.sample(zip.rgba,zip.w,zip.h,renderPts,pending.started,paused,false,false,true);
         }else{
             const auto active=detectActiveFrameRGBA(zip.rgba.data(),zip.w,zip.h);
-            const bool lumCut=scene.update(zip.rgba.data(),zip.w,zip.h,active.x0,active.y0,active.x1,active.y1);
-            cut=gap || lumCut || (pending.temporalCandidate && motionCut(pending.motionForward,pending.motionReverse));
+            const bool flowCut=!gap && pending.temporalCandidate && motionCut(zip,active);
+            const bool imageCut=scene.update(zip.rgba.data(),zip.w,zip.h,
+                active.x0,active.y0,active.x1,active.y1,pending.temporalCandidate);
+            cut=gap || (!pending.pan && (imageCut || flowCut));
             pending.sceneBoundary=cut;
             // A skipped inference still consumes the previous result and
             // resamples its map with the current optical flow. Never reuse
@@ -1975,7 +2091,7 @@ void main(){
             const auto request=infer?Request::Infer:Request::Reproject;
             if(staged){
                 const HeldInput output=held;
-                held={pending.sourceIndex,pending.timestamp,pending.started,cut,motionHold,pending.temporalCandidate};
+                held={pending.sourceIndex,pending.timestamp,pending.started,cut,motionHold,pending.temporalCandidate,pending.pan};
                 confidence=depthStream.sample(zip.rgba,zip.w,zip.h,pending.timestamp,pending.started,
                     false,false,app.inspection.load()!=0,false,output.pts,cut,motionHold,request);
                 zip.rotateGuide();
@@ -2245,10 +2361,11 @@ void main(){
         aiMs=millis(t);
         return true;
     }
-    void copyLuma(GLuint source,GLuint target){
+    void copyLuma(GLuint source,GLuint target,bool detail=false){
         attach(fbo,target);glUseProgram(luma);
         glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,source);
         glUniform1i(lumaSrc,0);
+        glUniform1i(lumaDetail,detail);
         glViewport(0,0,960,536);glDrawArrays(GL_TRIANGLES,0,3);
     }
     void readScreenMetrics(float& scrW, float& scrD) {
@@ -2490,7 +2607,8 @@ void main(){
     }
     void drawMid(Frame& frame,GLuint A,GLuint B,GLuint DA,GLuint DB,GLuint F,GLuint R,
                  int W,float aspect,int strength,int baseline,int inspection,int spaceDepth=100,float convBase=0.06f,float sceneScale=1.f,
-                 bool coverFit=false,int edgeMode=0,float fadeStrength=0.16f,bool predict=false,float phase=.5f){
+                 bool coverFit=false,int edgeMode=0,float fadeStrength=0.16f,bool predict=false,float phase=.5f,
+                 pilivr::Pan pan={}){
         ensureFrame(frame,W);const int H=videoHeight(W);
         const float shift=fovSafeShift(strength,baseline,sceneScale,spaceDepth);
         const int slot=inspection==1?W/2:W;
@@ -2503,6 +2621,7 @@ void main(){
         glUseProgram(intermediate);
         const float bias=1.f-2.f*phase;
         glUniform1f(intermediateBias,bias);
+        glUniform2f(intermediateCamera,pan.x,pan.y);
         for(int k=0;k<6;k++){glActiveTexture(GL_TEXTURE0+k);glBindTexture(GL_TEXTURE_2D,ids[k]);
             glUniform1i(intermediateSamplers[k],k);}
         GLint aW=0,aH=0,fW=0,fH=0;
@@ -2900,6 +3019,7 @@ void main(){
                     previousIndex>=0&&lastOutputPts>=0&&videoPts>lastOutputPts&&
                     (!pending.drain||app.playing.load());
                 const bool boundary=pending.sceneBoundary;
+                const auto pan=pending.pan;
                 auto started=pending.started;
                 const auto outputStarted=pending.outputStarted;
 #if PILI_TEST
@@ -2930,7 +3050,10 @@ void main(){
                 using Step=pilivr::MotionStep;
                 const bool rightDepth=renderTarget.sceneScale>0.f;
                 const bool leftIntact=previousDepth&&(!rightDepth||previousDepth!=pzip.depth);
-                const auto step=pilivr::motionStep(temporal,cut,boundary,inspect!=0,prevScale>0.f,
+                // Depth normalization can reset independently on a pan. Only
+                // the RGB pair with verified motion and intact maps can blend.
+                const bool panPair=pan && leftIntact && prevScale>0.f && rightDepth;
+                const auto step=pilivr::motionStep(temporal,cut&&!panPair,boundary,inspect!=0,prevScale>0.f,
                     rightDepth,havePriorFlow&&stereoGuide&&leftIntact);
                 const bool predict=step==Step::Predict;
                 const bool recover=step==Step::FadeIn;
@@ -2962,7 +3085,7 @@ void main(){
                     drawMid(frame,left,predict?left:renderTarget.rgbTex,
                         leftMap,leftOnly?leftMap:pzip.depth,
                         flow[0],flow[1],W,aspect,strength,baseline,inspect,spaceDepth,
-                        leftOnly?prevConv:pzip.convState,scale,coverFit,edgeMode,fadeStrength,predict,sample.phase);
+                        leftOnly?prevConv:pzip.convState,scale,coverFit,edgeMode,fadeStrength,predict,sample.phase,pan);
 #if PILI_TEST
                     diag.end();
 #endif
@@ -3206,7 +3329,7 @@ void main(){
 #if PILI_TEST
                 diag.begin(pair?"flow":"luma",zip.w);
 #endif
-                copyLuma(rgb[cur],lum[cur]);
+                copyLuma(rgb[cur],lum[cur],interpolation);
                 if(havePrevious && (delta<=0 || delta>200000000LL ||
                                     (sourcePeriod>0 && delta>sourcePeriod*3/2))){
                     pair=false;

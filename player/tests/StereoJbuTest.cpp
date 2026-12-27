@@ -951,6 +951,39 @@ std::vector<uint8_t> renderMid(GLuint prog, int eyeW, int eyeH, GLuint A, GLuint
     return flipped;
 }
 
+void testMotionInput(const std::string& fs){
+    // Equal-luma red and green regions are indistinguishable in a plain
+    // luma image. Only the motion input should acquire a visible edge.
+    constexpr int w=960,h=8;
+    std::vector<uint8_t> pixels(w*h*4,0);
+    for(int i=0;i<w*h;++i){
+        if(i%w<w/2)pixels[i*4]=200;
+        else pixels[i*4+1]=59;
+        pixels[i*4+3]=255;
+    }
+    const GLuint prog=buildProgram(fs);
+    Target target(w,h);
+    glUseProgram(prog);
+    glActiveTexture(GL_TEXTURE0);
+    const GLuint movie=createTexture2D(w,h,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,pixels.data());
+    glUniform1i(glGetUniformLocation(prog,"src"),0);
+    glViewport(0,0,w,h);
+    for(int detail:{0,1,0}){
+        glUniform1i(glGetUniformLocation(prog,"detail"),detail);
+        glDrawArrays(GL_TRIANGLES,0,3);
+        glReadPixels(0,0,w,h,GL_RGBA,GL_UNSIGNED_BYTE,pixels.data());
+        checkGl("motion input");
+        const int center=(h/2*w+w/2)*4;
+        for(int dx:{-8,-1,0,8}){
+            const int v=pixels[center+4*dx];
+            const bool edge=detail && (dx==-1 || dx==0);
+            require(edge?v>80:std::abs(v-42)<=2,"motion color edge or plain luma changed");
+        }
+    }
+    glDeleteTextures(1,&movie);
+    glDeleteProgram(prog);
+}
+
 void testShotBoundary(const std::string& midFs,const std::string& predictionFs) {
     constexpr int w=960, h=64, fw=120, fh=67;
     std::vector<uint8_t> oldShot(w*h*4), nextShot(w*h*4);
@@ -1003,6 +1036,42 @@ void testShotBoundary(const std::string& midFs,const std::string& predictionFs) 
             }
         }
     }
+    // At the frame boundary only the in-bounds sample is visible.
+    const auto flat=renderMid(prog,w,h,a,shifted,depth,depth,f,r,0.f);
+    for(int eye=0;eye<2;++eye){
+        const int row=((h/2)*2*w+eye*w)*4;
+        require(flat[row+1]==200 && flat[row+(w-1)*4+1]==0,"clamped screen edge leaked into motion");
+    }
+    // A three-pixel stroke is narrower than an eight-pixel flow block.
+    // It can stay fixed over a pan or be part of the moving background.
+    // Keep both cases so holding all unchanged centers cannot pass.
+    for(int speed:{0,8}){
+        auto stroke=[&](int t){
+            std::vector<uint8_t> pixels(w*h*4,255);
+            for(int y=0;y<h;++y)for(int x=0;x<w;++x){
+                const int u=x-8*t,dx=x-420-speed*t;
+                const int pattern=(u/5*19+y/4*23+(u/7-y)*3619u)%59;
+                const int tone=dx>=0 && dx<3?234:dx>=-2 && dx<5?15:62+pattern;
+                std::fill_n(&pixels[4*(y*w+x)],3,uint8_t(tone));
+            }
+            return createTexture2D(w,h,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,pixels.data());
+        };
+        const GLuint frames[]={stroke(0),stroke(1)};
+        for(float phase:{.25f,.5f,.75f}){
+            const auto out=renderMid(prog,w,h,frames[0],frames[1],depth,depth,f,r,.02f,true,0,guided,phase);
+            const int start=420+int(phase*speed);
+            for(int eye=0;eye<2;++eye){
+                int missing=0,ghost=0;
+                for(int y=0;y<h;++y)for(int x=400;x<450;++x){
+                    const int value=out[4*(y*2*w+eye*w+x)];
+                    if(x>=start && x<start+3)missing+=value<185;
+                    else ghost+=value>160;
+                }
+                require(missing<h/4 && ghost<h/2,"fixed or moving thin stroke was lost or doubled");
+            }
+        }
+        glDeleteTextures(2,frames);
+    }
     glDeleteTextures(1,&shifted);
     glDeleteProgram(guided);
     const GLuint textures[]={a,b,depth,f,r};
@@ -1010,6 +1079,75 @@ void testShotBoundary(const std::string& midFs,const std::string& predictionFs) 
     glDeleteProgram(prediction);
     glDeleteProgram(prog);
     std::puts("PASS both eyes, fractional motion/weights, no cross-shot blend, flow rejection");
+}
+
+// Render the true intermediate scene independently. The two ends of a
+// moving bar expose different parts of a counter-moving, textured backdrop.
+void testMovingLayers(const std::string& midFs,const std::string& stereoFs){
+    constexpr int w=960,h=48,fw=w/8,fh=67;
+    const auto prog=buildProgram(midFs),guided=guidedProgram(midFs),real=buildProgram(stereoFs);
+    const auto audit=buildProgram(makeAuditSource(midFs));
+    for(int direction:{1,-1}){
+        const int fg=direction*24,bg=-direction*8;
+        auto bar=[&](int x,float t){return x>=352+t*fg && x<552+t*fg;};
+        auto picture=[&](float t){
+            std::vector<uint8_t> pixels(w*h*4);
+            for(int y=0;y<h;++y)for(int x=0;x<w;++x){
+                int i=4*(y*w+x);
+                const bool front=bar(x,t);
+                const int u=x-int(t*(front?fg:bg));
+                const int pattern=((u+3*y)&16)?20:0;
+                pixels[i]=front?206:36;
+                pixels[i+1]=94+pattern;
+                pixels[i+2]=front?52:198;
+                pixels[i+3]=255;
+            }
+            return createTexture2D(w,h,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,pixels.data());
+        };
+        auto depth=[&](float t){
+            std::vector<float> z(w*h);
+            for(int i=0;i<w*h;++i){
+                // A continuous input ramp within the stereo slope limit.
+                const float u=float(i%w)+.5f-t*fg;
+                const float dist=std::min(u-352.f,552.f-u);
+                z[i]=direction<0?.5f:.5f+std::clamp(dist*.016f,-.08f,.08f);
+            }
+            return createDepthTex(w,h,z);
+        };
+        auto flow=[&](bool reverse){
+            std::vector<float> field(fw*fh*4,0.f);
+            for(int i=0;i<fw*fh;++i){
+                const int u=(i%fw)*8+4;
+                field[i*4]=(bar(u,reverse?1.f:0.f)?fg:bg)*(reverse?-1.f:1.f);
+            }
+            return createTexture2D(fw,fh,GL_RGBA16F,GL_RGBA,GL_FLOAT,field.data());
+        };
+        const GLuint a=picture(0),b=picture(1),da=depth(0),db=depth(1),f=flow(false),r=flow(true);
+        for(float phase:{0.f,.25f,.5f,.75f,1.f}){
+            const GLuint truth=picture(phase),z=depth(phase);
+            const auto ref=renderStereo(real,w,h,2,truth,z,.02f,0,0,0,true);
+            const auto out=renderMid(prog,w,h,a,b,da,db,f,r,.02f,true,0,guided,phase);
+            const auto reverse=renderMid(prog,w,h,b,a,db,da,r,f,.02f,true,0,guided,1.f-phase);
+            const auto warp=renderMid(audit,w,h,a,b,da,db,f,r,.02f,true,0,0,phase);
+            require(measureDx(warp,w,h).foldPairs==0,"motion introduced a stereo foldover");
+            for(int eye=0;eye<2;++eye){
+                int bad=0,different=0;
+                for(int y=0;y<h;++y)for(int x=300;x<604;++x){
+                    const int i=(y*2*w+eye*w+x)*4;
+                    bad+=std::max(std::abs(out[i]-ref[i]),std::abs(out[i+2]-ref[i+2]))>=48;
+                    different+=std::max(std::abs(out[i]-reverse[i]),std::abs(out[i+2]-reverse[i+2]))>=48;
+                }
+                const bool endpoint=phase==0.f || phase==1.f;
+                require(bad<=(endpoint?0:6*h),"moving silhouette left a double edge: "+std::to_string(bad/h)+" px");
+                require(different<=h,"reversing motion changed the visible layer");
+            }
+            glDeleteTextures(1,&truth);glDeleteTextures(1,&z);
+        }
+        const GLuint textures[]={a,b,da,db,f,r};
+        glDeleteTextures(6,textures);
+    }
+    glDeleteProgram(prog);glDeleteProgram(guided);glDeleteProgram(real);glDeleteProgram(audit);
+    std::puts("PASS moving occlusion in both directions and eyes, with and without depth contrast");
 }
 
 void testIntermediateJbuParity(const std::string& midFs, const std::string& stereoFs) {
@@ -1049,7 +1187,7 @@ void testIntermediateJbuParity(const std::string& midFs, const std::string& ster
     };
 
     for (const MidCase& c : cases) {
-        // midDelta = (F - R) * 0.25 / (flowSize * 8); shift of B relative to A is 2*midDelta.
+        // Opposite, uniform vectors yield the same translation at every sample.
         const double shiftU = double(c.flowX) / double(kFlowW * 8);
         const double shiftV = double(c.flowY) / double(kFlowH * 8);
         std::vector<uint8_t> imgA(size_t(kMovieW) * size_t(kMovieH) * 4);
@@ -1376,7 +1514,10 @@ int main(int argc, char** argv) {
         require(!videoText.empty(), "Could not locate player/native/video.h");
         const std::string jbuFs = extractShader(videoText, "stereo2d");
         const std::string midFs = extractShader(videoText, "intermediate");
+        testMotionInput(extractShader(videoText,"luma"));
         testShotBoundary(midFs,extractShader(videoText,"predictionGuide"));
+        testMovingLayers(midFs,jbuFs);
+        if (argc > 2 && std::string(argv[2]) == "--motion") return 0;
         if (argc > 2 && std::string(argv[2]) == "--mid") {
             testIntermediateJbuParity(midFs, jbuFs);
             return 0;

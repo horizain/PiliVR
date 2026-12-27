@@ -147,28 +147,65 @@ struct DepthFrame {
 // Independent of normalized-depth history so a cut is visible even while
 // loading the model or recovering from a stall. Skip the letterbox bars.
 class DepthScene {
-    std::vector<int> luma;
+    struct Sample {
+        uint8_t r,g,b;
+        int luma() const {return 54*r+183*g+19*b;}
+        int error(const uint8_t* p) const {
+            return std::max({std::abs(r-p[0]),std::abs(g-p[1]),std::abs(b-p[2])});
+        }
+    };
+    std::vector<Sample> previous;
     int width=0,height=0;
 public:
     void reset(){ width=height=0; }
-    bool update(const uint8_t* rgba,int w,int h,int x0,int y0,int x1,int y1){
+    // Check a proposed camera translation before update() advances history.
+    // Compare actual colors, including chroma on equal-luma shot changes.
+    bool matchesPan(const uint8_t* rgba,int w,int h,int x0,int y0,int x1,int y1,int dx,int dy) const {
+        if(width!=w || height!=h || (!dx && !dy))return false;
+        const int left=std::max(x0,x0-dx),right=std::min(x1,x1-dx);
+        const int top=std::max(y0,y0-dy),bottom=std::min(y1,y1-dy);
+        if(left>=right || top>=bottom)return false;
+        int count=0,base=0,aligned=0,outliers=0;
+        for(int y=top;y<bottom;y+=5){
+            for(int i=(y*w+left+15)&~15;i<y*w+right;i+=16){
+                const auto& sample=previous[i/16];
+                const int e=sample.error(rgba+4*(i+dy*w+dx));
+                base+=std::min(96,sample.error(rgba+4*i));
+                aligned+=std::min(96,e);
+                outliers+=e>30;
+                ++count;
+            }
+        }
+        // Demand both a good absolute match and real improvement over the
+        // stationary image. Flat areas or a matching logo alone cannot win.
+        return count>=64 && base>=8*count && 2*aligned<base &&
+            aligned<14*count && outliers*10<count;
+    }
+    bool update(const uint8_t* rgba,int w,int h,int x0,int y0,int x1,int y1,bool checkColor=false){
         const bool known=width==w && height==h;
         width=w; height=h;
-        luma.resize((w*h+15)/16);
-        int changed=0,count=0;
+        previous.resize((w*h+15)/16);
+        int changed=0,colorChanges=0,count=0;
         for(int y=0;y<h;++y){
             const int row=y*w;
             for(int i=(row+15)&~15;i<row+w;i+=16){
                 const auto p=rgba+i*4;
-                const int value=54*p[0]+183*p[1]+19*p[2];
+                const Sample value{p[0],p[1],p[2]};
                 if(y>=y0 && y<y1 && i>=row+x0 && i<row+x1){
-                    changed+=std::abs(value-luma[i/16])>9140;
+                    const Sample& old=previous[i/16];
+                    changed+=std::abs(value.luma()-old.luma())>9140;
+                    if(checkColor){
+                        // A change in exposure alone shifts all three channels
+                        // together. A cut between equal-luma colors does not.
+                        const int r=value.r-old.r,g=value.g-old.g,b=value.b-old.b;
+                        colorChanges+=std::max({r,g,b})-std::min({r,g,b})>96;
+                    }
                     ++count;
                 }
-                luma[i/16]=value;
+                previous[i/16]=value;
             }
         }
-        return known && changed*10>count*3;
+        return known && (changed*10>count*3 || colorChanges*10>count*6);
     }
 };
 
