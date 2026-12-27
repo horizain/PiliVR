@@ -13,18 +13,22 @@ object CinemaGallery {
         val lake=ImageIO.read(File("assets/dusk-lake.png"))
         val demo=ImageIO.read(File("build/demo-thumbnail.png"))
         Cinema.configureDepths(true)
-        for(settings in listOf(false,true)){
-            val a=AwtSurface({null},1920)
-            val state=NowPlaying("向阳而生",504000,1440000,false,false,false,"",518,2,0,2400,90,1920,1080,settings,interpolate=false,captions=1)
+        val dayTargets=mutableMapOf<Boolean,List<List<Int>>>()
+        for(night in listOf(false,true))for(settings in listOf(false,true)){
+            val a=AwtSurface({null},1920,1536,640)
+            val state=NowPlaying("向阳而生",504000,1440000,false,false,false,"",518,2,0,2400,90,1920,1080,settings,
+                interpolate=false,captions=1,playbackHz=90,nightMode=night)
             val regions=Cinema.draw(a,state).toList().chunked(5)
             a.close()
+            if(night)check(regions==dayTargets[settings]){"Night mode moved playback controls"}
+            else dayTargets[settings]=regions
             check(regions.map{it[0]}.distinct().size==regions.size)
             for(t in regions){
                 check(t[1]>=0&&t[2]>=0&&t[3]<=1536&&t[4]<=640&&t[3]-t[1]>=48&&t[4]-t[2]>=48)
                 for(r in regions)if(r!==t)check(t[1]>=r[3]||r[1]>=t[3]||t[2]>=r[4]||r[2]>=t[4]){"Overlap $t $r"}
             }
-            val name=if(settings)"controls" else "transport"
-            val hud=a.image.getSubimage(0,0,1920,800)
+            val name=(if(settings)"controls" else "transport")+(if(night)"-night" else "")
+            val hud=a.image
             ImageIO.write(hud,"png",File(out,"$name.png"))
             val view=BufferedImage(1920,1200,BufferedImage.TYPE_INT_RGB)
             val g=view.createGraphics()

@@ -53,7 +53,7 @@ class AwtSurface(
     }
     companion object {
         private fun resolveCjkFont():Font {
-            val env=GraphicsEnvironment.getLocalGraphicsEnvironment().availableFontFamilyNames.toSet()
+            val env=GraphicsEnvironment.getLocalGraphicsEnvironment().getAvailableFontFamilyNames(java.util.Locale.ENGLISH).toSet()
             val preferred=listOf("Microsoft YaHei","Noto Sans CJK SC","WenQuanYi Micro Hei","PingFang SC",Font.SANS_SERIF)
             for (name in preferred) {
                 if (name == Font.SANS_SERIF || name in env) {

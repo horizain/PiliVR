@@ -571,6 +571,12 @@ public final class MainActivity extends Activity {
             if(dead||!resumed||(!focused&&!muted)||picking||kind!=panelKind())return;
             if(hidden&&kind!=THEATER_DUAL&&kind!=THEATER_SINGLE)return;
             if(phase==0&&(kind==TOOLS||kind==THEATER_DUAL||kind==THEATER_SINGLE)){
+                if(action==Cinema.NIGHT_MODE){
+                    browser.getUi().setNightMode(!browser.nightMode());
+                    // The standalone playback panel is drawn while the browser is hidden.
+                    if(kind==TOOLS)repaint();
+                    return;
+                }
                 DisplayPreset preset=Cinema.displayPreset(action);
                 if(preset!=null){selectDisplayPreset(preset,true);return;}
             }

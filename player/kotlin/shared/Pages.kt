@@ -1,12 +1,13 @@
 package dev.pilivr.zipplayer
 
 import dev.pilivr.zipplayer.Route.*
+import java.text.BreakIterator
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-/** The 4:3 selection window in the PiliVR-B light frosted-glass language. */
+/** Selection pages rendered on the same 1536 × 1344 canvas on desktop and headset. */
 class Pages(private val ui: Portal, private val c: Surface2D) {
     private val p = ui.page
     private val o = ui.host.options()
@@ -16,12 +17,13 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
     private val frame = Box(3, 3, 1530, 1338)
     private val full = Box(0, 0, 1536, 1344)
     private val root = p.route in Portal.tabs
-    private val ink = 0xff202126.toInt()
-    private val inkStrong = 0xff15161a.toInt()
-    private val sub = 0xff55565a.toInt()
-    private val muted = 0xff626368.toInt()
-    private val accent = 0xff175c94.toInt()
-    private val teal = 0xff9ed9e2.toInt()
+    private val night = ui.shelf.nightMode
+    private val colors = if (night) nightPalette else lightPalette
+    private val ink = colors.ink
+    private val inkStrong = colors.strong
+    private val sub = colors.sub
+    private val muted = colors.muted
+    private val accent = colors.accent
     private val levels = listOf("2D 原画", "轻微", "标准", "增强")
     private var moving = false
     private var moveOffset = 0
@@ -47,7 +49,7 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
             val length = p.bottom - clipTop - 20
             val bar = (length * length / (length + max)).coerceIn(42, length)
             val y = clipTop + 10 + ((length - bar) * p.scrollY.coerceAtLeast(0).toDouble() / max).toInt()
-            c.fill(Box(1504, y, 5, bar), 3, 0x38272832)
+            c.fill(Box(1504, y, 5, bar), 3, colors.track)
         }
     }
     private inline fun <T> rows(all: List<T>, top: Int, draw: (Int, T) -> Unit) {
@@ -92,16 +94,19 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
             if (h >= 48) hits.add(Hit(key, b.copy(y = y, h = h), primary, press))
         } else hits.add(Hit(key, b, primary, press))
     }
-    private fun cut(s: String, width: Int, size: Int, bold: Boolean = false): String {
-        if (s.isEmpty() || c.measure(s, size, bold) <= width) return s
+    private fun fitLength(s: String, width: Int, size: Int, bold: Boolean, suffix: String): Int {
         var low = 0
         var high = s.length
         while (low < high) {
             val mid = (low + high + 1) / 2
-            if (c.measure(s.take(mid) + "…", size, bold) <= width) low = mid else high = mid - 1
+            if (c.measure(s.take(mid) + suffix, size, bold) <= width) low = mid else high = mid - 1
         }
         if (low > 0 && s[low - 1].isHighSurrogate()) low--
-        return s.take(low) + "…"
+        return low
+    }
+    private fun cut(s: String, width: Int, size: Int, bold: Boolean = false): String {
+        if (s.isEmpty() || c.measure(s, size, bold) <= width) return s
+        return s.take(fitLength(s, width, size, bold, "…")) + "…"
     }
     private fun line(s: String, x: Int, y: Int, size: Int, width: Int, color: Int = ink, bold: Boolean = false) {
         if (s.isNotEmpty()) c.text(cut(s, width, size, bold), x.toFloat(), y.toFloat(), size, color, bold)
@@ -110,58 +115,54 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
         val text = cut(s, width, size, bold)
         c.text(text, x - c.measure(text, size, bold) * .5f, y.toFloat(), size, color, bold)
     }
+    private val lineBreaks by lazy(LazyThreadSafetyMode.NONE) { BreakIterator.getLineInstance(Locale.SIMPLIFIED_CHINESE) }
     private fun lines(raw: String, size: Int, width: Int, bold: Boolean = false, n: Int = 1000): List<String> {
         var s = raw.trim()
         val out = mutableListOf<String>()
         while (s.isNotEmpty() && out.size < n) {
             val part = s.take(120)
             if (c.measure(part, size, bold) <= width && part.length == s.length) { out.add(part); break }
-            val t = cut(part, width, size, bold).removeSuffix("…")
-            var len = t.length.coerceAtLeast(1)
+            if (out.size == n - 1) { out.add(cut(s, width, size, bold)); break }
+            // Keep Latin words together and closing punctuation off the start of a line.
+            val limit = fitLength(part, width, size, bold, "").coerceAtLeast(1)
+            lineBreaks.setText(part)
+            val end = if (limit == part.length) limit else lineBreaks.preceding(limit + 1)
+            var len = if (end > 0) end else limit
             if (len < s.length && s[len].isLowSurrogate()) len++
-            val space = s.take(len).lastIndexOf(' ')
-            if (space > len * .7) len = space + 1
-            out.add(if (out.size == n - 1 && len < s.length) cut(s, width, size, bold) else s.take(len).trimEnd())
+            out.add(s.take(len).trimEnd())
             s = s.drop(len).trimStart()
         }
         return out
     }
     private fun glass(b: Box, r: Int = 26, on: Boolean = false) {
-        if (on) {
-            c.fill(b.copy(y = b.y + 3), r, 0x14242323)
-            c.gradient(b, r, 0xffffffff.toInt(), 0xfff6f8fa.toInt())
-            c.edge(b, r, 0xffffffff.toInt(), 1.4f)
-        } else {
-            c.fill(b, r, 0x69ffffff)
-            c.edge(b, r, 0x8cffffff.toInt(), 1.2f)
-        }
+        c.fill(b, r, if (on) colors.selected else colors.panel)
+        c.edge(b, r, if (on) colors.selectedStroke else colors.stroke, if (on) 2f else 1.2f)
     }
     private fun button(key: String, b: Box, label: String, icon: Icon? = null, on: Boolean = false,
                        primary: Boolean = false, size: Int = 24, filled: Boolean = false,
                        press: () -> Unit) {
-        val dark = filled
+        val radius = b.h / 2
+        val bold = filled || on
+        val fg = when {
+            filled -> colors.onAction
+            on -> accent
+            else -> ink
+        }
         when {
-            dark -> {
-                c.fill(b, b.h / 2, 0xff242326.toInt())
-                c.edge(b, b.h / 2, 0x22ffffff, 1f)
-            }
-            on -> {
-                c.fill(b.copy(y = b.y + 2), b.h / 2, 0x1a242321)
-                c.fill(b, b.h / 2, 0xffffffff.toInt())
-                c.edge(b, b.h / 2, 0x665ab6c4, 1.3f)
-            }
+            filled -> c.fill(b, radius, colors.action)
+            on -> glass(b, radius, true)
             else -> {
-                c.fill(b, b.h / 2, 0x6effffff)
-                c.edge(b, b.h / 2, 0x70ffffff, 1f)
+                c.fill(b, radius, colors.control)
+                c.edge(b, radius, colors.stroke, 1.2f)
             }
         }
-        val fg = if (dark) 0xffffffff.toInt() else if (on) inkStrong else ink
         val sym = min(size + 4, b.h - 20)
         val gap = if (icon != null && label.isNotEmpty()) sym + 10 else 0
-        val str = cut(label, b.w - 22 - gap, size, dark || on)
-        val left = b.cx - ((c.measure(str, size, dark || on) + gap) / 2).roundToInt()
+        val padding = min(22, b.w / 4)
+        val str = cut(label, b.w - padding - gap, size, bold)
+        val left = b.cx - ((c.measure(str, size, bold) + gap) / 2).roundToInt()
         if (icon != null) c.icon(icon, if (label.isEmpty()) b.cx else left + sym / 2, b.cy, sym, fg)
-        if (str.isNotEmpty()) c.text(str, (left + gap).toFloat(), b.cy + size * .35f, size, fg, dark || on)
+        if (str.isNotEmpty()) c.text(str, (left + gap).toFloat(), b.cy + size * .35f, size, fg, bold)
         hit(key, b, primary, press)
     }
     private fun circle(key: String, x: Int, y: Int, icon: Icon, selected: Boolean = false,
@@ -169,37 +170,33 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
         button(key, Box(x, y, diameter, diameter), "", icon, selected, size = 26, press = press)
     }
     private fun capsuleAction(key: String, b: Box, label: String, icon: Icon? = null, press: () -> Unit) {
-        c.fill(b.copy(y = b.y + 3), 27, 0x1a17425c)
-        c.gradient(b, 27, 0xfff8fcfe.toInt(), 0xffe0f0f5.toInt())
-        c.edge(b, 27, 0x995aa4b8.toInt(), 1.6f)
-        c.gradient(Box(b.x + 24, b.y + 1, b.w - 48, 2), 1, 0x00ffffff, 0xe6ffffff.toInt(), true)
-        val fg = 0xff15547a.toInt()
-        val sym = if (icon != null) 24 else 0
-        val gap = if (icon != null) 8 else 0
-        val str = cut(label, b.w - 28 - sym - gap, 22, true)
-        val left = b.cx - ((c.measure(str, 22, true) + sym + gap) / 2).roundToInt()
-        if (icon != null) c.icon(icon, left + sym / 2, b.cy, sym, fg)
-        c.text(str, (left + sym + gap).toFloat(), b.cy + 22 * .35f, 22, fg, true)
-        hit(key, b, press = press)
+        button(key, b, label, icon, size = 22, press = press)
     }
-    private fun tinyBadge(s: String, x: Int, y: Int, inkColor: Int = 0xffffffff.toInt()) {
-        val width = (c.measure(s, 20, true) + 24).roundToInt()
-        c.fill(Box(x, y, width, 34), 12, 0xd9101115.toInt())
-        center(s, x + width / 2, y + 24, 20, width - 8, inkColor, true)
+    private fun durationBadge(seconds: Long, image: Box) {
+        if (seconds <= 0) return
+        val time = duration(seconds)
+        val w = (c.measure(time, 20, true) + 24).roundToInt()
+        val b = Box(image.r - w - 12, image.b - 46, w, 34)
+        c.fill(b, 12, 0xe5081019.toInt())
+        center(time, b.cx, b.y + 24, 20, w - 8, -1, true)
     }
     private fun emblem(x: Int, y: Int) {
-        c.fill(Box(x, y - 20, 40, 40), 12, 0xff202126.toInt())
-        c.icon(Icon.PLAY, x + 22, y, 22, 0xffffffff.toInt())
+        c.fill(Box(x, y - 21, 42, 42), 13, colors.action)
+        c.icon(Icon.PLAY, x + 24, y, 23, colors.onAction)
+        c.fill(Box(x + 10, y - 8, 3, 16), 2, colors.onAction)
         c.text("PiliVR", (x + 52).toFloat(), (y + 11).toFloat(), 32, inkStrong, true)
     }
     private fun avatar(ref: String, b: Box) {
-        c.fill(b, b.h, 0x40ffffff)
+        c.fill(b, b.h, colors.control)
         if (ref.isBlank() || !c.photo(ref, b, b.h)) c.icon(Icon.ACCOUNT, b.cx, b.cy, (b.h * .54f).toInt(), sub)
-        c.edge(b, b.h, 0xffffffff.toInt(), 1.6f)
+        c.edge(b, b.h, colors.stroke, 1.6f)
     }
     private fun cover(v: Video, b: Box, r: Int = 20) {
         val ref = if (v.local) v.id else v.poster
-        if (ref.isNotEmpty() && c.photo(ref, b, r)) return
+        if (ref.isNotEmpty() && c.photo(ref, b, r)) {
+            if (night) c.fill(b, r, NIGHT_COVER_TINT)
+            return
+        }
         val shade = when ((v.id.hashCode() and Int.MAX_VALUE) % 4) {
             0 -> 0xff3c6c80.toInt()
             1 -> 0xff5d5a88.toInt()
@@ -220,38 +217,38 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
             emblem(40, 53)
             hit("brand", Box(36, 24, 218, 58)) { ui.go(HOME) }
         }
-        val track = Box(262, 22, 832, 62)
-        c.fill(track, 31, 0xbadfe2e5.toInt())
-        c.edge(track, 31, 0x90ffffff.toInt(), 1f)
+        val track = Box(266, 22, 738, 62)
+        c.fill(track, 31, colors.panel)
+        c.edge(track, 31, colors.stroke, 1.2f)
         val entries = listOf("推荐", "直播", "分区", "热门", "关注", "稍后看", "本地")
         val keys = listOf("tab:HOME", "tab:LIVE", "tab:PARTITION", "tab:POPULAR", "tab:FOLLOW", "tab:LATER", "local")
         val routes = listOf(HOME, LIVE, PARTITION, POPULAR, FOLLOW, LATER, LOCAL)
         entries.forEachIndexed { i, label ->
             val key = keys[i]
             val route = routes[i]
-            val b = Box(268 + i * 118, 27, 112, 52)
+            val b = Box(271 + i * 104, 27, 104, 52)
             val selected = when (key) {
                 "tab:HOME" -> p.route == HOME && p.query.isEmpty()
                 "tab:LATER" -> p.route == LATER || p.route == CLOUD_LATER
                 else -> p.route == route
             }
-            if (selected) {
-                c.fill(b.copy(y = b.y + 2), 26, 0x18242323)
-                c.fill(b, 26, 0xffffffff.toInt())
-            }
-            center(label, b.cx, b.cy + 8, 24, b.w - 10, if (selected) inkStrong else sub, selected)
+            if (selected) c.fill(b, 26, colors.action)
+            center(label, b.cx, b.cy + 8, 24, b.w - 8, if (selected) colors.onAction else sub, selected)
             hit(key, b) { ui.go(route) }
         }
-        button("search", Box(1102, 23, 98, 60), "搜索", Icon.SEARCH, p.route in listOf(SEARCH, RESULTS), size = 22) {
+        button("search", Box(1018, 25, 116, 56), "搜索", Icon.SEARCH, p.route in listOf(SEARCH, RESULTS), size = 22) {
             if (p.route == RESULTS) ui.editSearch() else ui.go(SEARCH)
         }
         val ptOn = ui.shelf.passthroughMode
-        button("passthrough", Box(1208, 23, 76, 60), if (ptOn) "通透" else "沉浸", on = ptOn, size = 21) {
+        button("passthrough", Box(1144, 25, 88, 56), if (ptOn) "通透" else "沉浸", on = ptOn, size = 21) {
             ui.togglePassthroughMode()
         }
-        circle("dual", 1292, 24, Icon.SPLIT, ui.theater.active, diameter = 56) { openDefaultTheater() }
-        circle("settings", 1356, 24, Icon.SLIDERS, p.route == SETTINGS, diameter = 56) { ui.go(SETTINGS) }
-        val av = Box(1422, 22, 62, 62)
+        circle("dual", 1242, 25, Icon.SPLIT, ui.theater.active, diameter = 56) { openDefaultTheater() }
+        circle("nightMode", 1308, 25, if (night) Icon.SUN else Icon.MOON) {
+            ui.setNightMode(!ui.shelf.nightMode)
+        }
+        circle("settings", 1374, 25, Icon.SLIDERS, p.route == SETTINGS, diameter = 56) { ui.go(SETTINGS) }
+        val av = Box(1440, 25, 56, 56)
         avatar(m?.avatar.orEmpty(), av)
         if (p.route == PROFILE) c.edge(av, 31, accent, 2.6f)
         hit("profile", av) { ui.go(PROFILE) }
@@ -283,45 +280,37 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
     }
     private fun progress(v: Video, b: Box) {
         if (v.position <= 0 || v.duration <= 0) return
-        c.fill(b, b.h, 0x4f645750)
+        c.fill(b, b.h, 0x8c07101e.toInt())
         c.fill(b.copy(w = (b.w * v.position.toDouble() / v.duration).roundToInt().coerceIn(4, b.w)), b.h, accent)
     }
     private fun card(v0: Video, index: Int, b: Box, primary: Boolean = false) {
         val v = if (p.route in listOf(HISTORY, CLOUD_HISTORY)) v0 else ui.shelf.progress(v0)
         val key = "card:$index:${v.id}"
         val focused = p.focus == key
-        if (focused) {
-            val shelf = Box(b.x - 8, b.y - 8, b.w + 16, b.h + 16)
-            c.fill(shelf.copy(y = shelf.y + 8), 28, 0x1a425b6d)
-            c.gradient(shelf, 26, 0x8cffffff.toInt(), 0x6bffffff)
-            c.edge(shelf, 26, 0xc8ffffff.toInt(), 2f)
-            c.fill(Box(b.x + 22, b.b - 8, b.w - 44, 4), 2, teal)
-        }
-        val im = Box(b.x, b.y, b.w, 174)
+        if (focused) glass(b.inset(-6), 24, true)
+        val im = Box(b.x, b.y, b.w, 194)
         cover(v, im, 19)
         c.edge(im, 19, 0x1a000000, 1f)
-        if (v.duration > 0) {
-            val time = duration(v.duration)
-            val w = (c.measure(time, 20, true) + 24).roundToInt()
-            c.fill(Box(im.r - w - 10, im.b - 44, w, 34), 12, 0xeb101115.toInt())
-            center(time, im.r - 10 - w / 2, im.b - 20, 20, w - 8, 0xffffffff.toInt(), true)
-        }
+        durationBadge(v.duration, im)
         if (v.position > 0) {
             progress(v, Box(im.x + 12, im.b - 7, im.w - 24, 4))
         }
         val laterSaved = v.id in laterIds
         val saveBox = Box(b.x + 10, b.y + 10, 48, 48)
-        c.fill(saveBox, 24, if (laterSaved) 0xe6175c94.toInt() else 0xbf11151a.toInt())
-        c.icon(Icon.SAVED, saveBox.cx, saveBox.cy, 24, 0xffffffff.toInt())
+        c.fill(saveBox, 24, if (laterSaved) colors.action else 0xbf0a1420.toInt())
+        c.icon(if (laterSaved) Icon.CHECK else Icon.SAVED, saveBox.cx, saveBox.cy, 25,
+            if (laterSaved) colors.onAction else -1)
         hit("save:$index", saveBox) { ui.mark(v, false) }
 
         val titleColor = if (focused) accent else ink
         lines(v.label, 23, b.w - 8, true, 2).forEachIndexed { i, s ->
-            line(s, b.x + 4, b.y + 207 + i * 31, 23, b.w - 8, titleColor, true)
+            line(s, b.x + 4, b.y + 224 + i * 29, 23, b.w - 8, titleColor, true)
         }
-        val viewsText = if (v.views > 0) "  ·  " + count(v.views) + " 播放" else ""
-        val by = if (v.creator.isNotEmpty()) v.creator else if (v.local) "本地片库" else "哔哩哔哩"
-        line(by + viewsText, b.x + 4, b.y + 273, 20, b.w - 8, if (focused) 0xff5d7485.toInt() else muted)
+        val by = v.creator.ifEmpty { if (v.local) "本地片库" else "哔哩哔哩" }
+        val views = if (v.views > 0) count(v.views) + " 播放" else ""
+        val statsWidth = c.measure(views, 19, false).roundToInt()
+        line(by, b.x + 4, b.y + 282, 20, b.w - statsWidth - 20, muted)
+        line(views, b.r - 4 - statsWidth, b.y + 282, 19, statsWidth + 2, muted)
         hit(key, b, primary) { ui.detail(v) }
     }
     private fun home() {
@@ -329,38 +318,43 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
         if (p.scrollY <= 290) {
             val v = ui.hero(p)
             val hero = Box(40, 104, 1456, 168)
-            c.gradient(hero, 28, 0xffe8e2de.toInt(), 0xffd4c7c0.toInt(), true)
+            c.gradient(hero, 28, colors.featureStart, colors.featureEnd, true)
+            c.edge(hero, 28, colors.stroke, 1.5f)
             if (v != null) {
-                cover(v, hero, 28)
-                c.gradient(Box(40, 104, 980, 168), 28, 0xffeee9e5.toInt(), 0x00eee9e5, true)
-                c.gradient(Box(40, 104, 620, 168), 28, 0xffeee9e5.toInt(), 0x00eee9e5, true)
-                c.edge(hero, 28, 0x99ffffff.toInt(), 1.4f)
-                val eyebrow = (if (v.position > 0) "继续观看" else "为你精选") + "   ·   " + v.creator.ifEmpty { if (v.local) "本地片库" else "哔哩哔哩" }
-                line(eyebrow, 76, 146, 19, 640, 0xff4e4948.toInt())
-                line(v.label, 76, 192, 35, 860, 0xff262122.toInt(), true)
-                if (v.duration > 0) {
-                    c.fill(Box(76, 218, 193, 6), 3, 0x2e473a35)
-                    val ratio = (v.position.toDouble() / v.duration).coerceIn(0.0, 1.0)
-                    val w = (193 * ratio).roundToInt()
-                    if (w > 0) c.fill(Box(76, 218, w.coerceAtLeast(6), 6), 3, 0xff645750.toInt())
-                    val ts = if (v.position > 0) duration(v.position) + " / " + duration(v.duration) else duration(v.duration)
-                    line(ts, 284, 228, 19, 260, 0xff4e4948.toInt())
+                val resume = v.position > 0
+                val poster = Box(hero.x + 16, hero.y + 16, 242, 136)
+                cover(v, poster, 18)
+                val x = poster.r + 30
+                val source = v.creator.ifEmpty { if (v.local) "本地片库" else "哔哩哔哩" }
+                c.icon(if (resume) Icon.HISTORY else Icon.STAR, x + 12, 143, 24, accent)
+                line(if (resume) "继续观看" else "为你精选", x + 36, 150, 21, 98, accent, true)
+                line(source, x + 142, 150, 21, 610, sub)
+                line(v.label, x, 199, 35, 790, inkStrong, true)
+                if (resume && v.duration > 0) {
+                    val rail = Box(x, 229, 210, 7)
+                    c.fill(rail, 4, colors.track)
+                    val w = (rail.w * v.position.toDouble() / v.duration).roundToInt().coerceIn(7, rail.w)
+                    c.fill(rail.copy(w = w), 4, colors.action)
+                    line("${duration(v.position)} / ${duration(v.duration)}", rail.r + 18, 240, 20, 420, sub)
+                } else {
+                    val meta = listOfNotNull(
+                        duration(v.duration).takeIf { v.duration > 0 },
+                        "${count(v.views)} 播放".takeIf { v.views > 0 }
+                    )
+                    line(meta.joinToString("   ·   "), x, 240, 21, 780, sub)
                 }
-                val label = if (v.position > 0) "3D 续播" else "3D 播放"
-                button("hero:play", Box(1164, 158, 204, 64), label, Icon.PLAY, primary = true, size = 25, filled = true) { ui.play(v) }
-                val savedLater = v.id in laterIds
-                val laterB = Box(1392, 158, 64, 64)
-                c.fill(laterB, 32, if (savedLater) 0xffd8ecef.toInt() else 0xb8ffffff.toInt())
-                c.icon(Icon.SAVED, laterB.cx, laterB.cy, 28, if (savedLater) accent else ink)
-                hit("hero:later", laterB) { ui.mark(v, false) }
+                val label = if (resume) "3D 续播" else "3D 播放"
+                button("hero:play", Box(1152, 154, 212, 68), label, Icon.PLAY, primary = true, size = 25, filled = true) { ui.play(v) }
+                val saved = v.id in laterIds
+                circle("hero:later", 1382, 154, if (saved) Icon.CHECK else Icon.SAVED, saved, 68) { ui.mark(v, false) }
             } else {
-                center(if (p.waiting) "正在准备推荐…" else "从本地视频开始", 620, 188, 30, 800, ink, true)
-                button("browse", Box(76, 210, 230, 52), "本地片库", Icon.LOCAL, size = 22, filled = true) { ui.go(LOCAL) }
+                line(if (p.waiting) "正在准备推荐…" else "从本地视频开始", 78, 200, 32, 880, ink, true)
+                button("browse", Box(1210, 154, 242, 68), "本地片库", Icon.LOCAL, size = 24, filled = true) { ui.go(LOCAL) }
             }
         }
 
         val activeName = p.query.ifEmpty { "为你推荐" }
-        line(activeName, 44, 328, 28, 320, inkStrong, true)
+        line(activeName, 42, 327, 29, if (o.current.isNotBlank()) 174 else 1080, inkStrong, true)
         if (o.current.isNotBlank()) {
             button("return", Box(232, 290, 176, 54), "返回播放", Icon.PLAY, size = 21) { ui.host.act(Action.RESUME) }
         }
@@ -389,14 +383,14 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
         for (i in 0 until n * 4) {
             val x = gridLeft + i % 4 * 368
             val top = y + i / 4 * p.pitch
-            c.gradient(Box(x, top, cardW, 174), 19, 0x30b8c9d6, 0x18c6d6e4, true)
-            c.fill(Box(x + 4, top + 194, 260, 20), 10, 0x24ffffff)
-            c.fill(Box(x + 4, top + 234, 178, 16), 8, 0x1cffffff)
+            c.gradient(Box(x, top, cardW, 194), 19, colors.stroke, colors.control, true)
+            c.fill(Box(x + 4, top + 211, 260, 20), 10, colors.stroke)
+            c.fill(Box(x + 4, top + 250, 178, 16), 8, colors.stroke)
         }
     }
 
     private fun empty(icon: Icon, title: String, detail: String, action: String, key: String = "empty", onClick: () -> Unit) {
-        c.fill(Box(687, 469, 162, 162), 81, 0x69ffffff)
+        c.fill(Box(687, 469, 162, 162), 81, colors.selected)
         c.icon(icon, 768, 550, 76, accent)
         center(title, 768, 705, 38, 1390, ink, true)
         center(detail, 768, 760, 26, 1320, sub)
@@ -561,14 +555,12 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
     private fun liveCard(v: Video, index: Int, b: Box, primary: Boolean, queue: List<Video>) {
         val key = "card:$index:${v.id}"
         val focused = p.focus == key
-        if (focused) {
-            c.edge(b.inset(-6), 26, 0x99246bd6.toInt(), 2.4f)
-        }
-        val im = Box(b.x, b.y, b.w, 174)
+        if (focused) glass(b.inset(-6), 24, true)
+        val im = Box(b.x, b.y, b.w, 194)
         cover(v, im, 19)
         c.edge(im, 19, 0x1a000000, 1f)
         val badge = Box(im.x + 10, im.y + 10, 92, 34)
-        c.fill(badge, 12, 0xe8e84545.toInt())
+        c.fill(badge, 12, 0xffb8394e.toInt())
         center("直播中", badge.cx, badge.y + 24, 19, badge.w - 10, 0xffffffff.toInt(), true)
         val hot = if (v.views >= 10000) String.format(Locale.ROOT, "人气 %.1f万", v.views / 10000.0) else "人气 ${v.views}"
         val hw = (c.measure(hot, 18, true) + 24).roundToInt().coerceIn(80, b.w - 20)
@@ -577,14 +569,14 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
 
         val titleColor = if (focused) accent else ink
         lines(v.title, 22, b.w - 8, true, 2).forEachIndexed { i, s ->
-            line(s, b.x + 4, b.y + 206 + i * 28, 22, b.w - 8, titleColor, true)
+            line(s, b.x + 4, b.y + 223 + i * 28, 22, b.w - 8, titleColor, true)
         }
         val area = v.subtitle.ifBlank { "直播" }
         val pillW = (c.measure(area, 17, true) + 20).toInt().coerceIn(48, 120)
-        val areaBox = Box(b.x + 4, b.y + 250, pillW, 30)
-        c.fill(areaBox, 10, 0x1f175c94)
-        center(area, areaBox.cx, b.y + 271, 17, pillW - 8, accent, true)
-        line(v.creator, areaBox.r + 10, b.y + 272, 19, b.w - pillW - 20, sub)
+        val areaBox = Box(b.x + 4, b.y + 261, pillW, 30)
+        c.fill(areaBox, 10, colors.selected)
+        center(area, areaBox.cx, b.y + 282, 17, pillW - 8, accent, true)
+        line(v.creator, areaBox.r + 10, b.y + 283, 19, b.w - pillW - 20, sub)
         hit(key, b, primary) { ui.watch(v, queue, true) }
     }
 
@@ -659,7 +651,7 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
 
     private fun drawLocalRow(item: Video, i: Int, b: Box, showFolder: Boolean) {
         val v = ui.shelf.progress(item)
-        glass(b, 26)
+        glass(b, 26, p.focus == "card:$i:${v.id}")
         cover(v, Box(b.x + 13, b.y + 11, 199, 111), 17)
         val badge = if (showFolder && v.folderName.isNotEmpty()) {
             val bw = (c.measure(v.folderName, 19, true) + 28).coerceAtMost(280f).toInt()
@@ -674,7 +666,7 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
         }
         line(meta, b.x + 243, b.y + 100, 23, 760, sub)
         if (badge != null) {
-            c.fill(badge, 12, 0x1a175c94)
+            c.fill(badge, 12, colors.selected)
             center(v.folderName, badge.cx, badge.y + 25, 19, badge.w - 16, accent, true)
         }
         progress(v, Box(b.x + 14, b.y + 115, 196, 6))
@@ -683,48 +675,53 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
             if (v.position > 0) "3D 续播" else "3D 播放", Icon.PLAY, size = 25, filled = i == 0) { ui.play(v) }
     }
     private fun search() {
-        val field = Box(48, 127, 1090, 80)
-        glass(field, 40, true)
-        c.icon(Icon.SEARCH, 98, 167, 36, ink)
+        val field = Box(48, 274, 1090, 96)
+        val keysTop = 480
+        val rowHeight = 112
+        val keyHeight = 96
+        val bottomRow = keysTop + 3 * rowHeight
+        val actionsTop = bottomRow + rowHeight + 12
+        glass(field, 48, true)
+        c.icon(Icon.SEARCH, 98, field.cy, 36, accent)
         val value = p.query.ifEmpty { "输入关键词、拼音或 BV 号" }
-        line(value, 143, 180, 30, 877, if (p.query.isEmpty()) muted else ink, true)
-        hit("keyboard", Box(48, 127, 955, 80)) { ui.host.act(Action.KEYBOARD) }
-        if (p.query.isNotEmpty()) circle("erase", 1058, 137, Icon.CLOSE, diameter = 60) { ui.type("") }
-        button("submit", Box(1160, 127, 328, 80), "搜索视频", Icon.SEARCH, size = 29, filled = true) { ui.search(p.query) }
-        line("手柄输入", 51, 285, 28, 260, ink, true)
-        line("拼音联想选词，或打开系统键盘输入中文", 283, 283, 23, 677, sub)
+        line(value, 143, field.cy + 11, 30, 877, if (p.query.isEmpty()) sub else ink, p.query.isNotEmpty())
+        hit("keyboard", if (p.query.isEmpty()) field else field.copy(w = 996)) { ui.host.act(Action.KEYBOARD) }
+        if (p.query.isNotEmpty()) circle("erase", 1050, field.cy - 34, Icon.CLOSE, diameter = 68) { ui.type("") }
+        button("submit", Box(1160, field.y, 328, field.h), "搜索视频", size = 30, filled = true) { ui.search(p.query) }
+        line("手柄输入", 51, 446, 29, 200, ink, true)
+        line("输入拼音查看联想词，或用系统键盘输入中文", 208, 444, 23, 677, sub)
         val rowsLetters = listOf("1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm")
         for ((i, row) in rowsLetters.withIndex()) {
             val left = 48 + when (i) { 2 -> 43; 3 -> 120; else -> 0 }
             for ((j, letter) in row.withIndex()) {
-                val b = Box(left + j * 86, 317 + i * 91, 76, 78)
+                val b = Box(left + j * 86, keysTop + i * rowHeight, 76, keyHeight)
                 val keyChar = if (p.caps) letter.uppercase() else letter.toString()
                 glass(b, 20)
                 center(keyChar, b.cx, b.cy + 12, 34, 68, ink, true)
                 hit("key:$letter", b, i == 1 && j == 3) { ui.type(p.query + keyChar) }
             }
         }
-        button("shift", Box(48, 590, 108, 78), if (p.caps) "ABC" else "abc", on = p.caps, size = 26) {
+        button("shift", Box(48, bottomRow, 108, keyHeight), if (p.caps) "ABC" else "abc", on = p.caps, size = 26) {
             p.caps = !p.caps; ui.host.redraw()
         }
-        button("delete", Box(774, 590, 123, 78), "", Icon.DELETE, size = 34) {
+        button("delete", Box(774, bottomRow, 123, keyHeight), "", Icon.DELETE, size = 34) {
             val t = p.query
             if (t.isNotEmpty()) ui.type(t.substring(0, t.offsetByCodePoints(t.length, -1)))
         }
-        button("system", Box(48, 697, 297, 82), "系统键盘", Icon.KEYBOARD, size = 27) { ui.host.act(Action.KEYBOARD) }
-        button("space", Box(364, 697, 331, 82), "空格", size = 26) { ui.type(p.query + " ") }
-        button("bv", Box(711, 697, 186, 82), "BV", size = 28) {
+        button("system", Box(48, actionsTop, 297, keyHeight), "系统键盘", Icon.KEYBOARD, size = 27) { ui.host.act(Action.KEYBOARD) }
+        button("space", Box(364, actionsTop, 331, keyHeight), "空格", size = 26) { ui.type(p.query + " ") }
+        button("bv", Box(711, actionsTop, 186, keyHeight), "BV", size = 28) {
             ui.type("BV"); p.caps = true; ui.host.redraw()
         }
-        c.fill(Box(942, 261, 2, 527), 1, 0x1a202126)
+        c.fill(Box(942, 415, 2, 620), 1, colors.stroke)
         val suggested = p.query.isNotBlank() && p.suggestions.isNotEmpty()
         val recent = !suggested && ui.shelf.terms.isNotEmpty()
         val chips = if (suggested) p.suggestions else if (recent) ui.shelf.terms
             else listOf("海洋纪录片", "城市漫步", "航拍中国", "音乐现场", "星空延时", "山地骑行")
-        line(if (suggested) "搜索联想" else if (recent) "最近搜索" else "试试这些", 986, 285, 29, 300, ink, true)
-        if (recent) button("clearTerms", Box(1355, 239, 132, 58), "清空", size = 23) { ui.confirm("terms") }
+        line(if (suggested) "搜索联想" else if (recent) "最近搜索" else "试试这些", 986, 446, 29, 300, ink, true)
+        if (recent) button("clearTerms", Box(1355, 407, 132, 58), "清空", size = 23) { ui.confirm("terms") }
         chips.take(6).forEachIndexed { i, s ->
-            val b = Box(986, 317 + i * 81, 500, 68)
+            val b = Box(986, keysTop + i * 96, 500, 76)
             glass(b, 22)
             c.icon(if (recent) Icon.HISTORY else Icon.SEARCH, b.x + 41, b.cy, 26, sub)
             line(s, b.x + 76, b.cy + 9, 25, 371, ink)
@@ -737,19 +734,19 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
         val info = p.meta
         val v = p.selected() ?: return
         if (p.error.isNotEmpty()) { errorView(); return }
-        val im = Box(48, 139, 656, 369)
+        val im = Box(48, 182, 656, 369)
         cover(v, im, 24)
         c.edge(im, 24, 0x14000000, 1f)
-        if (v.duration > 0) tinyBadge(duration(v.duration), im.r - 140, im.b - 56)
+        durationBadge(v.duration, im)
         progress(v, Box(im.x + 18, im.b - 10, im.w - 36, 6))
         if (p.waiting || info == null) {
-            lines(v.title, 37, 690, true, 3).forEachIndexed { i, t -> line(t, 750, 202 + 50 * i, 37, 690, ink, true) }
+            lines(v.title, 37, 690, true, 3).forEachIndexed { i, t -> line(t, 750, 228 + 50 * i, 37, 690, ink, true) }
             line("正在加载视频信息…", 752, 446, 28, 693, sub)
             return
         }
         val title = lines(v.title, 36, 726, true, 2)
-        title.forEachIndexed { i, s -> line(s, 750, 186 + i * 48, 36, 730, ink, true) }
-        val byTop = if (title.size == 1) 223 else 263
+        title.forEachIndexed { i, s -> line(s, 750, 222 + i * 48, 36, 730, ink, true) }
+        val byTop = if (title.size == 1) 264 else 304
         if (!v.local) {
             avatar(info.avatar, Box(752, byTop, 54, 54))
             line(v.creator, 825, byTop + 36, 26, 390, ink, true)
@@ -759,47 +756,49 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
             line(if (v.id == "demo") "PiliVR    ·    1080P  测试片" else "本地片库    ·    PICO 4 Ultra", 752, byTop + 40, 27, 707, sub)
             line(if (v.position > 0) "上次看到  " + duration(v.position) else "从头开始", 752, byTop + 100, 25, 719, accent)
         }
-        val bio = info.intro.ifBlank { "暂无简介" }
-        val bioTop = if (title.size == 1) 374 else 403
-        lines(bio, 25, 702, false, 2).forEachIndexed { i, s -> line(s, 752, bioTop + i * 35, 25, 707, sub) }
-        if (bio.length > 39) {
-            line("展开简介", 752, 501, 23, 200, accent, true)
-            c.icon(Icon.NEXT, 866, 492, 20, accent)
-            hit("intro", Box(743, 459, 197, 60)) { ui.sub(INTRO) }
-        }
         if (v.position > 0 && !v.local) {
-            line("已看  " + duration(v.position), 1156, 500, 24, 333, accent, true)
+            line("已看 " + duration(v.position), 1204, 457, 23, 282, accent, true)
         }
         val action = if (v.position > 0) "3D 续播" else "3D 播放"
-        button("play3d", Box(48, 544, 323, 80), action, Icon.PLAY, primary = true, size = 30, filled = true) { ui.play(v) }
-        button("play2d", Box(390, 544, 314, 80), "2D 原画", Icon.PLAY, size = 28) { ui.play(v, false) }
+        button("play3d", Box(48, 585, 323, 80), action, Icon.PLAY, primary = true, size = 30, filled = true) { ui.play(v) }
+        button("play2d", Box(390, 585, 314, 80), "2D 原画", Icon.PLAY, size = 28) { ui.play(v, false) }
         val later = ui.shelf.later.any { it.id == v.id }
         val star = ui.shelf.saved.any { it.id == v.id }
         if (!v.local && !v.isLive) {
-            button("later", Box(48, 648, 204, 68), if (later) "已加入稍后看" else "稍后看", Icon.CLOCK, later, size = 21) { ui.addCurrentToCloudLater() }
-            button("like", Box(266, 648, 204, 68), if (p.liked) "已点赞" else "点赞", Icon.HEART, p.liked, size = 23) { ui.likeCurrentDetail() }
-            button("save", Box(484, 648, 220, 68), if (star) "已收藏" else "收藏", Icon.STAR, star, size = 23) { ui.mark(v, true) }
+            button("later", Box(48, 689, 204, 72), if (later) "已加入稍后看" else "稍后看", Icon.CLOCK, later, size = 21) { ui.addCurrentToCloudLater() }
+            button("like", Box(266, 689, 204, 72), if (p.liked) "已点赞" else "点赞", Icon.HEART, p.liked, size = 23) { ui.likeCurrentDetail() }
+            button("save", Box(484, 689, 220, 72), if (star) "已收藏" else "收藏", Icon.STAR, star, size = 23) { ui.mark(v, true) }
         } else {
-            button("later", Box(48, 648, 317, 68), if (later) "已加入稍后看" else "稍后看", Icon.CLOCK, later, size = 25) { ui.mark(v, false) }
-            button("save", Box(383, 648, 321, 68), if (star) "已收藏" else "收藏", Icon.STAR, star, size = 25) { ui.mark(v, true) }
+            button("later", Box(48, 689, 317, 72), if (later) "已加入稍后看" else "稍后看", Icon.CLOCK, later, size = 25) { ui.mark(v, false) }
+            button("save", Box(383, 689, 321, 72), if (star) "已收藏" else "收藏", Icon.STAR, star, size = 25) { ui.mark(v, true) }
         }
-        if (v.position > 0) button("restart", Box(48, 740, 264, 66), "从头播放", Icon.RELOAD, size = 24) { ui.play(v, restart = true) }
-        line("DA2   ${o.depth}   ·   ${levels[o.level]}", if (v.position > 0) 344 else 52, 784, 24, 372, muted)
+        if (v.position > 0) button("restart", Box(48, 785, 264, 66), "从头播放", Icon.RELOAD, size = 24) { ui.play(v, restart = true) }
+        line("DA2   ${o.depth}   ·   ${levels[o.level]}", if (v.position > 0) 344 else 52, 828, 24, 372, muted)
         if (v.local) {
-            shortcut("depth", Box(750, 543, 737, 120), Icon.SLIDERS, "播放设置", "立体强度、估深档位和边缘效果") { ui.go(SETTINGS) }
-            shortcut("ipd", Box(750, 679, 737, 133), Icon.EYE, "瞳距与立体舒适度标定", "会聚平面与眼距标定   ·   当前 " + if (o.baseline > 0) "%.1f mm".format(Locale.ROOT, o.baseline / 10f) else "跟随系统") { ui.go(SETTINGS) }
+            shortcut("depth", Box(750, 585, 737, 122), Icon.SLIDERS, "播放设置", "立体强度、估深档位和边缘效果") { ui.go(SETTINGS) }
+            shortcut("ipd", Box(750, 729, 737, 122), Icon.EYE, "瞳距与立体舒适度标定", "会聚平面与眼距标定   ·   当前 " + if (o.baseline > 0) "%.1f mm".format(Locale.ROOT, o.baseline / 10f) else "跟随系统") { ui.go(SETTINGS) }
         } else {
-            line("首选画质", 753, 530, 26, 144, sub, true)
+            line("首选画质", 753, 457, 25, 144, ink, true)
             val qns = listOf(0, 64, 80, 112, 120)
             qns.forEachIndexed { i, qn ->
                 val selected = ui.shelf.preference == qn
-                button("qn:$qn", Box(751 + 150 * i, 548, 136, 68), qualityName(qn), on = selected, size = 22) { ui.quality(qn) }
+                button("qn:$qn", Box(751 + 150 * i, 483, 136, 68), qualityName(qn), on = selected, size = 22) { ui.quality(qn) }
             }
             if (info.parts.size > 1) {
-                button("parts", Box(751, 649, 734, 69), "选集   ${p.part + 1} / ${info.parts.size}     ${v.subtitle}", Icon.LIST, size = 24) { ui.sub(PARTS) }
-            } else line("按账号可用画质播放，实际分辨率显示在控制栏。", 752, 694, 23, 730, muted)
-            button("related", Box(751, 742, 346, 67), "相关推荐", Icon.SCREEN, size = 25) { ui.sub(RELATED) }
-            button("comments", Box(1113, 742, 372, 67), "热门评论", Icon.COMMENT, size = 25) { ui.sub(COMMENTS) }
+                button("parts", Box(751, 585, 734, 80), "选集   ${p.part + 1} / ${info.parts.size}     ${v.subtitle}", Icon.LIST, size = 24) { ui.sub(PARTS) }
+            } else line("按账号可用画质播放，实际分辨率显示在控制栏。", 752, 635, 23, 730, muted)
+            button("related", Box(751, 689, 346, 72), "相关推荐", Icon.SCREEN, size = 25) { ui.sub(RELATED) }
+            button("comments", Box(1113, 689, 372, 72), "热门评论", Icon.COMMENT, size = 25) { ui.sub(COMMENTS) }
+        }
+        val bio = info.intro.ifBlank { "暂无简介" }
+        val section = Box(48, 885, 1440, 272)
+        glass(section)
+        line("视频简介", 84, 947, 28, 260, ink, true)
+        if (bio.length > 39) {
+            button("intro", Box(1260, 905, 192, 60), "展开简介", Icon.EXPAND, size = 22) { ui.sub(INTRO) }
+        }
+        lines(bio, 26, section.w - 72, n = 3).forEachIndexed { i, s ->
+            line(s, 84, 1014 + 46 * i, 26, section.w - 72, sub)
         }
     }
     private fun parts() {
@@ -863,49 +862,63 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
         hit(key, b, primary, fn)
     }
     private fun profile() {
-        val b = Box(40, 126, 1456, 178)
-        c.gradient(b, 30, 0xe8ffffff.toInt(), 0xbae6f1f3.toInt(), true)
-        c.edge(b, 30, 0xd8ffffff.toInt(), 1.5f)
-        avatar(m?.avatar.orEmpty(), Box(84, 158, 114, 114))
-        line(m?.name ?: "访客", 234, 208, 39, 797, ink, true)
-        line(if (m == null) "本机片单和播放进度可直接使用" else "已登录哔哩哔哩   ·   UID ${m.id}", 235, 258, 24, 837, sub)
-        if (m == null) button("signIn", Box(1154, 178, 276, 74), "扫码登录", Icon.ACCOUNT, filled = true, size = 27) { ui.signIn() }
-        else button("signOut", Box(1177, 178, 250, 74), "退出账号", Icon.EXIT, size = 25) { ui.confirm("logout") }
+        val b = Box(40, 300, 1456, 194)
+        c.gradient(b, 30, colors.featureStart, colors.featureEnd, true)
+        c.edge(b, 30, colors.stroke, 1.5f)
+        avatar(m?.avatar.orEmpty(), Box(84, b.cy - 57, 114, 114))
+        line(m?.name ?: "访客", 234, b.cy - 6, 39, 797, ink, true)
+        line(if (m == null) "本机片单和播放进度可直接使用" else "已登录哔哩哔哩   ·   UID ${m.id}", 235, b.cy + 44, 24, 837, sub)
+        if (m == null) button("signIn", Box(1154, b.cy - 37, 276, 74), "扫码登录", Icon.ACCOUNT, filled = true, size = 27) { ui.signIn() }
+        else button("signOut", Box(1177, b.cy - 37, 250, 74), "退出账号", Icon.EXIT, size = 25) { ui.confirm("logout") }
         val by = ui.shelf.history.firstOrNull()
-        shortcut("history", Box(40, 330, 709, 140), Icon.HISTORY, "观看历史", by?.title ?: "找回最近播放的影片", true) { ui.go(HISTORY) }
-        shortcut("saved", Box(787, 330, 709, 140), Icon.STAR, "我的收藏", "本机 ${ui.shelf.saved.size} 部   ·   B 站收藏夹") { ui.go(SAVED) }
-        shortcut("queue", Box(40, 490, 709, 140), Icon.SAVED, "稍后看", "本机 ${ui.shelf.later.size} 部   ·   B 站稍后看") { ui.go(LATER) }
-        shortcut("files", Box(787, 490, 709, 140), Icon.LOCAL, "本地片库", "已选 ${ui.host.files().count { it.id != "demo" }} 部   ·   打开其他视频") { ui.go(LOCAL) }
-        shortcut("preferences", Box(40, 650, 709, 140), Icon.SLIDERS, "播放设置", "DA2、瞳距标定与边缘效果") { ui.go(SETTINGS) }
-        shortcut("about", Box(787, 650, 709, 140), Icon.PLAY, "关于 PiliVR", "操作指南   ·   版本 0.5.1") { ui.go(ABOUT) }
+        shortcut("history", Box(40, 522, 709, 156), Icon.HISTORY, "观看历史", by?.title ?: "找回最近播放的影片", true) { ui.go(HISTORY) }
+        shortcut("saved", Box(787, 522, 709, 156), Icon.STAR, "我的收藏", "本机 ${ui.shelf.saved.size} 部   ·   B 站收藏夹") { ui.go(SAVED) }
+        shortcut("queue", Box(40, 704, 709, 156), Icon.SAVED, "稍后看", "本机 ${ui.shelf.later.size} 部   ·   B 站稍后看") { ui.go(LATER) }
+        shortcut("files", Box(787, 704, 709, 156), Icon.LOCAL, "本地片库", "已选 ${ui.host.files().count { it.id != "demo" }} 部   ·   打开其他视频") { ui.go(LOCAL) }
+        shortcut("preferences", Box(40, 886, 709, 156), Icon.SLIDERS, "播放与外观", "夜间模式、立体效果与瞳距标定") { ui.go(SETTINGS) }
+        shortcut("about", Box(787, 886, 709, 156), Icon.PLAY, "关于 PiliVR", "操作指南   ·   版本 0.5.1") { ui.go(ABOUT) }
     }
 
-    private fun meters(value: Int) = String.format(Locale.ROOT, "%.1f m", value / 10f)
-    private fun sectionBanner(x: Int, title: String, subtitle: String, a: Int, z: Int) {
+    private fun sectionBanner(x: Int, icon: Icon, title: String) {
         val b = Box(x, 116, 712, 80)
-        c.gradient(b, 24, a, z, true)
-        c.edge(b, 24, 0x66ffffff, 1.2f)
-        line(title, x + 28, 168, 30, 360, 0xffffffff.toInt(), true)
-        val sw = (c.measure(subtitle, 20, false) + 36).toInt()
-        val pill = Box(b.r - 24 - sw, 133, sw, 46)
-        c.fill(pill, 23, 0x24ffffff)
-        center(subtitle, pill.cx, 163, 20, sw - 16, 0xffffffff.toInt())
+        c.gradient(b, 24, colors.featureStart, colors.featureEnd, true)
+        c.edge(b, 24, colors.stroke, 1.2f)
+        c.icon(icon, x + 44, b.cy, 34, accent)
+        line(title, x + 78, b.cy + 10, 28, 280, inkStrong, true)
+    }
+
+    private fun slider(key: String, bounds: Box, fraction: Float, press: () -> Unit) {
+        val rail = Box(bounds.x, bounds.cy - 5, bounds.w, 10)
+        val progress = (rail.w * fraction.coerceIn(0f, 1f)).roundToInt()
+        val knob = Box(rail.x + progress - 12, rail.cy - 12, 24, 24)
+        c.fill(rail, 5, colors.track)
+        if (progress > 0) c.fill(rail.copy(w = progress), 5, colors.action)
+        c.fill(knob, 12, colors.action)
+        c.edge(knob, 12, colors.panel, 3f)
+        hit(key, bounds, press = press)
     }
 
     private fun settings() {
         val edgeMode = ui.shelf.edgeMode
         val fade = ui.shelf.fadeStrength
-        sectionBanner(40, "PiliPlus 设置", "片源 · 播放 · 账号", 0xff2b3b4d.toInt(), 0xff3f586e.toInt())
-        sectionBanner(784, "PiliVR 设置", "实时 3D · 光学标定", 0xff175c94.toInt(), 0xff258b9c.toInt())
+        sectionBanner(40, Icon.SLIDERS, "播放与外观")
+        button("theme:light", Box(386, 128, 164, 56), "浅色模式", Icon.SUN, on = !night, size = 21) {
+            ui.setNightMode(false)
+        }
+        button("theme:night", Box(562, 128, 164, 56), "夜间模式", Icon.MOON, on = night, size = 21) {
+            ui.setNightMode(true)
+        }
+        sectionBanner(784, Icon.LAYERS, "空间与显示")
+        line("实时 3D   ·   光学标定", 1226, 164, 22, 246, sub)
 
         glass(Box(40, 208, 712, 146), 28)
-        line("画质选项", 64, 246, 26, 300, ink, true)
+        line("首选画质", 64, 255, 26, 300, ink, true)
+        line("实际画质取决于账号权限与片源", 410, 253, 20, 322, muted)
         val qns = listOf(0, 64, 80, 112, 120)
         qns.forEachIndexed { i, qn ->
             val selected = ui.shelf.preference == qn
-            button("quality:$qn", Box(64 + i * 135, 266, 124, 58), qualityName(qn), on = selected, size = 21) { ui.quality(qn) }
+            button("quality:$qn", Box(64 + i * 135, 274, 124, 58), qualityName(qn), on = selected, size = 21) { ui.quality(qn) }
         }
-        line("实际画质取决于账号权限与片源", 64, 345, 19, 640, muted)
 
         glass(Box(40, 368, 712, 136), 28)
         line("片源立体格式", 64, 406, 26, 300, ink, true)
@@ -928,38 +941,38 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
 
         glass(Box(40, 680, 712, 250), 28)
         line("B 站弹幕设置", 64, 716, 25, 300, ink, true)
-        line("弹幕开关", 64, 772, 17, 68, sub, true)
-        button("dm:on", Box(136, 742, 62, 48), "开启", on = ui.shelf.danmakuEnabled, size = 17) { ui.setDanmakuEnabled(true) }
-        button("dm:off", Box(204, 742, 62, 48), "关闭", on = !ui.shelf.danmakuEnabled, size = 17) { ui.setDanmakuEnabled(false) }
-        line("区域", 274, 772, 17, 38, sub, true)
+        line("开关", 64, 772, 18, 50, sub, true)
+        button("dm:on", Box(116, 742, 86, 48), "开启", on = ui.shelf.danmakuEnabled, size = 17) { ui.setDanmakuEnabled(true) }
+        button("dm:off", Box(212, 742, 86, 48), "关闭", on = !ui.shelf.danmakuEnabled, size = 17) { ui.setDanmakuEnabled(false) }
+        line("区域", 328, 772, 18, 42, sub, true)
         val dmAreas = listOf(0.25f, 0.50f, 0.75f, 1.0f)
         val dmAreaLabels = listOf("1/4", "半屏", "3/4", "满屏")
         dmAreas.forEachIndexed { i, area ->
-            button("dmArea:$i", Box(316 + i * 103, 742, 95, 48), dmAreaLabels[i],
+            button("dmArea:$i", Box(398 + i * 84, 742, 76, 48), dmAreaLabels[i],
                 on = abs(ui.shelf.danmakuArea - area) < 0.05f, size = 18) {
                 if (!ui.shelf.danmakuEnabled) ui.setDanmakuEnabled(true)
                 ui.setDanmakuArea(area)
             }
         }
-        line("字号", 64, 835, 17, 38, sub, true)
+        line("字号", 64, 835, 18, 42, sub, true)
         val dmScales = listOf(0.75f, 1.0f, 1.25f)
         val dmScaleLabels = listOf("小", "标准", "大")
         dmScales.forEachIndexed { i, scale ->
-            button("dmScale:$i", Box(106 + i * 70, 804, 64, 48), dmScaleLabels[i],
+            button("dmScale:$i", Box(116 + i * 64, 804, 56, 48), dmScaleLabels[i],
                 on = abs(ui.shelf.danmakuFontScale - scale) < 0.05f, size = 18) { ui.setDanmakuFontScale(scale) }
         }
-        line("透明度", 318, 835, 17, 54, sub, true)
+        line("透明度", 328, 835, 18, 60, sub, true)
         val dmAlphas = listOf(0.50f, 0.70f, 0.85f, 1.0f)
         val dmAlphaLabels = listOf("50%", "70%", "85%", "100%")
         dmAlphas.forEachIndexed { i, alpha ->
-            button("dmAlpha:$i", Box(376 + i * 88, 804, 80, 48), dmAlphaLabels[i],
+            button("dmAlpha:$i", Box(398 + i * 84, 804, 76, 48), dmAlphaLabels[i],
                 on = abs(ui.shelf.danmakuAlpha - alpha) < 0.05f, size = 17) { ui.setDanmakuAlpha(alpha) }
         }
-        line("速度", 64, 897, 17, 38, sub, true)
+        line("速度", 64, 897, 18, 42, sub, true)
         val dmSpeeds = listOf(0.75f, 1.0f, 1.25f)
         val dmSpeedLabels = listOf("慢", "标准", "快")
         dmSpeeds.forEachIndexed { i, speed ->
-            button("dmSpeed:$i", Box(106 + i * 112, 866, 102, 48), dmSpeedLabels[i],
+            button("dmSpeed:$i", Box(116 + i * 112, 866, 102, 48), dmSpeedLabels[i],
                 on = abs(ui.shelf.danmakuSpeed - speed) < 0.05f, size = 18) { ui.setDanmakuSpeed(speed) }
         }
 
@@ -1009,13 +1022,12 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
         button("decoupledDepth", Box(1180, 532, 140, 54), "高帧省电", on = o.decoupledDepth, size = 19) { ui.host.act(Action.DECOUPLED_DEPTH, if (o.decoupledDepth) 0 else 1) }
         val motionLabel = when { !o.interpolate -> "插帧 关"; o.ecoMotion -> "省电 40 帧"; else -> "插帧 2 倍" }
         button("interpolate", Box(1332, 532, 140, 54), motionLabel, on = o.interpolate, size = 19) { ui.host.act(Action.INTERPOLATE) }
-        val sdRail = Box(808, 562, 356, 12)
-        c.fill(sdRail, 6, 0x2e202126)
-        val sdW = ((sdRail.w - 12) * (o.spaceDepth - 75) / 60f).roundToInt().coerceIn(0, sdRail.w - 12)
-        if (sdW > 0) c.fill(Box(sdRail.x, sdRail.y, sdW, sdRail.h), 6, 0xff7cc4cf.toInt())
-        c.fill(Box(sdRail.x + sdW - 10, sdRail.cy - 10, 20, 20), 10, 0xffffffff.toInt())
-        line("3D 明显程度 ${if (o.spaceDepth < 90) "收敛" else if (o.spaceDepth < 108) "标准" else "明显"}  ·  异步估深${if (o.decoupledDepth) "，高帧视频隔帧提交" else "，逐帧提交"}", 808, 626, 20, 600, muted)
-        hit("spaceDepth", Box(808, 540, 356, 54)) { ui.host.act(Action.SPACE_DEPTH, o.spaceDepth) }
+        slider("spaceDepth", Box(808, 540, 356, 54), (o.spaceDepth - 75) / 60f) {
+            ui.host.act(Action.SPACE_DEPTH, o.spaceDepth)
+        }
+        val depthLabel = when { o.spaceDepth < 90 -> "收敛"; o.spaceDepth < 108 -> "标准"; else -> "增强" }
+        val cadence = if (o.decoupledDepth) "高帧率视频隔帧估深" else "逐帧估深"
+        line("立体效果 $depthLabel   ·   $cadence", 808, 626, 20, 620, muted)
 
         glass(Box(784, 660, 712, 196), 28)
         line("显示档位", 808, 700, 24, 104, ink, true)
@@ -1028,17 +1040,11 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
         button("edge:fade", Box(964, 720, 144, 50), "渐隐", on = edgeMode == EdgeMode.FADE, size = 21) { ui.setEdgeMode(EdgeMode.FADE) }
         button("curvedScreen", Box(1124, 720, 166, 50), "曲面巨幕", on = o.curvedScreen, size = 21) { ui.host.act(Action.CURVED_SCREEN, if (o.curvedScreen) 0 else 1) }
         button("headParallax", Box(1302, 720, 170, 50), "空间微视差", on = o.headParallax, size = 21) { ui.host.act(Action.HEAD_PARALLAX, if (o.headParallax) 0 else 1) }
-        line("渐隐强度", 808, 806, 22, 220, ink, true)
-        line(String.format(Locale.ROOT, "%d%%", (fade * 100).roundToInt()), 1330, 806, 24, 142, accent, true)
-        val rail = Box(808, 818, 520, 12)
-        c.fill(rail, 6, 0x2e202126)
-        val ratio = ((fade - 0.08f) / 0.37f).coerceIn(0f, 1f)
-        val fillW = (rail.w * ratio).roundToInt()
-        if (fillW > 0) c.fill(Box(rail.x, rail.y, fillW, rail.h), 6, 0xff7cc4cf.toInt())
-        val knobX = rail.x + fillW
-        c.fill(Box(knobX - 12, rail.cy - 12, 24, 24), 12, 0xffffffff.toInt())
-        c.edge(Box(knobX - 12, rail.cy - 12, 24, 24), 12, 0x557f9ea8, 1.5f)
-        hit("fadeStrength", Box(808, 792, 520, 56)) { ui.setFadeStrength(fade) }
+        line("渐隐强度", 808, 800, 22, 220, ink, true)
+        line(String.format(Locale.ROOT, "%d%%", (fade * 100).roundToInt()), 1360, 828, 24, 112, accent, true)
+        slider("fadeStrength", Box(808, 792, 520, 56), (fade - 0.08f) / 0.37f) {
+            ui.setFadeStrength(fade)
+        }
 
         glass(Box(784, 868, 712, 364), 28)
         line("瞳距与立体舒适度标定", 808, 906, 26, 460, ink, true)
@@ -1046,12 +1052,14 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
         val r = if (o.baseline > 0 && o.systemIpdTenths > 0) o.baseline.toFloat() / o.systemIpdTenths else 1f
         val effScore = r * (o.spaceDepth / 100f) + o.convBias * 0.04f
         val comfortable = effScore <= 1.12f
-        val comfortLabel = if (comfortable) "✓ 舒适融合区" else "立体较强"
-        val comfortW = (c.measure(comfortLabel, 19, true) + 32).roundToInt()
+        val comfortLabel = if (comfortable) "舒适融合区" else "立体较强"
+        val iconSpace = if (comfortable) 26 else 0
+        val comfortW = (c.measure(comfortLabel, 19, true) + 32).roundToInt() + iconSpace
         val comfortBox = Box(1472 - comfortW, 878, comfortW, 38)
         c.fill(comfortBox, 19, if (comfortable) 0x1e188a55 else 0x22d97706)
-        center(comfortLabel, comfortBox.cx, comfortBox.cy + 7, 19, comfortW - 16,
-            if (comfortable) 0xff136f45.toInt() else 0xffb45309.toInt(), true)
+        if (comfortable) c.icon(Icon.CHECK, comfortBox.x + 26, comfortBox.cy, 20, colors.success)
+        center(comfortLabel, comfortBox.cx + iconSpace / 2, comfortBox.cy + 7, 19, comfortW - 16,
+            if (comfortable) colors.success else colors.warning, true)
         line("物理镜片 ${if (o.systemIpdTenths > 0) "%.1f mm".format(Locale.ROOT, o.systemIpdTenths / 10f) else "读取中"}   ·   虚拟眼距 ${if (o.baseline > 0) "%.1f mm".format(Locale.ROOT, o.baseline / 10f) else "跟随系统"}",
             808, 944, 21, 664, sub)
         button("ipdPreset:0", Box(808, 964, 212, 50), "护眼柔和",
@@ -1080,7 +1088,7 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
         val list = listOf("控制中心 → 投屏 → 投至浏览器", "电脑打开投屏地址，点击「建立投屏」", "在头显允许投屏，用哔哩哔哩扫码确认")
         for ((i, s) in list.withIndex()) {
             val y = 544 + i * 75
-            c.fill(Box(114, y - 33, 46, 46), 23, 0x1a175c94)
+            c.fill(Box(114, y - 33, 46, 46), 23, colors.selected)
             center((i + 1).toString(), 137, y, 24, 38, accent, true)
             line(s, 180, y + 1, 27, 647, ink)
         }
@@ -1095,8 +1103,7 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
             val state = if (p.status == LoginStatus.SCANNED) "已扫码，请在手机上确认" else "点击放大二维码"
             center(state, b.cx, 862, 28, 601, accent, true)
         } else {
-            c.fill(b, 28, 0xffffffff.toInt())
-            c.edge(b, 28, 0x30ffffff, 1.5f)
+            glass(b, 28)
             c.icon(Icon.ACCOUNT, b.cx, b.y + 112, 92, sub)
             val expired = p.status == LoginStatus.EXPIRED
             val authorized = p.status == LoginStatus.SUCCESS
@@ -1121,7 +1128,7 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
         emblem(100, 440)
         line("0.5.1", 348, 450, 28, 204, sub)
         line("PICO 4 Ultra     ·     OpenXR     ·     DA2", 742, 448, 27, 705, accent, true)
-        c.fill(Box(100, 495, 1336, 2), 1, 0x1a202126)
+        c.fill(Box(100, 495, 1336, 2), 1, colors.stroke)
         val help = listOf("扳机 / 按下摇杆" to "指向并点击。点画面显隐控制栏，按住列表拖动",
             "拨动摇杆" to "浏览时上下滚动列表；播放时左右拨动回退 5 秒 / 快进 10 秒",
             "A / X　·　B / Y" to "确认当前选项　·　逐级返回",
@@ -1139,9 +1146,9 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
     private fun modal() {
         hits.clear()
         c.clearLenses()
-        c.fill(frame, 50, 0x3d10151f)
+        c.fill(frame, 50, if (night) 0x99040b13.toInt() else 0x66101e30)
         if (p.dialog == "qrZoom" && p.qr != null) {
-            c.fill(frame, 50, 0xeef7f6f2.toInt())
+            c.fill(frame, 50, colors.panel)
             val tile = Box(427, full.cy - 341, 682, 682)
             c.fill(tile, 24, 0xffffffff.toInt())
             c.code(p.qr!!.link, tile)
@@ -1153,8 +1160,7 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
         }
         if (p.dialog == "topics") {
             val panel = Box(208, full.cy - 226, 1120, 452)
-            c.gradient(panel, 36, 0xfffbfaf8.toInt(), 0xfff0f2f3.toInt())
-            c.edge(panel, 36, 0xffffffff.toInt(), 2f)
+            glass(panel, 36)
             line("选择感兴趣的主题", 272, panel.y + 96, 36, 785, ink, true)
             circle("cancel", 1200, panel.y + 38, Icon.CLOSE) { ui.back() }
             Portal.topics.forEachIndexed { i, t ->
@@ -1165,8 +1171,7 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
             return
         }
         val b = Box(385, full.cy - 168, 766, 336)
-        c.gradient(b, 36, 0xfffbfaf8.toInt(), 0xffeff2f4.toInt())
-        c.edge(b, 36, 0xffffffff.toInt(), 2f)
+        glass(b, 36)
         val labels = when (p.dialog) {
             "history" -> "清除本机观看历史？" to "B 站账号中的历史会保留。"
             "terms" -> "清空最近搜索？" to "只会清除这台头显上的搜索记录。"
@@ -1184,9 +1189,9 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
     }
 
     fun draw(): List<Hit> {
-        c.backdropLight(frame, ui.shelf.edgeMode, ui.shelf.fadeStrength)
+        c.browseBackdrop(frame, ui.shelf.edgeMode, ui.shelf.fadeStrength, night)
         header()
-        if (p.route != HOME) c.fill(Box(40, 103, 1456, 1), 0, 0x1a202126)
+        if (p.route != HOME) c.fill(Box(40, 103, 1456, 1), 0, colors.stroke)
         when (p.route) {
             HOME -> home()
             LIVE -> live()
@@ -1208,16 +1213,16 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
         if (ui.message.isNotEmpty()) {
             val w = (c.measure(ui.message, 25, true) + 92).toInt().coerceIn(360, 1356)
             val b = Box(768 - w / 2, full.h - 116, w, 72)
-            c.fill(b, 36, 0xed242326.toInt())
-            c.edge(b, 36, 0x40ffffff, 1.2f)
-            center(ui.message, 768, full.h - 70, 25, w - 26, 0xffffffff.toInt(), true)
+            c.fill(b, 36, nightPalette.control)
+            c.edge(b, 36, nightPalette.selectedStroke, 1.5f)
+            center(ui.message, 768, full.h - 70, 25, w - 26, nightPalette.ink, true)
         }
         hits.firstOrNull { it.key == p.focus && !it.key.startsWith("card:") }?.let {
-            c.edge(it.box, min(24, it.box.h / 2), 0x99246bd6.toInt(), 2.2f)
+            c.edge(it.box, min(24, it.box.h / 2), accent, 3.2f)
         }
         if (!ui.resolving && p.dialog.isEmpty()) {
-            c.edge(frame, 50, if (ui.shelf.edgeMode == EdgeMode.GLASS) 0xb8ffffff.toInt() else 0x44ffffff, 2f)
-            c.fill(Box(692, full.h - 24, 152, 6), 3, 0x42282732)
+            c.edge(frame, 50, if (ui.shelf.edgeMode == EdgeMode.GLASS) colors.track else colors.stroke, 2f)
+            c.fill(Box(692, full.h - 24, 152, 6), 3, colors.track)
         }
         return hits
     }

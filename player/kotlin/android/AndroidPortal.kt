@@ -100,7 +100,8 @@ class AndroidPortal(private val app:MainActivity): PortalHost {
     fun playlist(c:Canvas):IntArray {
         surface.frame(c, resetCovers = false)
         val t=ui.theater
-        val out=Cinema.drawPlaylist(surface,t.queue,t.currentId,t.playlistScrollY,ui.shelf.edgeMode)
+        val out=Cinema.drawPlaylist(surface,t.queue,t.currentId,t.playlistScrollY,ui.shelf.edgeMode,
+            nightMode=nightMode())
         return surface.finish(out)
     }
     fun sideSettings(c:Canvas,view:NowPlaying):IntArray {
@@ -124,6 +125,7 @@ class AndroidPortal(private val app:MainActivity): PortalHost {
     fun api(): Catalogue = ui.api
     fun playbackRate(): Float = ui.shelf.playbackRate
     fun autoNext(): Boolean = ui.shelf.autoNext
+    fun nightMode(): Boolean = ui.shelf.nightMode
     fun passthroughMode(): Boolean = ui.shelf.passthroughMode
     fun danmakuEnabled(): Boolean = ui.shelf.danmakuEnabled
     fun danmakuArea(): Float = ui.shelf.danmakuArea

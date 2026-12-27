@@ -66,6 +66,8 @@ class Shelf(private val prefs: Preferences) {
         private set
     var autoNext: Boolean = prefs.get("autoNext") != "false"
         private set
+    var nightMode: Boolean = prefs.get("nightMode") == "true"
+        private set
     var passthroughMode: Boolean = prefs.get("passthroughMode") == "true"
         private set
     var danmakuEnabled: Boolean = prefs.get("danmakuEnabled") != "false"
@@ -85,6 +87,10 @@ class Shelf(private val prefs: Preferences) {
     }
     fun setAutoNext(value: Boolean) {
         autoNext = value; prefs.put("autoNext", value.toString())
+    }
+    fun setNightMode(value: Boolean) {
+        nightMode = value
+        prefs.put("nightMode", value.toString())
     }
     fun setPassthroughMode(value: Boolean) {
         passthroughMode = value; prefs.put("passthroughMode", value.toString())

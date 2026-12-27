@@ -701,6 +701,10 @@ class Portal(val host: PortalHost, val api: Catalogue, val shelf: Shelf) {
             render()
         }
     }
+    fun setNightMode(enabled: Boolean) {
+        shelf.setNightMode(enabled)
+        render()
+    }
     fun setEdgeMode(mode: EdgeMode) {
         shelf.setEdgeMode(mode)
         host.act(Action.EDGE_MODE, mode.code)

@@ -100,7 +100,8 @@ open class DeskHost(api: Catalogue, val memory:Memory=Memory()): PortalHost {
         val a=AwtSurface(source,width,420,820,width*820/420)
         val hits=try {
             val t=ui.theater
-            Cinema.drawPlaylist(a,t.queue,t.currentId,t.playlistScrollY,ui.shelf.edgeMode)
+            Cinema.drawPlaylist(a,t.queue,t.currentId,t.playlistScrollY,ui.shelf.edgeMode,
+                nightMode=ui.shelf.nightMode)
         } finally {a.close()}
         return a.image to hits
     }

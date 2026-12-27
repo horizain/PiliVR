@@ -333,8 +333,8 @@ int main(int argc,char** argv){
         vector<Target> boxes;
         Target b{};
         while(ss>>b.id>>b.left>>b.top>>b.right>>b.bottom)boxes.push_back(b);
-        assert(boxes.size()==(kind==BAR?8:22)); // Includes separate motion and display rows.
-        if(kind==TOOLS)for(int id:{160,161,162,175,176})
+        assert(boxes.size()==(kind==BAR?8:23)); // Includes the playback theme toggle.
+        if(kind==TOOLS)for(int id:{160,161,162,175,176,240})
             assert(std::count_if(boxes.begin(),boxes.end(),[&](const Target& t){return t.id==id;})==1);
         simulate(kind,boxes);
     }

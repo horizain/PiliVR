@@ -158,6 +158,7 @@ object PortalTest {
         java.io.File("build/targets-v050.txt").writeText((h.geometry+scrolling()).joinToString("\n"))
         regressions()
         pilivrB()
+        nightMode()
         cinema()
         login()
         asynchronous()
@@ -167,6 +168,57 @@ object PortalTest {
         piliPlusAlignmentTests()
         // Last in this test JVM. HTTPS is replaced with an offline fixture.
         LoginFlowTest.run()
+    }
+
+    private fun nightMode() {
+        val h = TestHost()
+        val u = h.ui
+        fun backgroundLevel(): Int {
+            val image = h.paint()
+            // The gap below the scrolling viewport, above the drag handle.
+            val color = java.awt.Color(image.getRGB(760, 1316))
+            image.flush()
+            return (color.red + color.green + color.blue) / 3
+        }
+        fun switch(key: String, night: Boolean) {
+            val page = u.page
+            val scroll = page.scrollY
+            val layouts = h.layouts
+            u.click(u.targets.single { it.key == key }.id)
+            check(h.layouts > layouts) { "$key did not request an immediate redraw" }
+            check(u.page === page && page.scrollY == scroll) { "$key reset the current view" }
+            check(u.shelf.nightMode == night && Shelf(h.memory).nightMode == night) { "$key did not persist" }
+        }
+        fun checkSettingsLabels() {
+            val canvas = AwtSurface({ null }, 768)
+            val labels = mutableListOf<String>()
+            val spy = object : Surface2D by canvas {
+                override fun text(s: String, x: Float, baseline: Float, size: Int, color: Int, bold: Boolean) {
+                    labels.add(s)
+                }
+            }
+            try { u.draw(spy) } finally { canvas.close(); canvas.image.flush() }
+            check(labels.containsAll(listOf("浅色模式", "夜间模式", "搜索")))
+            check(labels.none { it.endsWith("…") }) { "Truncated settings labels: ${labels.filter { it.endsWith("…") }}" }
+        }
+        u.show()
+        check(!u.shelf.nightMode && u.scroll(210) && u.page.scrollY == 210)
+        val light = backgroundLevel()
+        switch("nightMode", true)
+        check(backgroundLevel() < light / 2) { "Night mode did not dim the browser" }
+        h.tap("settings")
+        val darkSettings = backgroundLevel()
+        checkSettingsLabels()
+        switch("theme:light", false)
+        checkSettingsLabels()
+        check(backgroundLevel() > darkSettings * 2) { "Settings did not return to light mode" }
+        switch("theme:night", true)
+        u.back()
+        check(u.page.route == HOME && u.page.scrollY == 210 && backgroundLevel() < light / 2)
+        switch("nightMode", false)
+        check(backgroundLevel() == light) { "Original browser brightness was not restored" }
+        h.done()
+        println("PASS night mode header and settings, persistence, redraw, brightness and scroll retention")
     }
 
     private fun coverCache() {
@@ -567,6 +619,7 @@ object PortalTest {
         val ssIds = ssBoxes.map { it[0] }.toSet()
         val expectedSsIds = buildSet {
             add(Cinema.OPTIONS)
+            add(Cinema.NIGHT_MODE)
             addAll((0..3).map { Cinema.STRENGTH + it })
             addAll(Cinema.depths)
             addAll((0..4).map { Cinema.STEREO_FORMAT_BASE + it })
@@ -693,7 +746,9 @@ object PortalTest {
         for(open in listOf(false,true)){
             val view=state.copy(expanded=open)
             val boxes=Cinema.draw(a,view).toList().chunked(5)
-            check(boxes.size==if(open)19+Cinema.depths.size else 8)
+            check(boxes.size==if(open)20+Cinema.depths.size else 8)
+            check((boxes.any { it[0] == Cinema.NIGHT_MODE }) == open)
+            check(Cinema.draw(a,view.copy(nightMode=true)).toList().chunked(5)==boxes)
             lines+=boxes.flatten().joinToString(" ")
             val ids=boxes.map{it[0]}.toSet()
             val visited=mutableSetOf(Cinema.navigate(open,0,0,2))
@@ -1197,8 +1252,8 @@ object PortalTest {
                     if (seen.add(next)) queue.add(next)
                 }
             }
-            check(Cinema.LDI_MODE in seen && Cinema.CONTENT_PRESET in seen && Cinema.HUD_MASK in seen) {
-                "Theater side-settings navigation must reach all three quality pills: $seen"
+            check(Cinema.NIGHT_MODE in seen && Cinema.LDI_MODE in seen && Cinema.CONTENT_PRESET in seen && Cinema.HUD_MASK in seen) {
+                "Theater side-settings navigation must reach the theme and quality controls: $seen"
             }
         }
         sImg.flush()

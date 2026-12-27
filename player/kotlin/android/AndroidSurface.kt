@@ -148,8 +148,8 @@ internal class AndroidSurface(private val covers:Covers):Surface2D {
     private var codeFor=""
     private var symbol:Bitmap?=null
     private var background:Bitmap?=null
-    private var lightBackground:Bitmap?=null
-    private var lightBgKey:String=""
+    private var browseBackground:Bitmap?=null
+    private var browseBgKey:String=""
     private val copyPaint=Paint().apply { xfermode=PorterDuffXfermode(PorterDuff.Mode.SRC) }
     private val coverShaders=java.util.WeakHashMap<Bitmap,BitmapShader>()
     // Negative record IDs carry glass geometry in the same commit as the
@@ -189,18 +189,18 @@ internal class AndroidSurface(private val covers:Covers):Surface2D {
     }
     override fun endClip(){canvas.restore();clipped=false}
     fun clearCode() { symbol=null;codeFor="" }
-    override fun backdropLight(frame:Box, edgeMode:EdgeMode, fadeStrength:Float) {
-        val key="${frame.x},${frame.y},${frame.w},${frame.h},${edgeMode.code},${(fadeStrength*100).toInt()}"
-        var cached=lightBackground
-        if (cached == null || lightBgKey != key) {
+    override fun browseBackdrop(frame:Box, edgeMode:EdgeMode, fadeStrength:Float, nightMode:Boolean) {
+        val key="$frame,$edgeMode,$fadeStrength,$nightMode"
+        var cached=browseBackground
+        if (cached == null || browseBgKey != key) {
             cached?.recycle()
             cached=Bitmap.createBitmap(1536,1344,Bitmap.Config.ARGB_8888)
             val current=canvas
             canvas=Canvas(cached)
-            super.backdropLight(frame, edgeMode, fadeStrength)
+            super.browseBackdrop(frame, edgeMode, fadeStrength, nightMode)
             canvas=current
-            lightBackground=cached
-            lightBgKey=key
+            browseBackground=cached
+            browseBgKey=key
         }
         canvas.drawBitmap(cached,0f,0f,copyPaint)
     }

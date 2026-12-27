@@ -23,20 +23,25 @@ interface Surface2D {
     fun code(link: String, b: Box)
     fun beginClip(b: Box, offsetY: Int = 0) { beginList(b.y, b.b, offsetY) }
     fun endClip() { endList() }
-    fun backdropLight(frame: Box, edgeMode: EdgeMode = EdgeMode.FADE, fadeStrength: Float = 0.16f) {
-        val soft = edgeMode == EdgeMode.FADE
-        val strength = fadeStrength.coerceIn(0.08f, 0.45f)
-        if (!soft) {
+    fun browseBackdrop(frame: Box, edgeMode: EdgeMode, fadeStrength: Float, nightMode: Boolean) {
+        val glass = edgeMode == EdgeMode.GLASS
+        val fade = ((fadeStrength - 0.08f) / 0.37f).coerceIn(0f, 1f)
+        if (glass) {
             glow(frame.inset(-8), 60, frame.cx, frame.b - 20, frame.w / 2, 0x2017171a)
-            gradient(frame, 50, 0xf7ffffff.toInt(), 0xe8f1f1ed.toInt())
-            glow(frame, 50, frame.x + 180, frame.y - 30, 720, 0x66ffffff)
-            edge(frame, 50, 0xe8ffffff.toInt(), 2f)
-            gradient(Box(frame.x + 48, frame.y + 1, frame.w - 96, 3), 2, 0x00ffffff, 0xf2ffffff.toInt(), true)
+        }
+        if (nightMode) {
+            // Limit light leaking through the panel in passthrough even at maximum fade.
+            val alpha = (if (glass) 250 else 248 - (fade * 12).toInt()) shl 24
+            gradient(frame, 50, alpha or 0x101e2f, alpha or 0x0b1420)
+            glow(frame, 50, frame.x + 240, frame.y - 40, 860, 0x19347183)
         } else {
-            val t = ((strength - 0.08f) / 0.37f).coerceIn(0f, 1f)
-            val alpha = (0xee - (t * (0xee - 0xd0)).toInt()).coerceIn(0xd0, 0xee)
-            gradient(frame, 48, (alpha shl 24) or 0x00f7f6f2, (alpha shl 24) or 0x00ecece8)
-            glow(frame, 48, frame.x + 240, frame.y - 40, 860, 0x3affffff)
+            val alpha = (if (glass) 247 else 240 - (fade * 24).toInt()) shl 24
+            gradient(frame, 50, alpha or 0xf6f9fc, alpha or 0xe9f0f5)
+            glow(frame, 50, frame.x + 240, frame.y - 40, 860, 0x55ffffff)
+        }
+        if (glass) {
+            gradient(Box(frame.x + 48, frame.y + 1, frame.w - 96, 3), 2, 0x00ffffff,
+                if (nightMode) 0x45aed4e8 else 0xf2ffffff.toInt(), true)
         }
     }
     fun backdropDarkPane(frame: Box, edgeMode: EdgeMode = EdgeMode.FADE) {
@@ -71,7 +76,7 @@ internal val WARM = 0xffffc894.toInt()
 internal enum class Icon {
     PLAY, BACK, NEXT, UP, SEARCH, ACCOUNT, HEART, CLOCK, SAVED, HOME, SLIDERS, LOCAL, HISTORY, ADD,
     EYE, SCREEN, STAR, CHECK, CLOSE, MORE, DELETE, RELOAD, KEYBOARD, EXIT, COMMENT, LIST, AIM, DEPTH, LAYERS, DOWN,
-    SPLIT, EXPAND, MINUS, PLUS
+    SPLIT, EXPAND, MINUS, PLUS, SUN, MOON
 }
 
 internal fun Surface2D.icon(kind: Icon, x: Int, y: Int, size: Int, color: Int) {
@@ -89,6 +94,13 @@ internal fun Surface2D.icon(kind: Icon, x: Int, y: Int, size: Int, color: Int) {
         if (solid) fill(b,width,color) else edge(b,width,color,weight)
     }
     when(kind) {
+        Icon.SUN -> {
+            circle(16,16,7)
+            line(16,2,16,5);line(16,27,16,30);line(2,16,5,16);line(27,16,30,16)
+            line(6,6,8,8);line(24,24,26,26);line(6,26,8,24);line(24,8,26,6)
+        }
+        Icon.MOON -> line(15,3,10,5,6,8,4,12,3,16,4,21,7,25,11,28,16,29,
+            21,28,25,25,28,21,29,17,25,19,21,19,17,17,14,14,13,10,13,7,15,3)
         Icon.DEPTH -> {
             edge(Box((x-13*factor).toInt(),(y-10*factor).toInt(),(26*factor).toInt(),(20*factor).toInt()),(4*factor).toInt(),color,weight)
             line(16,6,16,26)
