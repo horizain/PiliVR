@@ -218,7 +218,7 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
             hit("brand", Box(36, 24, 218, 58)) { ui.go(HOME) }
         }
         val track = Box(266, 22, 738, 62)
-        c.fill(track, 31, colors.panel)
+        c.fill(track, 31, if (night) colors.panel else 0xbadfe2e5.toInt())
         c.edge(track, 31, colors.stroke, 1.2f)
         val entries = listOf("推荐", "直播", "分区", "热门", "关注", "稍后看", "本地")
         val keys = listOf("tab:HOME", "tab:LIVE", "tab:PARTITION", "tab:POPULAR", "tab:FOLLOW", "tab:LATER", "local")
@@ -232,8 +232,11 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
                 "tab:LATER" -> p.route == LATER || p.route == CLOUD_LATER
                 else -> p.route == route
             }
-            if (selected) c.fill(b, 26, colors.action)
-            center(label, b.cx, b.cy + 8, 24, b.w - 8, if (selected) colors.onAction else sub, selected)
+            if (selected) {
+                c.fill(b.copy(y = b.y + 2), 26, 0x18242323)
+                c.fill(b, 26, if (night) colors.selected else -1)
+            }
+            center(label, b.cx, b.cy + 8, 24, b.w - 8, if (selected) (if (night) accent else inkStrong) else sub, selected)
             hit(key, b) { ui.go(route) }
         }
         button("search", Box(1018, 25, 116, 56), "搜索", Icon.SEARCH, p.route in listOf(SEARCH, RESULTS), size = 22) {
@@ -881,8 +884,6 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
 
     private fun sectionBanner(x: Int, icon: Icon, title: String) {
         val b = Box(x, 116, 712, 80)
-        c.gradient(b, 24, colors.featureStart, colors.featureEnd, true)
-        c.edge(b, 24, colors.stroke, 1.2f)
         c.icon(icon, x + 44, b.cy, 34, accent)
         line(title, x + 78, b.cy + 10, 28, 280, inkStrong, true)
     }
@@ -1214,11 +1215,11 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
             val w = (c.measure(ui.message, 25, true) + 92).toInt().coerceIn(360, 1356)
             val b = Box(768 - w / 2, full.h - 116, w, 72)
             c.fill(b, 36, nightPalette.control)
-            c.edge(b, 36, nightPalette.selectedStroke, 1.5f)
+            c.edge(b, 36, nightPalette.stroke, 1.5f)
             center(ui.message, 768, full.h - 70, 25, w - 26, nightPalette.ink, true)
         }
         hits.firstOrNull { it.key == p.focus && !it.key.startsWith("card:") }?.let {
-            c.edge(it.box, min(24, it.box.h / 2), accent, 3.2f)
+            c.edge(it.box.inset(-3), min(27, it.box.h / 2 + 3), accent, 3.2f)
         }
         if (!ui.resolving && p.dialog.isEmpty()) {
             c.edge(frame, 50, if (ui.shelf.edgeMode == EdgeMode.GLASS) colors.track else colors.stroke, 2f)

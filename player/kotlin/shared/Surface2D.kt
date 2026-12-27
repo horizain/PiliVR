@@ -32,16 +32,16 @@ interface Surface2D {
         if (nightMode) {
             // Limit light leaking through the panel in passthrough even at maximum fade.
             val alpha = (if (glass) 250 else 248 - (fade * 12).toInt()) shl 24
-            gradient(frame, 50, alpha or 0x101e2f, alpha or 0x0b1420)
-            glow(frame, 50, frame.x + 240, frame.y - 40, 860, 0x19347183)
+            gradient(frame, 50, alpha or 0x191c22, alpha or 0x101115)
+            glow(frame, 50, frame.x + 240, frame.y - 40, 860, 0x126c7887)
         } else {
             val alpha = (if (glass) 247 else 240 - (fade * 24).toInt()) shl 24
-            gradient(frame, 50, alpha or 0xf6f9fc, alpha or 0xe9f0f5)
+            gradient(frame, 50, alpha or 0xf7f6f2, alpha or 0xecece8)
             glow(frame, 50, frame.x + 240, frame.y - 40, 860, 0x55ffffff)
         }
         if (glass) {
             gradient(Box(frame.x + 48, frame.y + 1, frame.w - 96, 3), 2, 0x00ffffff,
-                if (nightMode) 0x45aed4e8 else 0xf2ffffff.toInt(), true)
+                if (nightMode) 0x45ffffff else 0xf2ffffff.toInt(), true)
         }
     }
     fun backdropDarkPane(frame: Box, edgeMode: EdgeMode = EdgeMode.FADE) {

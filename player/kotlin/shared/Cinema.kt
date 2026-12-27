@@ -470,9 +470,9 @@ private fun Surface2D.sidePane(edgeMode:EdgeMode,nightMode:Boolean) {
 
 private fun Surface2D.nightGlass(b:Box,rad:Int,strong:Boolean) {
     // Limit light from the underlying video to preserve text contrast on bright frames.
-    gradient(b,rad,if(strong)0xf3111e30.toInt() else 0xe0101c2c.toInt(),
-        if(strong)0xf609121f.toInt() else 0xe909111d.toInt())
-    edge(b,rad,if(strong)nightPalette.stroke else 0x264f7290,1.4f)
+    gradient(b,rad,if(strong)0xf3191c22.toInt() else 0xe0191c22.toInt(),
+        if(strong)0xf6101115.toInt() else 0xe9101115.toInt())
+    edge(b,rad,if(strong)nightPalette.stroke else 0x12ffffff,1.4f)
 }
 
 private fun Surface2D.nightSelection(b:Box,rad:Int) {
