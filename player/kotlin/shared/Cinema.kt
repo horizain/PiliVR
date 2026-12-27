@@ -17,7 +17,17 @@ data class NowPlaying @JvmOverloads constructor(val title:String, val elapsed:Lo
                       val audioOffsetMs:Int=0, val playbackRate:Float=1.0f, val danmakuEnabled:Boolean=true,
                       val danmakuArea:Float=0.50f, val isLive:Boolean=false, val passthroughMode:Boolean=false,
                       val ldiMode:Int=0, val contentPreset:Int=0, val hudMask:Boolean=false,
-                      val localDecoder:Boolean=false, val softwareDecoder:Boolean=false)
+                      val localDecoder:Boolean=false, val softwareDecoder:Boolean=false, val ecoMotion:Boolean=false,
+                      val playbackHz:Int=0) {
+    val motionIndex:Int get()=if(!interpolate)0 else if(ecoMotion)2 else 1
+    // Match the user's playback request, not the rate of a paused menu.
+    val displayIndex:Int get()=Cinema.displayPresets.indexOfFirst { it.matches(screen,playbackHz) }
+}
+
+data class DisplayPreset(val action:Int,val eye:Int,val hz:Int) {
+    val label="$eye · $hz Hz"
+    fun matches(width:Int,requestedHz:Int)=width==eye && requestedHz==hz
+}
 
 object Cinema {
     const val PLAY=5
@@ -67,7 +77,13 @@ object Cinema {
     }
     val levels=listOf("2D","轻微","标准","增强")
     val inspection=listOf("关闭","并排","画中画")
-    val interpLabels=listOf("关闭","开启")
+    val interpLabels=listOf("关闭","2 倍","省电 40 帧")
+    val interpActions=List(interpLabels.size){INTERPOLATE+it}
+    val displayPresets=listOf(DisplayPreset(175,1920,72),DisplayPreset(176,2400,90))
+    val displayActions=displayPresets.map { it.action }
+    val displayLabels=displayPresets.map { it.label }
+    @JvmStatic fun displayPreset(action:Int)=displayPresets.firstOrNull { it.action==action }
+    @JvmStatic fun displayPresetForEye(eye:Int)=displayPresets.firstOrNull { it.eye==eye }
     var depths=listOf(322,518,644)
         private set
     @JvmStatic fun configureDepths(stageA:Boolean) {
@@ -367,7 +383,7 @@ object Cinema {
 
         label("运动插帧",471)
         interpLabels.forEachIndexed { i,name ->
-            pill(Box(10+i*204,477,196,40),name,(if(state.interpolate)1 else 0)==i,INTERPOLATE+i)
+            pill(Box(10+i*137,477,126,40),name,state.motionIndex==i,INTERPOLATE+i,size=18)
         }
 
         label("画质增强 (灰度)",534)
@@ -375,27 +391,30 @@ object Cinema {
         pill(Box(147,540,126,40),"动漫优化",state.contentPreset!=0,CONTENT_PRESET)
         pill(Box(284,540,126,40),"HUD 隔离",state.hudMask,HUD_MASK)
 
-        label("字幕处理",597)
+        label("字幕",612)
         val capLabels=listOf("关闭","硬字幕","内封")
         capLabels.forEachIndexed { i,name ->
-            pill(Box(10+i*137,603,126,40),name,state.captions==i,CAPTIONS+i)
+            pill(Box(68+i*117,586,108,40),name,state.captions==i,CAPTIONS+i)
         }
 
-        label("音画偏移",660)
-        pill(Box(10,666,116,40),"−10ms",false,AUDIO_OFFSET_LESS,size=18)
-        val offText="${state.audioOffsetMs} ms"
-        c.text(offText,210f-c.measure(offText,20,true)*.5f,693f,20,white,true)
-        pill(Box(294,666,116,40),"+10ms",false,AUDIO_OFFSET_MORE,size=18)
+        pill(Box(10,631,108,40),"−10ms",false,AUDIO_OFFSET_LESS,size=18)
+        val offText="音画偏移 ${state.audioOffsetMs} ms"
+        c.text(offText,210f-c.measure(offText,18,true)*.5f,657f,18,white,true)
+        pill(Box(302,631,108,40),"+10ms",false,AUDIO_OFFSET_MORE,size=18)
+        label("显示档位",702)
+        displayPresets.forEachIndexed { i,p ->
+            pill(Box(102+i*158,676,150,40),p.label,state.displayIndex==i,p.action,size=18)
+        }
+        pill(Box(14,721,392,40),"分辨率与刷新率   ·   ${state.screen} / ${state.hz} Hz",false,SCREEN)
+        pill(Box(14,766,392,40),"瞳距与立体舒适度标定",false,CALIBRATE)
 
-        pill(Box(14, 722, 392, 50), "瞳距与立体舒适度标定", false, CALIBRATE, size = 20)
-
-        c.fill(Box(146,794,128,6),3,0x45ffffff)
+        c.fill(Box(146,810,128,6),3,0x45ffffff)
         return out.toIntArray()
     }
     /** Directional navigation moves focus only. A/X activates the focused action. */
     @JvmStatic fun navigate(open:Boolean,current:Int,key:Int,strength:Int):Int {
         val rows=if(open)listOf(listOf(OPTIONS,HIDE),List(4){STRENGTH+it},depths,
-            List(3){INSPECT+it},listOf(INTERPOLATE,INTERPOLATE+1),List(3){CAPTIONS+it},listOf(SCREEN,CALIBRATE))
+            List(3){INSPECT+it},interpActions,List(3){CAPTIONS+it},displayActions,listOf(SCREEN,CALIBRATE))
             else listOf(listOf(MENU,REWIND,PLAY,FORWARD,FLAT,MAP,OPTIONS))
         val i=rows.indexOfFirst {current in it}
         if(i<0)return if(open) STRENGTH+strength.coerceIn(0,3) else PLAY
@@ -409,8 +428,8 @@ object Cinema {
         if(!theater)return navigate(open,current,key,strength)
         val rows=if(open)listOf(listOf(OPTIONS),List(4){STRENGTH+it},depths,
             List(5){STEREO_FORMAT_BASE+it},List(5){PLAYBACK_RATE_BASE+it},List(4){DANMAKU_AREA_BASE+it},
-            List(3){INSPECT+it},listOf(INTERPOLATE,INTERPOLATE+1),listOf(LDI_MODE,CONTENT_PRESET,HUD_MASK),List(3){CAPTIONS+it},
-            listOf(AUDIO_OFFSET_LESS,AUDIO_OFFSET_MORE),listOf(CALIBRATE))
+            List(3){INSPECT+it},interpActions,listOf(LDI_MODE,CONTENT_PRESET,HUD_MASK),List(3){CAPTIONS+it},
+            listOf(AUDIO_OFFSET_LESS,AUDIO_OFFSET_MORE),displayActions,listOf(SCREEN),listOf(CALIBRATE))
             else listOf(listOf(DOCK_HOME,DOCK_TOGGLE_LIST,DOCK_EDGE_GLASS,DOCK_EDGE_FADE,
                 DOCK_PASSTHROUGH,DOCK_LOCAL,FLAT,if(localDecoder)DOCK_DECODER else DOCK_DANMAKU,MAP,OPTIONS,DOCK_FOCUS,PLAY))
         val i=rows.indexOfFirst {current in it}
@@ -540,24 +559,25 @@ private class PlayPanel(val c:Surface2D,val s:NowPlaying) {
     private fun settings(){
         val card=Box(221,25,1094,590)
         c.smoke(card,52,true)
-        pict(Cinema.OPTIONS,Icon.BACK,306,104,38,white,74)
-        c.text("播放设置",361f,118f,41,white,true)
-        c.text("单眼 ${s.screen}    ·    ${s.hz} Hz",857f,113f,25,label,false)
-        pict(Cinema.HIDE,Icon.CLOSE,1230,104,36,label,74)
-        for(yy in listOf(148,220,292,364,436,508))c.fill(Box(284,yy,968,1),0,0x22e7edf2)
-        row(184,"立体强度",Icon.EYE,Cinema.levels,s.strength,List(4){Cinema.STRENGTH+it})
-        row(256,"估深分辨率",Icon.LAYERS,Cinema.depths.map{"$it×${Cinema.depthHeight(it)}"},Cinema.depths.indexOf(s.depth),Cinema.depths)
-        row(328,"深度图",Icon.DEPTH,Cinema.inspection,s.inspection,List(3){Cinema.INSPECT+it})
-        row(400,"运动插帧",Icon.LAYERS,Cinema.interpLabels,if(s.interpolate)1 else 0,listOf(Cinema.INTERPOLATE,Cinema.INTERPOLATE+1))
-        row(472,"字幕处理",Icon.LAYERS,
+        pict(Cinema.OPTIONS,Icon.BACK,306,88,38,white,74)
+        c.text("播放设置",361f,102f,41,white,true)
+        c.text("单眼 ${s.screen}    ·    ${s.hz} Hz",857f,97f,25,label,false)
+        pict(Cinema.HIDE,Icon.CLOSE,1230,88,36,label,74)
+        for(yy in 130..514 step 64)c.fill(Box(284,yy,968,1),0,0x22e7edf2)
+        row(162,"立体强度",Icon.EYE,Cinema.levels,s.strength,List(4){Cinema.STRENGTH+it})
+        row(226,"估深分辨率",Icon.LAYERS,Cinema.depths.map{"$it×${Cinema.depthHeight(it)}"},Cinema.depths.indexOf(s.depth),Cinema.depths)
+        row(290,"深度图",Icon.DEPTH,Cinema.inspection,s.inspection,List(3){Cinema.INSPECT+it})
+        row(354,"运动插帧",Icon.LAYERS,Cinema.interpLabels,s.motionIndex,Cinema.interpActions)
+        row(418,"字幕处理",Icon.LAYERS,
             listOf("关闭",if(s.interpolate)"需关插帧" else "硬字幕保护","内封首轨"),
             s.captions,List(3){Cinema.CAPTIONS+it})
+        row(482,"显示档位",Icon.SCREEN,Cinema.displayLabels,s.displayIndex,Cinema.displayActions)
         for(i in 0..1){
             val b=Box(278+i*504,519,475,76)
             c.veil(b.inset(3))
             val icon=if(i==0)Icon.SCREEN else Icon.AIM
             c.icon(icon,b.x+37,b.cy,34,label)
-            c.text(if(i==0)"银幕与距离" else "瞳距与标定",b.x+76f,b.cy+10f,28,white,true)
+            c.text(if(i==0)"分辨率与刷新率" else "瞳距与标定",b.x+76f,b.cy+10f,28,white,true)
             c.icon(Icon.NEXT,b.r-34,b.cy,26,SUB)
             hit(if(i==0)Cinema.SCREEN else Cinema.CALIBRATE,b)
         }

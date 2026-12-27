@@ -333,10 +333,18 @@ int main(int argc,char** argv){
         vector<Target> boxes;
         Target b{};
         while(ss>>b.id>>b.left>>b.top>>b.right>>b.bottom)boxes.push_back(b);
-        assert(boxes.size()==(kind==BAR?8:19)); // 3 legacy depth tiers + 3 subtitle targets
+        assert(boxes.size()==(kind==BAR?8:22)); // Includes separate motion and display rows.
+        if(kind==TOOLS)for(int id:{160,161,162,175,176})
+            assert(std::count_if(boxes.begin(),boxes.end(),[&](const Target& t){return t.id==id;})==1);
         simulate(kind,boxes);
     }
-    for(int kind:{BAR,LIST,CALIBRATION,DISPLAY,TOOLS}){
+    // Screen editor in Hud.screen, including the playback refresh row.
+    simulate(DISPLAY,{{1920,306,134,672,210},{2400,691,134,1057,210},{2880,1076,134,1442,210},
+                      {111,306,258,416,328},{116,441,260,1157,326},{112,1180,258,1290,328},
+                      {113,306,342,416,412},{117,441,344,1157,410},{114,1180,342,1290,412},
+                      {182,306,426,672,494},{183,691,426,1057,494},{184,1076,426,1442,494},
+                      {107,94,525,279,599},{115,986,525,1180,599},{106,1194,525,1444,599}});
+    for(int kind:{BAR,LIST,CALIBRATION,TOOLS}){
         simulate(kind,{{1,40,10,1496,90},{2,76,469,248,545},{3,1292,469,1456,545},
                        {4,70,352,1466,411},{5,1060,535+15,1440,626}});
     }

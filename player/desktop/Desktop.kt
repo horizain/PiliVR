@@ -43,10 +43,14 @@ open class DeskHost(api: Catalogue, val memory:Memory=Memory()): PortalHost {
     override fun act(action: Action,value: Int) {
         this.action=action
         when(action){
+            Action.DISPLAY_PRESET -> Cinema.displayPreset(value)?.let {
+                option=option.copy(eye=it.eye,playbackHz=it.hz)
+            }
             Action.QUALITY -> option=option.copy(depth=value,level=option.level.coerceAtLeast(1))
             Action.LEVEL -> option=option.copy(level=value)
             Action.SPACE_DEPTH -> option=option.copy(spaceDepth=value)
-            Action.INTERPOLATE -> option=option.copy(interpolate=!option.interpolate)
+            Action.INTERPOLATE -> option=option.copy(interpolate=!option.interpolate||!option.ecoMotion,
+                ecoMotion=option.interpolate&&!option.ecoMotion)
             Action.CURVED_SCREEN -> option=option.copy(curvedScreen=value!=0)
             Action.HEAD_PARALLAX -> option=option.copy(headParallax=value!=0)
             Action.DECOUPLED_DEPTH -> option=option.copy(decoupledDepth=value!=0)

@@ -1,6 +1,7 @@
 // Host test. Real video-side submission and result selection, synthetic
 // source clock and inference delay. No claim about decoder or GL throughput.
 #include "async_depth.h"
+#include "eco_cadence.h"
 #include "disparity.h"
 #include <cassert>
 #include <cstdio>
@@ -105,6 +106,35 @@ static void pairedCuts(bool motion){
     std::puts("[PASS] paired RGB and depth through cuts, final drain and stale-result rejection");
 }
 
+static void economy(){
+    Stream stream([]{return SlowDepth{1};});
+    EcoCadence cadence;
+    std::vector<uint8_t> rgba(32*16*4,0);
+    bool submitted=false;
+    int64_t lastRequest=-1;
+    for(int i=0;i<30;++i){
+        const int64_t pts=i*33333333LL;
+        const bool cut=i==10; // normally a skipped inference
+        const bool request=cadence.infer(pts,25000000,cut);
+        std::fill(rgba.begin(),rgba.end(),uint8_t(i));
+        const float weight=stream.sample(rgba,32,16,pts,Clock::now(),false,false,false,false,
+                                          pts-33333333,cut,true,request?DepthRequest::Infer:DepthRequest::Reproject);
+        if(i){
+            assert(weight==1.f&&stream.anchorFresh==submitted);
+            assert(stream.anchor.pts==lastRequest);
+            if(cut)assert(request&&!stream.depthQueue.current(stream.anchor.generation));
+            if(i==11)assert(stream.anchor.raw[0]==10);
+        }
+        submitted=request;
+        if(!request)continue;
+        lastRequest=pts;
+        const auto deadline=Clock::now()+2s;
+        while(!stream.depthQueue.available()){assert(Clock::now()<deadline);std::this_thread::yield();}
+    }
+    assert(stream.stats.submitted==20&&stream.stats.reused>=8&&!stream.stats.dropped);
+    std::puts("[PASS] consume skipped-depth inputs without crossing a scene boundary");
+}
+
 static void policy(){
     DepthFrame a;
     a.ok=true; a.w=518; a.h=294; a.pts=1000000000LL; a.capturedNs=0;
@@ -192,7 +222,7 @@ static void replay(){
 
 int main(int argc,char** argv){
     if(argc==2 && std::string(argv[1])=="--demo"){replay();return 0;}
-    policy(); pairedCuts(false); pairedCuts(true); stress();
+    policy(); pairedCuts(false); pairedCuts(true); economy(); stress();
     if(argc==1){
         simulate(25,40,true,false);
         simulate(30,40,true,false);

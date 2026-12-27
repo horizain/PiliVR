@@ -59,6 +59,15 @@ int main(){
     expectNear(Refresh::selectTargetRate(30.f,true,false,{72.f,120.f}),120.f,"30 highest >=72 fallback");
     expectNear(Refresh::selectTargetRate(60.f,false,false,{72.f,75.f,120.f}),120.f,"browse without 90 picks max");
     expectNear(Refresh::selectTargetRate(40.f,true,false,{72.f,90.f,120.f}),120.f,"40fps exact 3x");
+    expectNear(Refresh::selectTargetRate(40.f,true,false,pico),90.f,"40 fps without single-tick holds");
+    expectNear(Refresh::selectTargetRate(39.96f,true,false,{72.f,80.f,90.f,120.f}),80.f,"economy exact 2x");
+    expectNear(Refresh::selectTargetRate(40.f,true,false,{72.f}),72.f,"economy respects reported modes");
+    expectNear(Refresh::selectTargetRate(40.f,true,false,pico,72),72.f,"manual economy playback at 72");
+    expectNear(Refresh::selectTargetRate(30.f,true,true,pico,72),72.f,"manual 2x playback at 72");
+    expectNear(Refresh::selectTargetRate(24.f,true,false,pico,90),90.f,"manual film playback at 90");
+    expectNear(Refresh::selectTargetRate(40.f,true,false,{90.f},72),90.f,"unsupported preference");
+    expectNear(Refresh::selectTargetRate(30.f,false,true,pico,72),90.f,"auto in menus");
+    expectNear(Refresh::selectTargetRate(40.f,true,false,pico,60),90.f,"unsupported rate setting");
     expectNear(Refresh::selectTargetRate(32.f,true,false,{72.f,90.f,120.f}),90.f,"32fps lowest cadence error");
 
     // Debounce / hysteresis state machine driven with synthetic timestamps.
@@ -104,6 +113,20 @@ int main(){
     r.preferred=0;r.candidate=0;
     expectTrue(r.updateTarget(24.f,true,false,t1+std::chrono::milliseconds(8000)),"post-resume immediate selection");
     expectNear(r.preferred,72.f,"post-resume preferred 72");
+
+    Refresh manual;
+    manual.supported=pico;
+    expectTrue(manual.updateTarget(30.f,true,true,t0,72),"manual 2x at startup");
+    expectNear(manual.preferred,72.f,"honor measured playback mode");
+    expectTrue(!manual.updateTarget(30.f,false,true,t0+std::chrono::seconds(1),72),"debounce pause");
+    expectTrue(!manual.updateTarget(40.f,true,false,t0+std::chrono::seconds(2),72),"cancel brief pause");
+    expectNear(manual.preferred,72.f,"keep mode across 2x to economy");
+    expectTrue(!manual.updateTarget(40.f,false,false,t0+std::chrono::seconds(3),72),"enter browser");
+    expectTrue(manual.updateTarget(40.f,false,false,t0+std::chrono::seconds(5),72),"restore UI rate");
+    expectNear(manual.preferred,90.f,"manual playback cannot override UI");
+    expectTrue(!manual.updateTarget(40.f,true,false,t0+std::chrono::seconds(7),72),"debounce resume");
+    expectTrue(manual.updateTarget(40.f,true,false,t0+std::chrono::seconds(9),72),"restore explicit rate");
+    expectNear(manual.preferred,72.f,"resume at 72 Hz");
 
     std::printf("RefreshRateTest OK (%d checks)\n",checks);
     return 0;

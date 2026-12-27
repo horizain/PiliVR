@@ -7,8 +7,14 @@ public final class ScreenSettingsTest {
     }
     public static void main(String[] args){
         ScreenSettings screen=new ScreenSettings();
-        check(screen.eye==2400&&screen.width==52&&screen.distance==31&&screen.angle()==80,"defaults");
+        check(screen.eye==2400&&screen.width==52&&screen.distance==31&&screen.angle()==80&&screen.playbackHz==0,"defaults");
         ScreenSettings before=screen.copy();
+        screen.adjust(3,1);
+        check(screen.playbackHz==72&&screen.copy().playbackHz==72&&before.playbackHz==0,"preview 72 Hz");
+        screen.adjust(3,2);
+        check(screen.playbackHz==90&&screen.eye==2400,"90 Hz independent of resolution");
+        screen.adjust(3,-2);
+        check(screen.playbackHz==0,"restore auto rate");
         for(int e:ScreenSettings.EYES){
             int idx=(e-1920)/480;
             screen.reset();
@@ -41,12 +47,12 @@ public final class ScreenSettingsTest {
             check(prev==high,"full track range");
         }
         check(before.eye==2400&&before.width==52&&before.distance==31,"edit did not mutate saved screen");
-        ScreenSettings restored=new ScreenSettings(2880,60,37);
-        check(restored.eye==2880&&restored.width==60&&restored.distance==37,"restore");
-        ScreenSettings invalid=new ScreenSettings(2560,100,-1);
-        check(invalid.eye==2400&&invalid.width==72&&invalid.distance==22,"invalid preferences");
+        ScreenSettings restored=new ScreenSettings(2880,60,37,72);
+        check(restored.eye==2880&&restored.width==60&&restored.distance==37&&restored.playbackHz==72,"restore");
+        ScreenSettings invalid=new ScreenSettings(2560,100,-1,60);
+        check(invalid.eye==2400&&invalid.width==72&&invalid.distance==22&&invalid.playbackHz==0,"invalid preferences");
         restored.reset();
-        check(restored.eye==2400&&restored.width==52&&restored.distance==31,"reset");
+        check(restored.eye==2400&&restored.width==52&&restored.distance==31&&restored.playbackHz==0,"reset");
         System.out.println("Screen geometry, controls and restore checks passed.");
     }
 }

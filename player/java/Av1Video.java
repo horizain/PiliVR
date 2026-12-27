@@ -28,7 +28,7 @@ final class Av1Video implements Runnable {
     private final Surface surface;
     private final Listener listener;
     private final int stream;
-    private final boolean motionRequested;
+    private final boolean allowOrderedSurface;
     private final Thread worker;
     private final Av1Clock clock=new Av1Clock();
     private volatile boolean closed;
@@ -44,13 +44,13 @@ final class Av1Video implements Runnable {
     String name;
     volatile long rendered,dropped;
 
-    Av1Video(Source source,Handler ui,Surface surface,int stream,long startMs,Listener listener,boolean motionRequested){
+    Av1Video(Source source,Handler ui,Surface surface,int stream,long startMs,Listener listener,boolean allowOrderedSurface){
         this.source=source;
         this.ui=ui;
         this.surface=surface;
         this.stream=stream;
         this.listener=listener;
-        this.motionRequested=motionRequested;
+        this.allowOrderedSurface=allowOrderedSurface;
         worker=new Thread(this,"PiliAV1");
         seek(startMs);
     }
@@ -116,7 +116,7 @@ final class Av1Video implements Runnable {
             readFormat(format);
             // This is a non-View SurfaceTexture. Keep each frame available for
             // its adjacent pair, even while the first stereo frames are drawn.
-            orderedSurface=motionRequested&&fps>=23f&&fps<=30.1f;
+            orderedSurface=allowOrderedSurface&&fps>=23f&&fps<=30.1f;
             if(orderedSurface)format.setInteger(MediaFormat.KEY_ALLOW_FRAME_DROP,0);
             input.selectTrack(video);
             stage="configure";

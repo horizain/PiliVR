@@ -57,11 +57,29 @@ class VideoTiming(unittest.TestCase):
     def test_status_motion_counts_only(self):
         fields=("MOTION stream=3 src=90 mid=88 predicted=1 pairs=89 cuts=1 unpaired=0 "
                 "omitted=0 maxReady=3 maxGapMs=27.78 windowMs=3000.00 "
-                "oneTick=125 twoTicks=52 threePlus=2 withXrGap=1")
+                "oneTick=125 twoTicks=52 threePlus=2 withXrGap=1 fourPlus=1 repeatedSpan=3")
         log="12-26 12:00:02.000 I/PiliXR(  123): "+fields+" file=private.mp4 src=private"
         with patch.object(collect,"adb",side_effect=["123",log]),patch("builtins.print") as out:
             collect.status()
         out.assert_called_once_with("12:00:02.000 "+fields)
+
+    def test_status_eco_cadence(self):
+        fields="ECO requested=1 active=1 periodNs=25000000"
+        log="12-26 12:00:02.000 I/PiliXR(  123): "+fields+" file=private.mp4"
+        with patch.object(collect,"adb",side_effect=["123",log]),patch("builtins.print") as out:
+            collect.status()
+        out.assert_called_once_with("12:00:02.000 "+fields)
+
+    def test_status_display_shortcut(self):
+        prefix="12-26 12:00:02.000 I/PiliPlayer(  123): DISPLAY "
+        for preset in ("1920 playbackHz=72 saved=false","2400 playbackHz=90 saved=true"):
+            log=prefix+"preset="+preset+"\n"+prefix+"preset="+preset+" path=private.mp4"
+            with patch.object(collect,"adb",side_effect=["123",log]),patch("builtins.print") as out:
+                collect.status()
+            out.assert_called_once_with("12:00:02.000 DISPLAY preset="+preset)
+            with patch.object(collect,"adb",side_effect=["123",log+"\n"+prefix+"saved eye=2880"]),patch("builtins.print") as out:
+                collect.status()
+            out.assert_not_called()
 
     def test_status_depth_alignment(self):
         fields="VIDEO stream=1 pts=1000000000 inputPts=1033333000 leadUs=33333 exact=90 warped=0 flat=0"

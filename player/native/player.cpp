@@ -100,10 +100,11 @@ JNI_FN(boot)(JNIEnv* env,jobject activity,jobject assets,jstring path,jint eye,j
         current.reset();
     }
 }
-JNI_FN(screen)(JNIEnv* env,jobject self,jint eye,jint width,jint distance){
+JNI_FN(screen)(JNIEnv* env,jobject self,jint eye,jint width,jint distance,jint playbackHz){
     if(auto app=get(env,self)){
         std::lock_guard lock(app->uiMutex);
         app->screen=screenSpec(eye,width,distance);
+        app->playbackHz=playbackHz;
     }
 }
 JNI_FN(shutdown)(JNIEnv* env,jobject self){
@@ -128,8 +129,9 @@ JNI_FN(frameCounters)(JNIEnv* env,jobject self,jlongArray out){
     if(auto app=get(env,self);app && out && env->GetArrayLength(out)>=4){
         const jlong values[]={jlong(app->signaled.load()),jlong(app->latchedFrames.load()),
                               jlong(app->produced.load()),jlong(app->presentedFrames.load()),
-                              jlong(app->motionLeadUs.load())};
-        env->SetLongArrayRegion(out,0,env->GetArrayLength(out)>=5?5:4,values);
+                              jlong(app->motionLeadUs.load()),jlong(app->acceptedDepthFrames.load()),
+                              jlong(app->ecoActive.load())};
+        env->SetLongArrayRegion(out,0,std::min<jsize>(env->GetArrayLength(out),std::size(values)),values);
     }
 }
 JNI_FN(subtitles)(JNIEnv* env,jobject self,jint mode){
@@ -204,11 +206,12 @@ JNI_FN(config)(JNIEnv* env,jobject self,jint mode,jint strength,jint baseline,ji
         app->refresh();
     }
 }
-JNI_FN(interpolation)(JNIEnv* env,jobject self,jboolean enabled){
+JNI_FN(interpolation)(JNIEnv* env,jobject self,jboolean enabled,jboolean eco){
     if(auto app=get(env,self)){
+        app->ecoMotion=enabled&&eco;
         app->interpolate=enabled;
         app->refresh();
-        LOGI("INTERPOLATE requested=%d",enabled?1:0);
+        LOGI("INTERPOLATE requested=%d eco=%d",enabled?1:0,enabled&&eco?1:0);
         LOGI("INTERPOLATE active=%d requested=%d capability=%d",
              (enabled&&app->interpolationAvailable)?1:0,enabled?1:0,
              app->interpolationAvailable?1:0);

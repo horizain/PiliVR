@@ -457,7 +457,7 @@ void testHighResEdges(const std::string& jbuFs) {
 }
 
 std::vector<uint8_t> renderMid(GLuint prog, int eyeW, int eyeH, GLuint A, GLuint B,
-                               GLuint DA, GLuint DB, GLuint F, GLuint R, float offset, bool cached=false, GLuint prediction=0, GLuint guided=0);
+                               GLuint DA, GLuint DB, GLuint F, GLuint R, float offset, bool cached=false, GLuint prediction=0, GLuint guided=0, float phase=.5f);
 
 void testRealisticDiagonalStress(const std::string& jbuFs, const std::string& midFs) {
     constexpr int kMovieW = 1920, kMovieH = 1080;
@@ -876,7 +876,7 @@ void testFlatNoiseStripes(const std::string& jbuFs) {
 }
 
 std::vector<uint8_t> renderMid(GLuint prog, int eyeW, int eyeH, GLuint A, GLuint B,
-                               GLuint DA, GLuint DB, GLuint F, GLuint R, float offset, bool cached, GLuint prediction, GLuint guided) {
+                               GLuint DA, GLuint DB, GLuint F, GLuint R, float offset, bool cached, GLuint prediction, GLuint guided, float phase) {
     const int outW = eyeW * 2, outH = eyeH;
     Target target(outW, outH);
     glBindFramebuffer(GL_FRAMEBUFFER, target.fbo);
@@ -891,6 +891,7 @@ std::vector<uint8_t> renderMid(GLuint prog, int eyeW, int eyeH, GLuint A, GLuint
         glUniform1i(glGetUniformLocation(prog, names[k]), k);
     }
     glUniform1i(glGetUniformLocation(prog, "mid"), 1);
+    glUniform1f(glGetUniformLocation(prog, "phaseBias"), 1.f-2.f*phase);
     glUniform1f(glGetUniformLocation(prog, "offset"), offset);
     glUniform1f(glGetUniformLocation(prog, "convBase"), 0.f);
     glUniform2f(glGetUniformLocation(prog, "invMovieSize"), 1.f / 1920.f, 1.f / 1080.f);
@@ -912,6 +913,7 @@ std::vector<uint8_t> renderMid(GLuint prog, int eyeW, int eyeH, GLuint A, GLuint
         glViewport(0, 0, 960, 536);
         if(prediction){
             glUseProgram(prediction);
+            glUniform1f(glGetUniformLocation(prediction,"phaseBias"),1.f-2.f*phase);
             glUniform1i(glGetUniformLocation(prediction,"DA"),2);
             glUniform1i(glGetUniformLocation(prediction,"F"),4);
             glUniform1i(glGetUniformLocation(prediction,"R"),5);
@@ -923,6 +925,7 @@ std::vector<uint8_t> renderMid(GLuint prog, int eyeW, int eyeH, GLuint A, GLuint
         if(guided){
             prog=guided;
             glUseProgram(prog);
+            glUniform1f(glGetUniformLocation(prog,"phaseBias"),1.f-2.f*phase);
             for(int k=0;k<4;++k)glUniform1i(glGetUniformLocation(prog,names[k]),k);
             glUniform1i(glGetUniformLocation(prog,"guide"),6);
             glUniform1f(glGetUniformLocation(prog,"offset"),offset);
@@ -967,8 +970,9 @@ void testShotBoundary(const std::string& midFs,const std::string& predictionFs) 
     const GLuint r=createTexture2D(fw,fh,GL_RGBA16F,GL_RGBA,GL_FLOAT,flow.data());
     const GLuint prog=buildProgram(midFs);
     const GLuint prediction=buildProgram(predictionFs);
-    for(bool consistent:{false,true}){
-        const auto out=renderMid(prog,w,h,a,b,depth,depth,f,consistent?r:f,.02f,true,prediction);
+    const auto guided=guidedProgram(midFs);
+    for(float phase:{.25f,.5f,.75f})for(bool consistent:{false,true}){
+        const auto out=renderMid(prog,w,h,a,b,depth,depth,f,consistent?r:f,.02f,true,prediction,guided,phase);
         for(int eye=0;eye<2;++eye){
             double sum=0,weighted=0;
             for(int x=0;x<w;++x){
@@ -976,16 +980,36 @@ void testShotBoundary(const std::string& midFs,const std::string& predictionFs) 
                 require(out[i+1]<=1,"next shot leaked into the predicted frame");
                 if(out[i]>128){++sum;weighted+=x;}
             }
-            const double expected=461.5+(consistent?4.:0.);
+            const double expected=461.5+(consistent?8.*phase:0.);
             require(sum==64&&std::abs(weighted/sum-expected)<.1,
-                    "half-step prediction or inconsistent-flow rejection failed");
+                    "variable-step prediction or inconsistent-flow rejection failed");
         }
     }
+    // A is translated by eight pixels. A constant green channel added in B
+    // independently checks the temporal color weight, including fallback GL.
+    for(int i=0;i<w*h;++i){
+        nextShot[4*i]=(i%w>=438&&i%w<502)?255:0;
+        nextShot[4*i+1]=200;
+    }
+    GLuint shifted=createTexture2D(w,h,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,nextShot.data());
+    for(float phase:{.25f,.5f,.75f})for(int variant=0;variant<3;++variant){
+        auto out=renderMid(prog,w,h,a,shifted,depth,depth,f,r,.02f,variant!=0,0,variant==2?guided:0,phase);
+        for(int eye=0;eye<2;++eye){
+            const int row=((h/2)*2*w+eye*w)*4;
+            for(int x=400;x<530;++x){
+                const int expected=x>=430+8*phase&&x<494+8*phase?255:0;
+                require(std::abs(int(out[row+x*4])-expected)<=2,"wrong interpolated edge position");
+                require(std::abs(out[row+x*4+1]-200*phase)<=2,"incorrect frame weight");
+            }
+        }
+    }
+    glDeleteTextures(1,&shifted);
+    glDeleteProgram(guided);
     const GLuint textures[]={a,b,depth,f,r};
     glDeleteTextures(5,textures);
     glDeleteProgram(prediction);
     glDeleteProgram(prog);
-    std::puts("PASS shot boundary: both eyes, half-step motion, no cross-shot blend, flow rejection");
+    std::puts("PASS both eyes, fractional motion/weights, no cross-shot blend, flow rejection");
 }
 
 void testIntermediateJbuParity(const std::string& midFs, const std::string& stereoFs) {

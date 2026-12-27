@@ -59,9 +59,10 @@ final class Av1Clock {
         long delta=ptsUs-releasedPtsUs;
         if(releasedPtsUs<0||delta<29_000||delta>46_000||speed!=1f||audioWait<-100_000)
             return audioWait;
-        // Only lead an ordered Surface while native holds a frame for its own
-        // depth. Keep the actual audio deadline for the late-frame decision.
-        long paced=audioWait-Math.max(0L,Math.min(delta,leadUs));
+        // The ordered video worker can hold one input for matching depth
+        // and the XR thread can reserve up to 20 ms for the stereo copy.
+        // The late-frame decision above always uses the real audio deadline.
+        long paced=audioWait-Math.max(0L,Math.min(delta+20_000L,leadUs));
         return Math.max(Math.max(-100_000L,paced),releasedAtUs+delta*9/10-nowUs);
     }
 }

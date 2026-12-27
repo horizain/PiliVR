@@ -198,6 +198,8 @@ struct DepthTimeline {
     }
 };
 
+enum class DepthRequest { Infer, Reproject };
+
 // Only the mailbox is shared. Timeline, anchor and counters belong to
 // the video thread. This is also the entry point for the host simulator.
 template<class Packet>
@@ -228,7 +230,8 @@ struct DepthStream {
     // model switch. Only CPU-owned snapshots cross the thread boundary.
     float sample(const std::vector<uint8_t>& rgba,int w,int h,int64_t pts,Clock::time_point started,
                  bool paused,bool throttle,bool inspect,bool redraw=false,
-                 int64_t renderPts=0,bool cutBeforeSubmit=false,bool motion=false){
+                 int64_t renderPts=0,bool cutBeforeSubmit=false,bool motion=false,
+                 DepthRequest request=DepthRequest::Infer){
         const auto ns=[](Clock::time_point t){
             return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
         };
@@ -241,7 +244,7 @@ struct DepthStream {
         // A buffered frame still belongs to the preceding shot. Consume its
         // completed depth before resetting the worker for this new input.
         if(cutBeforeSubmit) depthQueue.invalidate();
-        if(!redraw && timeline.due(pts,throttle,paused)){
+        if(request!=DepthRequest::Reproject && !redraw && timeline.due(pts,throttle,paused)){
             const auto result=depthQueue.submit([&](Packet& job){
                 job.sequence=++timeline.sequence;
                 job.w=w; job.h=h;

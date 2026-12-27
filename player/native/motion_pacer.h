@@ -18,7 +18,7 @@ inline int64_t sourcePassOffsetNs(int64_t delta,bool live,bool inspect){
     return !live&&!inspect&&delta>=29000000&&delta<=46000000?delta/2:0;
 }
 
-enum class MovieFrame : uint8_t { Direct, Source, Midpoint, Cut, Unpaired, Predicted };
+enum class MovieFrame : uint8_t { Direct, Source, Midpoint, Cut, Unpaired, Predicted, GridSource };
 
 // Image cuts and depth-history resets are independent. When only the depth
 // disappears, both adjacent RGBs are still usable. A real cut (or a reset
@@ -41,9 +41,9 @@ inline MotionStep motionStep(bool adjacent,bool reset,bool boundary,bool inspect
 // burst. Keep the fractional phase of the output clock across missed XR ticks.
 // The next deadline advances only when a distinct image is selected.
 class MotionPacer {
-    int64_t due=0,period=0,lastTick=0,fullSince=0;
+    int64_t due=0,period=0,lastTick=0,lastSelection=0,fullSince=0;
 public:
-    void reset(){due=period=lastTick=fullSince=0;}
+    void reset(){due=period=lastTick=lastSelection=fullSince=0;}
     void selected(MovieFrame kind){
         if(kind==MovieFrame::Unpaired||kind==MovieFrame::Cut)reset();
     }
@@ -51,15 +51,26 @@ public:
     // 'last' is the last image selected from this stream and seek generation.
     // Time and periods are all in nanoseconds, in the predicted display clock.
     uint64_t select(uint64_t last,uint64_t newest,int64_t when,
-                    int64_t framePeriod,int64_t displayPeriod,uint64_t capacity){
-        if(newest<=last){fullSince=0;return last;}
+                    int64_t framePeriod,int64_t displayPeriod,uint64_t capacity,
+                    bool buffered=false){
+        const int64_t tick=std::max<int64_t>(0,std::min(displayPeriod,framePeriod));
+        const int64_t halfTick=tick/2;
+        const bool reserve=buffered&&capacity>=6&&tick>0;
+        if(newest<=last){
+            fullSince=0;
+            // After decoder starvation do not repay an imaginary backlog by
+            // bunching both parts of the next pair onto adjacent XR ticks.
+            if(reserve&&due&&when+halfTick>=due)due=when+halfTick+tick;
+            return last;
+        }
         if(framePeriod<=0){reset();return last+1;}
         const uint64_t ready=newest-last;
-        const int64_t halfTick=std::clamp<int64_t>(displayPeriod,0,framePeriod)/2;
         if(!due||when<lastTick||std::abs(framePeriod-period)>period/10){
-            // Align to the arrival of the first pair. A midpoint can only be
-            // ready once the next source has arrived.
-            due=when+halfTick;
+            // Stage up to two display ticks once on ordered VOD. This keeps
+            // the eye copy clear of an unfinished render after a warm resume.
+            // No per-frame delay and no additional latency for live streams.
+            due=when+halfTick+(reserve&&last?std::min(2*tick,framePeriod+halfTick):0);
+            lastSelection=0;
             fullSince=0;
         }
         period=framePeriod;
@@ -71,6 +82,7 @@ public:
             else if(when-fullSince>=2*period){
                 fullSince=0;
                 due=when+period;
+                lastSelection=when;
                 return last+1+2*((ready-2)/2);
             }
         }else if(capacity<=3||ready<capacity-2){
@@ -80,6 +92,12 @@ public:
         // up. Do not skip the midpoint or charge a full period for being late.
         constexpr int64_t roundingNs=2000; // Microsecond-quantized decoder PTS.
         if(ready<=2&&when+halfTick+roundingNs<due)return last;
+        // 40 on 90 Hz has room for a two-tick minimum. A third queued
+        // image from a slightly early decoder burst can wait one tick.
+        // Never impose that floor on 40/72, 60/90 or a congested ring.
+        if(reserve&&ready<=3&&period+roundingNs>=2*tick&&lastSelection&&
+           when-lastSelection<tick+halfTick)return last;
+        lastSelection=when;
         due=std::clamp(due,when-period,when+halfTick)+period;
         return last+1;
     }
@@ -110,7 +128,8 @@ struct MotionDelivery {
     uint64_t lastId=0,omitted=0,maxReady=0;
     int stream=0,epoch=0;
     int sources=0,midpoints=0,pairs=0,cuts=0,unpaired=0,predicted=0;
-    int oneTick=0,twoTicks=0,threePlus=0,withXrGap=0;
+    int oneTick=0,twoTicks=0,threePlus=0,withXrGap=0,fourPlus=0;
+    int repeatedSpan=0,lastSpan=0;
     int64_t lastTime=0,maxGap=0,lastTick=0;
     bool missedTick=false;
     MovieFrame lastKind=MovieFrame::Direct;
@@ -133,10 +152,13 @@ struct MotionDelivery {
                     else if(periods==2)++twoTicks;
                     else if(periods>=3){
                         ++threePlus;
+                        if(periods>=4)++fourPlus;
                         if(missedTick)++withXrGap;
                     }
+                    if(periods==lastSpan&&(periods==1||periods==2))++repeatedSpan;
+                    lastSpan=int(periods);
                 }
-            }
+            }else lastSpan=0;
             if(kind==MovieFrame::Midpoint)++midpoints;
             else if(kind==MovieFrame::Predicted)++predicted;
             else{
@@ -153,7 +175,7 @@ struct MotionDelivery {
     }
     void nextWindow(){
         sources=midpoints=pairs=cuts=unpaired=predicted=0;
-        oneTick=twoTicks=threePlus=withXrGap=0;
+        oneTick=twoTicks=threePlus=withXrGap=fourPlus=repeatedSpan=0;
         omitted=maxGap=maxReady=0;
     }
 };

@@ -183,7 +183,7 @@ final class Hud {
         line("银幕设置",159,87,43,INK,true,385);
         line("水平视角  "+d.angle()+"°",540,83,31,DIM,false,315);
         line(a.strength==0?"2D 原画":"DA2   "+a.mode,866,83,31,DIM,false,324);
-        centered("实际  "+rate(a),1330,83,31,a.rateTenths>=895?MINT:0xffffca80,true,254);
+        centered("实际  "+rate(a),1330,83,31,a.rateTenths>0?MINT:DIM,true,254);
         box(94,115,1442,118,1,0x32ffffff);
         line("单眼渲染",98,182,35,a.screenIndex==0?MINT:INK,true,202);
         for(int i=0;i<3;i++){
@@ -194,14 +194,19 @@ final class Hud {
             "每眼影片层  "+d.eye+" × "+(d.eye*9/16)+"      界面层  "+d.eye+" × "+(d.eye*5/12)+
             (a.projection<d.eye?"      指针层  "+d.eye+" → "+a.projection:"");
         if(a.noteUntil>SystemClock.uptimeMillis())info=a.note;
-        line(info,309,255,27,DIM,false,1132);
-        scale(a,1,323);
-        scale(a,2,423);
-        box(94,492,1442,495,1,0x32ffffff);
+        line(info,309,244,26,DIM,false,1132);
+        scale(a,1,293);
+        scale(a,2,377);
+        line("播放刷新率",98,474,34,a.screenIndex==3?MINT:INK,true,202);
+        for(int i=0;i<ScreenSettings.RATES.length;i++){
+            int hz=ScreenSettings.RATES[i];
+            button(DISPLAY_HZ+i,hz==0?"自动":hz+" Hz",306+385*i,426,366,68,d.playbackHz==hz);
+        }
+        box(94,508,1442,511,1,0x32ffffff);
         button(CANCEL,"B / Y  取消",94,525,185,74,false);
-        centered("拖动圆点或点击加减   ·   摇杆上下选项，左右调整",627,572,27,DIM,false,676);
-        button(DEFAULTS,"恢复默认",986,525,194,74,a.screenIndex==3);
-        button(SAVE,"保存并返回",1194,525,250,74,a.screenIndex==4);
+        centered("播放时生效，设备不支持时自动匹配",627,572,27,DIM,false,676);
+        button(DEFAULTS,"恢复默认",986,525,194,74,a.screenIndex==4);
+        button(SAVE,"保存并返回",1194,525,250,74,a.screenIndex==5);
     }
     String mm(int tenths){
         return tenths==0?"读取中":String.format(Locale.ROOT,"%.1f mm",tenths/10f);
@@ -332,7 +337,7 @@ final class Hud {
             a.video!=null&&a.video.isLive,
             a.browser!=null&&a.browser.passthroughMode(),
             a.ldiMode, a.contentPreset, a.hudMaskEnabled,
-            v!=null&&v.localDecoderAvailable(),v!=null&&v.softwareDecoder());
+            v!=null&&v.localDecoderAvailable(),v!=null&&v.softwareDecoder(),a.ecoMotion,a.display.playbackHz);
     }
     void bar(MainActivity a) {
         NowPlaying view=buildNowPlaying(a);

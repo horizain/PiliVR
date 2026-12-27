@@ -55,7 +55,11 @@ final class Av1ClockTest {
         check(staged.motionWaitUs(33_333,0,33_333),33_333,"no lead before first output");
         staged.released(33_333,0);
         check(staged.motionWaitUs(66_666,33_333,33_333),0,"release next frame for depth");
-        check(staged.motionWaitUs(66_666,33_333,50_000),0,"cap lead at one interval");
+        check(staged.motionWaitUs(66_666,33_333,53_333),-3_334,"limit handoff during initial lead");
+        staged.released(66_666,13_333);
+        check(staged.motionWaitUs(99_999,46_666,53_333),0,"compensate bounded display reserve");
+        check(staged.motionWaitUs(99_999,46_666,99_000),0,"cap display reserve");
+        staged.released(33_333,0);
         check(staged.motionWaitUs(66_666,33_333,0),33_333,"return to ordinary scheduling");
         check(staged.motionWaitUs(66_666,150_000,33_333),-100_000,"lead cannot create late drops");
         check(staged.motionWaitUs(66_666,170_000,33_333),-103_334,"genuinely late frame");

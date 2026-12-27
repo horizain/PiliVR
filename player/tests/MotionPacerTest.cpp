@@ -1,4 +1,5 @@
 #include "motion_pacer.h"
+#include "eco_cadence.h"
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -14,7 +15,7 @@ static void check(bool ok,const char* message){
 
 // Model both back-to-back draws (a busy worker) and the split source pass.
 // Repeated XR ticks do not count as new video.
-static void simulate(double fps,int hz,int lostPerThousand,int jitterUs,bool split){
+static void simulate(double fps,int hz,int lostPerThousand,int jitterUs,bool split,bool buffered=false){
     constexpr int seconds=180;
     const int64_t framePeriod=std::llround(5.e8/fps),tick=std::llround(1.e9/hz);
     std::mt19937 rng(412);
@@ -36,7 +37,7 @@ static void simulate(double fps,int hz,int lostPerThousand,int jitterUs,bool spl
         const int64_t when=std::llround(i*1.e9/hz)+1000000;
         while(ready<arrivals.size()&&arrivals[ready]<=when)++ready;
         maxReady=std::max(maxReady,ready-last);
-        const auto id=clock.select(last,ready,when,framePeriod,tick,10);
+        const auto id=clock.select(last,ready,when,framePeriod,tick,10,buffered);
         check(id>=last&&id<=ready,"out of order or not produced yet");
         if(id==last)continue;
         check(id==last+1,"lost an output at a sustainable display rate");
@@ -59,7 +60,90 @@ static void simulate(double fps,int hz,int lostPerThousand,int jitterUs,bool spl
         check(report.maxGap<=int64_t(std::ceil(double(hz)/(2*fps)))*tick+2,"irregular steady cadence");
 }
 
+static void economy(double fps,int64_t quantumNs){
+    EcoCadence clock;
+    const auto period=clock.interval(float(fps));
+    int64_t left=-1,last=-1;
+    int requests=0,images=0,real=0,skips=0;
+    for(int i=0;i<18000;++i){
+        const int64_t right=std::llround(i*1.e9/(fps*quantumNs))*quantumNs;
+        if(clock.infer(right,period,false)){++requests;skips=0;}
+        else check(++skips==1,"two consecutive stale depth inputs");
+        auto plan=clock.plan(left,right,period,i>0);
+        auto emit=[&](int64_t pts){
+            check(last<0||std::abs(pts-last-period)<=1000000,"uneven 40 fps timeline");
+            check(std::abs(pts-images*period)<=1000000,"rounded inputs drifted off the output timeline");
+            last=pts;++images;
+        };
+        for(int n=0;n<plan.count;++n){
+            const auto v=plan.between[n];
+            check(v.pts>left&&v.pts<right&&v.phase>0&&v.phase<1,"in-between outside input interval");
+            check(std::abs(v.phase-double(v.pts-left)/(right-left))<1e-6,"wrong flow phase");
+            emit(v.pts);
+        }
+        if(plan.source){emit(right);++real;}
+        left=right;
+    }
+    check(std::abs(double(left)/period-images)<1.01,"video cadence drift");
+    check(std::abs(double(left)/(period*2)-requests)<1.01,"depth cadence drift");
+    if(fps==30.)check(images==23999&&requests==12000&&real==6000,"30 to 20 / 40");
+    auto jump=clock.plan(left,0,period,false);
+    check(jump.source&&!jump.count&&clock.infer(0,period,false),"seek restarts both media clocks");
+    check(clock.infer(33333333,period,true),"cut must force a new anchor");
+    auto gap=clock.plan(0,200000000,period,true);
+    check(gap.source&&!gap.count,"decoder gap must not generate a burst");
+}
+
+// Check the actual source/flow draw pattern against a quantized XR clock.
+// 72 Hz must allow single-tick holds. At 90 Hz the same burst can be spread
+// over two or three ticks, including when both stereo passes finish early.
+static void economyDisplay(int hz){
+    constexpr int64_t period=25000000;
+    const int64_t tick=std::llround(1.e9/hz);
+    EcoCadence grid;
+    MotionPacer pacer;
+    std::vector<int64_t> readyAt;
+    int64_t left=-1;
+    for(int i=0;i<5400;++i){
+        const int64_t right=std::llround(i*1.e6/30.)*1000;
+        const auto plan=grid.plan(left,right,period,i>0);
+        for(int n=0;n<plan.count+int(plan.source);++n)
+            readyAt.push_back(right+(n?18000000:6500000));
+        left=right;
+    }
+    uint64_t ready=0,last=0;
+    int previous=0,singles=0;
+    for(int i=0;i<hz*181;++i){
+        const int64_t when=std::llround(i*1.e9/hz);
+        while(ready<readyAt.size()&&readyAt[ready]<=when)++ready;
+        const auto id=pacer.select(last,ready,when,period,tick,10,true);
+        if(id==last)continue;
+        check(id==last+1&&id<=ready,"economy dropped a grid sample");
+        if(id==1)pacer.selected(MovieFrame::Unpaired);
+        if(id>8){
+            const int ticks=i-previous;
+            if(ticks==1)++singles;
+            check(ticks>=hz/40&&ticks<=(hz+39)/40,"unexpected economy XR interval");
+        }
+        last=id;
+        previous=i;
+    }
+    check(last==readyAt.size(),"economy output failed to drain");
+    check(hz==72?std::abs(singles-int(last/5))<4:singles==0,"incorrect fraction of single-tick holds");
+}
+
 int main(){
+    // Both microsecond and millisecond containers must stay on the same grid.
+    for(double fps:{23.,24000./1001,24.,25.,30000./1001,30.,30.1})
+        for(int quantumNs:{1000,1000000})economy(fps,quantumNs);
+    for(int hz:{72,80,90,120})economyDisplay(hz);
+    check(EcoCadence::eligible(30,false,true,false)&&!EcoCadence::eligible(60,false,true,false)&&
+          !EcoCadence::eligible(30,true,true,false)&&!EcoCadence::eligible(30,false,false,false)&&
+          !EcoCadence::eligible(30,false,true,true),"unsupported economy input");
+    for(int hz:{72,90,120}){
+        simulate(30,hz,0,0,true,true);
+        simulate(30,hz,60,4000,true,true);
+    }
     uint64_t consumed=5;
     for(uint64_t expected=6;expected<=8;++expected){
         consumed=nextSurfaceSignal(consumed,8,true);
@@ -108,6 +192,17 @@ int main(){
     check(next>8&&next<=16&&(next-8)%2==0,"persistent saturation must shed pairs");
     clock.reset();
     check(clock.select(14,16,t,0,tick,10)==15,"no measured source cadence yet");
+    // A three-image burst used to bring a 40 Hz frame forward to the very
+    // next 90 Hz refresh. Do not apply the minimum hold to 72 Hz.
+    constexpr int64_t grid=25000000,refresh90=11111111;
+    for(auto display:{tick,refresh90}){
+        clock.reset();
+        check(clock.select(0,1,t,grid,display,10,true)==1,"first economy frame");
+        auto burst=clock.select(1,4,t+display,grid,display,10,true);
+        check(burst==(display==tick?2u:1u),"respect the display-specific minimum hold");
+        if(burst==1)
+            check(clock.select(1,4,t+2*display,grid,display,10,true)==2,"release an early burst on tick two");
+    }
 
     struct Slot {uint64_t id;int stream,epoch;};
     const std::array<Slot,5> slots{{{14,1,2},{13,1,1},{12,1,2},{15,1,2},{17,2,2}}};

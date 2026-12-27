@@ -51,9 +51,9 @@ final class Playback implements Av1Video.Listener {
     int stream=0;
     long startAt=0,lastGoodTimeMs=0L;
     private final PlaybackTiming.LocalStartup startup=new PlaybackTiming.LocalStartup();
-    private final long[] counts=new long[5], baseline=new long[5];
+    private final long[] counts=new long[7], baseline=new long[7];
     private long sampleAt=-1, initialFrames;
-    private int sampleLevel, samplePreview;
+    private int sampleLevel, samplePreview, sampleMotion;
     private float trackFps;
     private boolean software, retryPending;
     String cadence="";
@@ -135,8 +135,11 @@ final class Playback implements Av1Video.Listener {
         // software decoding and all network sources on the original path.
         if(network==null&&!software&&app.captionMode!=2&&(!Library.DEMO.equals(key)||Flags.TEST)){
             resetStartup();
+            // MediaCodec chooses the Surface queue policy at configure time.
+            // Let a viewer turn on either motion profile during 3D playback.
+            // Actual lookahead remains zero until the renderer stages depth.
             av1=new Av1Video(()->library.open(newKey),app.ui,surface,stream,startAt,this,
-                    app.interpolationEnabled&&app.strength>0&&resolvedStereoMode()==0);
+                    app.interpolationAvailable&&app.strength>0&&resolvedStereoMode()==0);
             av1.start();
         }else openPlayer();
     }
@@ -340,8 +343,10 @@ final class Playback implements Av1Video.Listener {
             return;
         }
         if(!started||!running){sampleAt=-1;cadence="";return;}
-        if(sampleAt<0||sampleLevel!=app.strength||samplePreview!=app.inspection){
+        int motion=!app.interpolationEnabled?0:app.ecoMotion?(counts[6]!=0?2:3):1;
+        if(sampleAt<0||sampleLevel!=app.strength||samplePreview!=app.inspection||sampleMotion!=motion){
             sampleAt=now;sampleLevel=app.strength;samplePreview=app.inspection;
+            sampleMotion=motion;
             cadence="";
             System.arraycopy(counts,0,baseline,0,counts.length);
             return;
@@ -350,14 +355,19 @@ final class Playback implements Av1Video.Listener {
         float scale=1000f/(now-sampleAt);
         float input=(counts[0]-baseline[0])*scale, latched=(counts[1]-baseline[1])*scale;
         float output=(counts[2]-baseline[2])*scale, shown=(counts[3]-baseline[3])*scale;
+        float depth=(counts[5]-baseline[5])*scale;
         sampleAt=now;
         System.arraycopy(counts,0,baseline,0,counts.length);
         String source=trackFps>0?String.format(Locale.ROOT,"%.1f",trackFps):"–";
-        cadence=String.format(Locale.ROOT,"%s片源 %s · 到帧 %.1f · 生成 %.1f · 提交 %.1f FPS",
-                av1Ready?"AV1 硬解 ":software?"软解 ":"",source,input,output,shown);
+        String decode=av1Ready?"AV1 硬解 ":software?"软解 ":"";
+        String profile=motion==2?"省电 ":motion==3?"省电未启用 ":"";
+        String stage=app.strength>0&&resolvedStereoMode()==0?
+                String.format(Locale.ROOT,"估深 %.1f",depth):String.format(Locale.ROOT,"到帧 %.1f",input);
+        cadence=String.format(Locale.ROOT,"%s%s片源 %s · %s · 生成 %.1f · 提交 %.1f FPS",
+                decode,profile,source,stage,output,shown);
         Log.i(MainActivity.TAG,String.format(Locale.ROOT,
-                "CADENCE stream=%d level=%d view=%d trackFps=%.2f signalFps=%.2f latchFps=%.2f outputFps=%.2f presentFps=%.2f software=%b",
-                stream,sampleLevel,samplePreview,trackFps,input,latched,output,shown,software));
+                "CADENCE stream=%d level=%d view=%d trackFps=%.2f signalFps=%.2f latchFps=%.2f outputFps=%.2f presentFps=%.2f software=%b acceptedDepthFps=%.2f eco=%b",
+                stream,sampleLevel,samplePreview,trackFps,input,latched,output,shown,software,depth,counts[6]!=0));
     }
     void metadata() {
         if(player==null)return;
@@ -548,7 +558,7 @@ final class Playback implements Av1Video.Listener {
     }
     void setPlaybackRate(float rate){
         playbackRate=Math.max(0.5f,Math.min(2.0f,rate));
-        if(av1Ready&&av1!=null)app.trackRate(stream,trackFps,av1.orderedSurface,playbackRate);
+        app.trackRate(stream,trackFps,av1Ready&&av1!=null&&av1.orderedSurface,playbackRate);
         if(player!=null&&started&&!isLive)player.setRate(playbackRate);
         if(av1Ready&&started&&!ended)av1.play(app.allowed(),playbackRate);
     }

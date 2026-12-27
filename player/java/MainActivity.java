@@ -28,7 +28,7 @@ public final class MainActivity extends Activity {
         THEATER_DUAL=9,THEATER_SINGLE=10;
     static final int SEEK_BAR=100,OPTICS=101,IPD_SETTINGS=102,LESS=103,MORE=104,AUTO=105,SAVE=106,
         CANCEL=107,PREV=108,NEXT=109,SCREEN=110,NARROW=111,WIDE=112,NEAR=113,FAR=114,
-        DEFAULTS=115,WIDTH_TRACK=116,DIST_TRACK=117,PLAYLIST_SCROLL=193,
+        DEFAULTS=115,WIDTH_TRACK=116,DIST_TRACK=117,DISPLAY_HZ=182,PLAYLIST_SCROLL=193,
         EDGE_FADE_TRACK=198,SPACE_DEPTH_TRACK=199,ROW=1000;
     static final int IPD_TRACK = 197, CAL_PRESET_SOFT = 121, CAL_PRESET_AUTO = 122, CAL_PRESET_CINEMA = 123, CONV_LESS = 125, CONV_MORE = 126;
     static final int[] CAL_ACTIONS = {CAL_PRESET_SOFT, CAL_PRESET_AUTO, CAL_PRESET_CINEMA, IPD_SETTINGS, LESS, MORE, CONV_LESS, CONV_MORE, SAVE, CANCEL};
@@ -40,7 +40,7 @@ public final class MainActivity extends Activity {
     }
     private native void boot(AssetManager am,String cachePath,int eye,int width,int distance,int windowMm,int windowWidthMm,int launchDepth);
     private native void subtitles(int mode);
-    private native void screen(int eye,int width,int distance);
+    private native void screen(int eye,int width,int distance,int playbackHz);
     private native void activeVideo(boolean enabled);
     private native void shutdown();
     private native void recenter();
@@ -52,7 +52,7 @@ public final class MainActivity extends Activity {
     private native void passthroughMode(boolean enabled);
     private native void config(int width,int strength,int baseline,int spaceDepth,int convBias);
     private native void inspectDepth(int presentation);
-    private native void interpolation(boolean enabled);
+    private native void interpolation(boolean enabled,boolean eco);
     private native boolean interpolationCapability();
     native void movie(int sequence,float aspect,boolean reset);
     native void trackRate(int sequence,float fps,boolean orderedSurface,float playbackRate);
@@ -90,7 +90,8 @@ public final class MainActivity extends Activity {
     volatile boolean dead;
     boolean booted,resumed,focused,ready,paused,menu,hidden,picking,ended,muted;
     boolean calibration,returnToList;
-    boolean interpolationEnabled,interpolationAvailable;
+    boolean interpolationEnabled,interpolationAvailable,ecoMotion;
+    boolean temporaryEye;
     boolean curvedScreen=false, headParallax=true, decoupledDepth=true;
     int ldiMode=0; // 0=OFF (default gray-release), 1=Source-Space Local Two-Layer LDI
     int contentPreset=0;
@@ -157,7 +158,7 @@ public final class MainActivity extends Activity {
         danmakuOverlay=new DanmakuOverlay();
         danmakuOverlay.setConfig(browser.danmakuConfig());
         display=new ScreenSettings(library.prefs.getInt("eye",2400),library.prefs.getInt("screenWidth",52),
-            library.prefs.getInt("screenDistance",31));
+            library.prefs.getInt("screenDistance",31),library.prefs.getInt("playbackHz",0));
         hud=new Hud();
         Cinema.configureDepths(Flags.STAGE_A);
         mode=library.prefs.getInt("mode",Flags.STAGE_A?518:384);
@@ -173,6 +174,7 @@ public final class MainActivity extends Activity {
                 .putBoolean("interpolationDefaultV3",true).apply();
         }else interpolationEnabled=library.prefs.getBoolean("interpolation",false);
         spaceDepth=Math.max(75,Math.min(135,library.prefs.getInt("spaceDepth",100)));
+        ecoMotion=getIntent().getBooleanExtra("ecoMotion",library.prefs.getBoolean("ecoMotion",false));
         if(getIntent().hasExtra("interpolation"))
             interpolationEnabled=getIntent().getBooleanExtra("interpolation",interpolationEnabled);
         // Explicit per-session opt-in. Avoid carrying caption guesses to another launch.
@@ -200,6 +202,7 @@ public final class MainActivity extends Activity {
                     int launchDepth=pending!=null&&interpolationEnabled&&strength>0?mode:0;
                     boot(getAssets(),getCacheDir().getPath(),display.eye,display.width,display.distance,
                         library.prefs.getInt("windowMm",2050),library.prefs.getInt("windowWidthMm",2895),launchDepth);
+                    screen(display.eye,display.width,display.distance,display.playbackHz);
                     subtitles(captionMode);
                     applyConfig();
                     applyLdiMode();
@@ -222,6 +225,16 @@ public final class MainActivity extends Activity {
         quickSettings=false;
         muted=Flags.TEST&&intent.getBooleanExtra("testMuted",false);
         if(beforeScreen!=null)endScreen(false);
+        // Session-only comparisons use the same paths as the screen editor.
+        DisplayPreset preset=Cinema.displayPresetForEye(intent.getIntExtra("displayPreset",0));
+        if(preset!=null){
+            selectDisplayPreset(preset,false);
+        }else if(intent.hasExtra("renderEye")||intent.hasExtra("playbackHz")){
+            if(intent.hasExtra("renderEye"))temporaryEye=true;
+            display=new ScreenSettings(intent.getIntExtra("renderEye",display.eye),display.width,display.distance,
+                intent.getIntExtra("playbackHz",display.playbackHz));
+            if(booted)applyScreen();
+        }
         if(video!=null)video.muted=muted;
         String key=null;
         if(Intent.ACTION_VIEW.equals(intent.getAction())&&intent.getData()!=null){
@@ -255,7 +268,13 @@ public final class MainActivity extends Activity {
         sync();
     }
     @Override protected void onNewIntent(Intent intent){
-        super.onNewIntent(intent);setIntent(intent);readIntent(intent);reveal(7000);
+        super.onNewIntent(intent);setIntent(intent);
+        if(intent.hasExtra("interpolation")||intent.hasExtra("ecoMotion")){
+            interpolationEnabled=intent.getBooleanExtra("interpolation",interpolationEnabled);
+            ecoMotion=intent.getBooleanExtra("ecoMotion",ecoMotion);
+            if(booted)applyInterpolation();
+        }
+        readIntent(intent);reveal(7000);
     }
     @Override protected void onResume(){
         super.onResume();resumed=true;
@@ -424,7 +443,8 @@ public final class MainActivity extends Activity {
             if(rejected!=0&&display.eye==rejected){
                 display.eye=eye;
                 if(beforeScreen!=null&&beforeScreen.eye==rejected)beforeScreen.eye=eye;
-                if(beforeScreen==null&&!muted)library.prefs.edit().putInt("eye",eye).apply();
+                if(beforeScreen==null&&!muted&&!temporaryEye)
+                    library.prefs.edit().putInt("eye",eye).apply();
                 message("当前设备未能分配 "+rejected+" 档，已保留 "+eye);
             }else if(!hidden)repaint();
         });
@@ -520,13 +540,17 @@ public final class MainActivity extends Activity {
             if(action==192&&!dead&&!menu&&beforeScreen==null&&playingKey!=null){
                 display.width=ScreenSettings.clamp(x,ScreenSettings.WIDTH_MIN,ScreenSettings.WIDTH_MAX);
                 display.distance=ScreenSettings.clamp(phase,ScreenSettings.DIST_MIN,ScreenSettings.DIST_MAX);
-                screen(display.eye,display.width,display.distance);
+                screen(display.eye,display.width,display.distance,display.playbackHz);
                 if(!muted)library.prefs.edit().putInt("screenWidth",display.width).putInt("screenDistance",display.distance).apply();
                 if(!hidden)message(String.format(java.util.Locale.ROOT,"银幕宽 %.1f m    ·    距离 %.1f m",x*.1f,phase*.1f));
                 return;
             }
             if(dead||!resumed||(!focused&&!muted)||picking||kind!=panelKind())return;
             if(hidden&&kind!=THEATER_DUAL&&kind!=THEATER_SINGLE)return;
+            if(phase==0&&(kind==TOOLS||kind==THEATER_DUAL||kind==THEATER_SINGLE)){
+                DisplayPreset preset=Cinema.displayPreset(action);
+                if(preset!=null){selectDisplayPreset(preset,true);return;}
+            }
             if(kind==THEATER_DUAL||kind==THEATER_SINGLE){
                 if(action==PLAYLIST_SCROLL){browser.scrollPlaylist(x);return;}
                 if(action==SEEK_BAR){
@@ -600,11 +624,8 @@ public final class MainActivity extends Activity {
                     return;
                 }
                 if(action>=Cinema.INSPECT&&action<Cinema.INSPECT+3){setInspection(action-Cinema.INSPECT);return;}
-                if(action==Cinema.INTERPOLATE||action==Cinema.INTERPOLATE+1){
-                    if(!interpolationAvailable){message("当前设备不支持插帧");repaint();return;}
-                    interpolationEnabled=(action==Cinema.INTERPOLATE+1);
-                    if(!muted)library.prefs.edit().putBoolean("interpolation",interpolationEnabled).apply();
-                    applyInterpolation();
+                if(action>=Cinema.INTERPOLATE&&action<Cinema.INTERPOLATE+3){
+                    chooseInterpolation(action-Cinema.INTERPOLATE);
                     repaint();return;
                 }
                 if(action==Cinema.LDI_MODE||action==Cinema.LDI_MODE+1){
@@ -704,13 +725,8 @@ public final class MainActivity extends Activity {
                     }
                     reveal(5500);return;
                 }
-                if(action==Cinema.INTERPOLATE || action==Cinema.INTERPOLATE+1){
-                    if(!interpolationAvailable){message("当前设备不支持插帧");reveal(5500);return;}
-                    interpolationEnabled=(action==Cinema.INTERPOLATE+1);
-                    if(!muted)library.prefs.edit().putBoolean("interpolation",interpolationEnabled).apply();
-                    applyInterpolation();
-                    Log.i(TAG,"INTERPOLATE menu enabled="+interpolationEnabled);
-                    message(interpolationEnabled?"插帧已开启":"插帧已关闭");
+                if(action>=Cinema.INTERPOLATE&&action<Cinema.INTERPOLATE+3){
+                    chooseInterpolation(action-Cinema.INTERPOLATE);
                     reveal(5500);return;
                 }
                 if(action==Cinema.LDI_MODE || action==Cinema.LDI_MODE+1){
@@ -861,9 +877,18 @@ public final class MainActivity extends Activity {
         double separationM=2.0*shift*convFraction*screenWidthM;
         return (float)Math.toDegrees(2.0*Math.atan(separationM/(2.0*viewDistM)));
     }
+    private void chooseInterpolation(int value){
+        if(value!=0&&!interpolationAvailable){message("当前设备不支持插帧");return;}
+        interpolationEnabled=value!=0;
+        ecoMotion=value==2;
+        if(!muted)library.prefs.edit().putBoolean("interpolation",interpolationEnabled)
+            .putBoolean("ecoMotion",ecoMotion).apply();
+        applyInterpolation();
+        message(ecoMotion?"省电插帧 · 常速 23–30 帧片源目标 40 帧":interpolationEnabled?"已开启 2 倍插帧":"插帧已关闭");
+    }
     private void applyInterpolation(){
         if(interpolationEnabled&&captionMode==1){captionMode=0;subtitles(0);}
-        interpolation(interpolationEnabled&&(!ready||interpolationAvailable));
+        interpolation(interpolationEnabled&&(!ready||interpolationAvailable),ecoMotion);
     }
     private void setQuality(int next){
         if(!Cinema.supportsDepth(next))return;
@@ -872,8 +897,19 @@ public final class MainActivity extends Activity {
         if(!muted)library.prefs.edit().putInt("mode",mode).apply();
         applyConfig();syncAudioSync();message("实时 3D  ·  "+Hud.resolution(mode));
     }
+    private void selectDisplayPreset(DisplayPreset preset,boolean save){
+        // A display shortcut never selects a motion profile or changes the film's geometry.
+        display.eye=preset.getEye();
+        display.playbackHz=preset.getHz();
+        temporaryEye=!save;
+        if(save&&!muted)library.prefs.edit().putInt("eye",display.eye)
+            .putInt("playbackHz",display.playbackHz).apply();
+        if(booted)screen(display.eye,display.width,display.distance,display.playbackHz);
+        if(save)message("显示档位  "+preset.getLabel());
+        Log.i(TAG,"DISPLAY preset="+display.eye+" playbackHz="+display.playbackHz+" saved="+(save&&!muted));
+    }
     private void applyScreen(){
-        screen(display.eye,display.width,display.distance);
+        screen(display.eye,display.width,display.distance,display.playbackHz);
         repaint();
     }
     private void startScreen(){
@@ -887,9 +923,10 @@ public final class MainActivity extends Activity {
         if(beforeScreen==null)return;
         if(!save)display=beforeScreen;
         else if(!muted)library.prefs.edit().putInt("eye",display.eye).putInt("screenWidth",display.width)
-            .putInt("screenDistance",display.distance).apply();
+            .putInt("screenDistance",display.distance).putInt("playbackHz",display.playbackHz).apply();
+        if(save)temporaryEye=false;
         beforeScreen=null;menu=returnToList&&(!save||browser.active());
-        screen(display.eye,display.width,display.distance);
+        screen(display.eye,display.width,display.distance,display.playbackHz);
         Log.i(TAG,"DISPLAY "+(save?"saved":"cancelled")+" eye="+display.eye+" width="+display.width+" distance="+display.distance);
         sync();message(save?"已保存银幕设置":"已撤销银幕调整");
     }
@@ -900,17 +937,19 @@ public final class MainActivity extends Activity {
             case 1920:case 2400:case 2880:display.eye=action;screenIndex=0;break;
             case NARROW:case WIDE:screenIndex=1;display.adjust(1,action==WIDE?1:-1);break;
             case NEAR:case FAR:screenIndex=2;display.adjust(2,action==FAR?1:-1);break;
+            case DISPLAY_HZ:case DISPLAY_HZ+1:case DISPLAY_HZ+2:
+                screenIndex=3;display.playbackHz=ScreenSettings.RATES[action-DISPLAY_HZ];break;
             default:return;
         }
         applyScreen();
     }
     private void screenKey(int key){
         if(key==UP||key==DOWN){
-            screenIndex=Math.floorMod(screenIndex+(key==UP?-1:1),5);repaint();
+            screenIndex=Math.floorMod(screenIndex+(key==UP?-1:1),6);repaint();
         }else if(key==LEFT||key==RIGHT){
-            if(screenIndex>=3){screenIndex=screenIndex==3?4:3;repaint();}
+            if(screenIndex>=4){screenIndex=screenIndex==4?5:4;repaint();}
             else{display.adjust(screenIndex,key==LEFT?-1:1);applyScreen();}
-        }else if(key==OK)screenAction(screenIndex==3?DEFAULTS:SAVE);
+        }else if(key==OK)screenAction(screenIndex==4?DEFAULTS:SAVE);
         else if(key==QUALITY)setQuality(Cinema.nextDepth(mode));
     }
     private void startCalibration(){
@@ -1086,13 +1125,13 @@ public final class MainActivity extends Activity {
             }else if("display".equals(plan)&&Library.DEMO.equals(playingKey)&&stream==1){
                 testPoint(stream,500,1374,508,1);
                 testPoint(stream,840,1275,175,1);
-                testPoint(stream,1250,1220,324,1);
-                testPoint(stream,1530,1220,426,1);
-                testPoint(stream,1800,603,325,1);
-                testPoint(stream,2050,930,325,2);
-                testPoint(stream,2240,930,325,0);
-                testPoint(stream,2470,732,424,1);
-                testPoint(stream,2680,822,424,0);
+                testPoint(stream,1250,1220,293,1);
+                testPoint(stream,1530,1220,377,1);
+                testPoint(stream,1800,603,293,1);
+                testPoint(stream,2050,930,293,2);
+                testPoint(stream,2240,930,293,0);
+                testPoint(stream,2470,732,377,1);
+                testPoint(stream,2680,822,377,0);
                 testStep(stream,2900,0);
                 testPoint(stream,3390,1312,560,1);
                 testPoint(stream,3620,-1,-1,0);
@@ -1112,8 +1151,8 @@ public final class MainActivity extends Activity {
                 testStep(stream,7900,OK);
             }else if("preview".equals(plan)&&Library.DEMO.equals(playingKey)){
                 testPoint(stream,720,1370,506,1);
-                testPoint(stream,1050,1233,319,0);
-                testPoint(stream,1300,1233,319,1);
+                testPoint(stream,1050,1233,293,0);
+                testPoint(stream,1300,1233,293,1);
                 testPoint(stream,1560,900,170,0);
             }else if("guide".equals(plan)&&Library.DEMO.equals(playingKey)){
                 testPoint(stream,710,1202,510,1);
@@ -1301,6 +1340,10 @@ public final class MainActivity extends Activity {
             case KEYBOARD:
                 searchInput.show();return;
             case DISPLAY:startScreen();return;
+            case DISPLAY_PRESET:
+                DisplayPreset preset=Cinema.displayPreset(value);
+                if(preset!=null)selectDisplayPreset(preset,true);
+                return;
             case IPD:startCalibration();return;
             case IPD_PRESET:
                 applyIpdPreset(value,true);
@@ -1326,11 +1369,7 @@ public final class MainActivity extends Activity {
                 if(!muted)library.prefs.edit().putInt("spaceDepth",spaceDepth).apply();
                 applyConfig();syncAudioSync();repaint();return;
             case INTERPOLATE:
-                if(!interpolationAvailable){message("当前设备不支持插帧");return;}
-                interpolationEnabled=!interpolationEnabled;
-                if(!muted)library.prefs.edit().putBoolean("interpolation",interpolationEnabled).apply();
-                applyInterpolation();
-                message(interpolationEnabled?"插帧已开启":"插帧已关闭");
+                chooseInterpolation(!interpolationEnabled?1:ecoMotion?0:2);
                 repaint();return;
             case EDGE_MODE:
             case FADE_STRENGTH:

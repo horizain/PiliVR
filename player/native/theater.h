@@ -19,6 +19,7 @@ struct Theater {
     XrSpace local{},view{};
     bool running=false,focused=false,anchored=false,srgb=false;
     bool show=false,menu=false,latchedMenuActive=false;
+    bool requireProjection=false;
     uint32_t maxLayerCount=16;
     int panelKind=HIDDEN,lastEyes=0;
     float previewShift=0;
@@ -576,7 +577,9 @@ void main(){
             if(period<=0&&fps>1.f)period=std::llround(5.e8/fps);
             const auto last=displayedId?displayedId:std::min(total-1,app.consumed.load());
             delivery.maxReady=std::max(delivery.maxReady,total-last);
-            wanted=motionClock.select(last,total,when,period,displayPeriod,app.frames.size());
+            const bool buffered=app.orderedSurface.load()&&app.normalRate.load()&&
+                !app.isLiveStream&&!app.inspection&&fps>=23.f&&fps<=30.1f;
+            wanted=motionClock.select(last,total,when,period,displayPeriod,app.frames.size(),buffered);
         }else{
             motionClock.reset();
             wanted=directFrame(when,total,period);
@@ -948,9 +951,12 @@ void main(){
             r.drawnVersion=r.hudVersion;r.drawnPanel=panelKind;r.lastHover=pointing.hover.id;
         }
         drawnEdgeMode=curEdge;drawnFadeStrength=curFade;
-        // The last, transparent projection holds only the 3D controller beams.
-        // Film and UI never pass through its eye buffers.
-        for(int i=0;i<2;i++){
+        // The full-size projection is transparent when there are no rays.
+        // Leave the film and environment at native resolution, without
+        // asking the compositor to blend two empty eye buffers every tick.
+        const bool projection=requireProjection||!submittedFilm.id||!app.interpActive||
+            panel||plOpen||setOpen||pointers||r.hadPointer||needPt||!sample.empty();
+        for(int i=0;projection&&i<2;i++){
             if(pointers||r.hadPointer||!r.eye[i].valid||!sample.empty()){
                 r.beginEye(i);
                 if(pointers)pointing.draw(views[i]);
@@ -973,10 +979,10 @@ void main(){
             pv.pose=views[i].pose;pv.fov=views[i].fov;pv.subImage=r.eye[i].image();
         }
         r.hadPointer=pointers;
-        layers.pointers(local);
+        if(projection)layers.pointers(local);
         if(lastLayerCount!=int(layers.count)||lastPanel!=panelKind||geometryChanged){
-            LOGI("LAYERS count=%u film=%d ui=%d projection=1 panel=%d eye=%d width=%.1f distance=%.1f",
-                layers.count,film?2:0,panel?(panelKind==CALIBRATION?2:1):0,panelKind,r.size,screen.width*.1f,screen.distance*.1f);
+            LOGI("LAYERS count=%u film=%d ui=%d projection=%d panel=%d eye=%d width=%.1f distance=%.1f",
+                layers.count,film?2:0,panel?(panelKind==CALIBRATION?2:1):0,projection,panelKind,r.size,screen.width*.1f,screen.distance*.1f);
             lastLayerCount=layers.count;lastPanel=panelKind;geometryChanged=false;
         }
         return true;
@@ -1013,10 +1019,11 @@ void main(){
                     (long long)(f.id?f.timestamp:0));
             }
             if(delivery.sources||delivery.midpoints){
-                LOGI("MOTION stream=%d src=%d mid=%d predicted=%d pairs=%d cuts=%d unpaired=%d omitted=%llu maxReady=%llu maxGapMs=%.2f windowMs=%.2f oneTick=%d twoTicks=%d threePlus=%d withXrGap=%d",
+                LOGI("MOTION stream=%d src=%d mid=%d predicted=%d pairs=%d cuts=%d unpaired=%d omitted=%llu maxReady=%llu maxGapMs=%.2f windowMs=%.2f oneTick=%d twoTicks=%d threePlus=%d withXrGap=%d fourPlus=%d repeatedSpan=%d",
                     delivery.stream,delivery.sources,delivery.midpoints,delivery.predicted,delivery.pairs,delivery.cuts,
                     delivery.unpaired,(unsigned long long)delivery.omitted,(unsigned long long)delivery.maxReady,
-                    delivery.maxGap*1.e-6,window,delivery.oneTick,delivery.twoTicks,delivery.threePlus,delivery.withXrGap);
+                    delivery.maxGap*1.e-6,window,delivery.oneTick,delivery.twoTicks,delivery.threePlus,delivery.withXrGap,
+                    delivery.fourPlus,delivery.repeatedSpan);
             }
             delivery.nextWindow();deliveryMs.clear();
             submitted=changes=0;stats=Clock::now();
@@ -1030,7 +1037,9 @@ void main(){
             XrFrameWaitInfo wi{XR_TYPE_FRAME_WAIT_INFO}; XrFrameState state{XR_TYPE_FRAME_STATE};
             XR(xrWaitFrame(session,&wi,&state));
             const bool videoPlaying = app.playing.load() && app.stream.load() != 0 && !isBrowseKind(panelKind) && panelKind != CALIBRATION;
-            refresh.tick(session,state.predictedDisplayPeriod,focused, app.trackFps.load(), videoPlaying, app.interpActive.load());
+            const bool eco=app.ecoActive.load();
+            refresh.tick(session,state.predictedDisplayPeriod,focused,eco?40.f:app.trackFps.load(),
+                         videoPlaying,!eco&&app.interpActive.load(),app.playbackHz.load());
             XrFrameBeginInfo bi{XR_TYPE_FRAME_BEGIN_INFO};XR(xrBeginFrame(session,&bi));
             if(focused)controls->poll(local,state.predictedDisplayTime,panelKind);
             LayerList layers;
@@ -1040,7 +1049,14 @@ void main(){
             if(state.shouldRender&&render(state.predictedDisplayTime,state.predictedDisplayPeriod,layers)){
                 end.layerCount=layers.count;end.layers=layers.headers;
             }
-            XR(xrEndFrame(session,&end));
+            const auto result=xrEndFrame(session,&end);
+            if((result==XR_ERROR_LAYER_INVALID||result==XR_ERROR_VALIDATION_FAILURE)&&
+               end.layerCount&&!layers.projection.viewCount&&!requireProjection){
+                requireProjection=true;
+                LOGI("Restoring controller projection after xrEndFrame result=%d",result);
+                continue;
+            }
+            xcheck(result,"xrEndFrame");
             if(end.layerCount)recorded(state.predictedDisplayTime,state.predictedDisplayPeriod);
         }
     }

@@ -250,7 +250,7 @@ object PortalTest {
 
     private fun checkIpdSettingsCard(u: Portal) {
         val keys = u.targets.map { it.key }.toSet()
-        check("display" !in keys && "align" !in keys) { "Removed shortcuts still present on SETTINGS" }
+        check("display" in keys && "align" !in keys) { "Expected render settings and only the current IPD controls" }
         val required = listOf("ipdPreset:0", "ipdPreset:1", "ipdPreset:2", "conv:minus", "conv:plus", "ipd", "ipdSys")
         val boxes = required.map { key ->
             val t = u.targets.firstOrNull { it.key == key } ?: error("Missing $key on SETTINGS")
@@ -372,7 +372,21 @@ object PortalTest {
         check(u.drag(199, depthTrack.box.r, 1) && h.option.spaceDepth == 135)
         check(u.drag(199, depthTrack.box.x, 1) && h.option.spaceDepth == 75)
         check(u.drag(199, depthTrack.box.x + depthTrack.box.w / 2, 1) && h.option.spaceDepth in 104..106)
-        h.tap("interpolate"); check(h.action == Action.INTERPOLATE)
+        h.tap("display"); check(h.action == Action.DISPLAY)
+        fun verifyDisplaySwitch() {
+            for ((eye,hz) in listOf(1920 to 72, 2400 to 90)) {
+                val before=h.option
+                h.tap("displayPreset:$eye")
+                check(h.action==Action.DISPLAY_PRESET && h.option==before.copy(eye=eye,playbackHz=hz))
+            }
+        }
+        verifyDisplaySwitch()
+        h.tap("interpolate"); check(h.action == Action.INTERPOLATE && h.option.interpolate && !h.option.ecoMotion)
+        verifyDisplaySwitch()
+        h.tap("interpolate"); check(h.option.interpolate && h.option.ecoMotion)
+        verifyDisplaySwitch()
+        h.tap("interpolate"); check(!h.option.interpolate && !h.option.ecoMotion)
+        check(h.option.eye==2400 && h.option.playbackHz==90)
         run {
             check(!h.option.curvedScreen && h.option.headParallax && h.option.decoupledDepth && h.option.ldiMode == 0)
             check(h.option.contentPreset == 0 && !h.option.hudMask) { "contentPreset and hudMask must default to OFF" }
@@ -444,16 +458,23 @@ object PortalTest {
             addAll(Cinema.depths)
             addAll((0..4).map { Cinema.STEREO_FORMAT_BASE + it })
             addAll((0..2).map { Cinema.INSPECT + it })
-            add(Cinema.INTERPOLATE); add(Cinema.INTERPOLATE + 1)
+            addAll(Cinema.interpActions)
+            addAll(Cinema.displayActions)
             add(Cinema.LDI_MODE); add(Cinema.CONTENT_PRESET); add(Cinema.HUD_MASK)
             addAll((0..2).map { Cinema.CAPTIONS + it })
             addAll((0..4).map { Cinema.PLAYBACK_RATE_BASE + it })
             addAll((0..3).map { Cinema.DANMAKU_AREA_BASE + it })
             add(Cinema.AUDIO_OFFSET_LESS); add(Cinema.AUDIO_OFFSET_MORE)
-            add(Cinema.CALIBRATE)
+            add(Cinema.SCREEN); add(Cinema.CALIBRATE)
         }
         check(ssIds.containsAll(expectedSsIds)) { "Side settings missing ids: ${expectedSsIds - ssIds}" }
-        check(Cinema.SCREEN !in ssIds) { "Side settings must not contain SCREEN" }
+        for (p in Cinema.displayPresets) {
+            check(Cinema.displayPresetForEye(p.eye)==p && Cinema.displayPreset(p.action)==p)
+            check(Cinema.navigate(true,p.action,9,2,true,false)==Cinema.SCREEN)
+        }
+        check(Cinema.displayPresetForEye(2880)==null && Cinema.displayPreset(Cinema.INTERPOLATE)==null)
+        check(Cinema.navigate(true, Cinema.SCREEN, 9, 2, true, false) == Cinema.CALIBRATE)
+        check(Cinema.navigate(true, Cinema.CALIBRATE, 8, 2, true, false) == Cinema.SCREEN)
         check(Cinema.LDI_MODE + 1 !in ssIds) { "Side settings must not keep legacy LDI_MODE+1 pill" }
         for (id in listOf(Cinema.LDI_MODE, Cinema.CONTENT_PRESET, Cinema.HUD_MASK)) {
             val b = ssBoxes.first { it[0] == id }
@@ -559,7 +580,7 @@ object PortalTest {
         for(open in listOf(false,true)){
             val view=state.copy(expanded=open)
             val boxes=Cinema.draw(a,view).toList().chunked(5)
-            check(boxes.size==if(open)16+Cinema.depths.size else 8)
+            check(boxes.size==if(open)19+Cinema.depths.size else 8)
             lines+=boxes.flatten().joinToString(" ")
             val ids=boxes.map{it[0]}.toSet()
             val visited=mutableSetOf(Cinema.navigate(open,0,0,2))
@@ -570,8 +591,23 @@ object PortalTest {
                 }
             }
             check(visited==ids-Cinema.SEEK)
+            if(open){
+                check(view.copy(screen=1920,playbackHz=0,hz=72).displayIndex==-1)
+                check(view.copy(screen=2400,playbackHz=72,hz=90).displayIndex==-1)
+                for((index,p) in Cinema.displayPresets.withIndex()) {
+                    val paused=view.copy(screen=p.eye,playbackHz=p.hz,paused=true,hz=90,ecoMotion=true)
+                    check(paused.displayIndex==index && paused.motionIndex==2)
+                    val lenses=mutableListOf<Box>()
+                    val spy=object:Surface2D by a {
+                        override fun lens(b:Box,track:Int):Boolean{lenses.add(b);return true}
+                    }
+                    check(Cinema.draw(spy,paused).toList().chunked(5)==boxes)
+                    val target=boxes.single{it[0]==p.action}
+                    check(lenses.size==6 && lenses.any{it.x>=target[1] && it.r<=target[3] && it.y>=target[2] && it.b<=target[4]})
+                }
+            }
             for(d in Cinema.depths)for(s in 0..3)for(i in 0..2) for(caption in 0..2){
-                val current=view.copy(depth=d,strength=s,inspection=i,captions=caption,interpolate=caption==0)
+                val current=view.copy(depth=d,strength=s,inspection=i,captions=caption,interpolate=caption!=1,ecoMotion=caption==2)
                 val selected=mutableListOf<Pair<Box,Int>>()
                 val spy=object:Surface2D by a{
                     override fun lens(b:Box,track:Int):Boolean{selected.add(b to track);return true}
@@ -580,7 +616,7 @@ object PortalTest {
                 if(open){
                     check(selected.size==5&&selected.map{it.second}.distinct().size==5)
                     for((index,id)in listOf(Cinema.STRENGTH+s,d,Cinema.INSPECT+i,
-                        Cinema.INTERPOLATE+(if(current.interpolate)1 else 0),Cinema.CAPTIONS+caption).withIndex()){
+                        Cinema.INTERPOLATE+current.motionIndex,Cinema.CAPTIONS+caption).withIndex()){
                         val v=boxes.single{it[0]==id}
                         val b=selected[index].first
                         check(b.x>=v[1]&&b.y>=v[2]&&b.r<=v[3]&&b.b<=v[4])

@@ -1007,7 +1007,8 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
         line("空间深度", 808, 542, 22, 160, sub, true)
         line("${o.spaceDepth}%", 968, 542, 22, 120, accent, true)
         button("decoupledDepth", Box(1180, 532, 140, 54), "高帧省电", on = o.decoupledDepth, size = 19) { ui.host.act(Action.DECOUPLED_DEPTH, if (o.decoupledDepth) 0 else 1) }
-        button("interpolate", Box(1332, 532, 140, 54), "运动插帧", on = o.interpolate, size = 19) { ui.host.act(Action.INTERPOLATE) }
+        val motionLabel = when { !o.interpolate -> "插帧 关"; o.ecoMotion -> "省电 40 帧"; else -> "插帧 2 倍" }
+        button("interpolate", Box(1332, 532, 140, 54), motionLabel, on = o.interpolate, size = 19) { ui.host.act(Action.INTERPOLATE) }
         val sdRail = Box(808, 562, 356, 12)
         c.fill(sdRail, 6, 0x2e202126)
         val sdW = ((sdRail.w - 12) * (o.spaceDepth - 75) / 60f).roundToInt().coerceIn(0, sdRail.w - 12)
@@ -1017,11 +1018,16 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
         hit("spaceDepth", Box(808, 540, 356, 54)) { ui.host.act(Action.SPACE_DEPTH, o.spaceDepth) }
 
         glass(Box(784, 660, 712, 196), 28)
-        line("银幕形态与边缘显示", 808, 700, 26, 400, ink, true)
-        button("edge:glass", Box(808, 712, 144, 50), "玻璃框", on = edgeMode == EdgeMode.GLASS, size = 21) { ui.setEdgeMode(EdgeMode.GLASS) }
-        button("edge:fade", Box(964, 712, 144, 50), "渐隐", on = edgeMode == EdgeMode.FADE, size = 21) { ui.setEdgeMode(EdgeMode.FADE) }
-        button("curvedScreen", Box(1124, 712, 166, 50), "曲面巨幕", on = o.curvedScreen, size = 21) { ui.host.act(Action.CURVED_SCREEN, if (o.curvedScreen) 0 else 1) }
-        button("headParallax", Box(1302, 712, 170, 50), "空间微视差", on = o.headParallax, size = 21) { ui.host.act(Action.HEAD_PARALLAX, if (o.headParallax) 0 else 1) }
+        line("显示档位", 808, 700, 24, 104, ink, true)
+        Cinema.displayPresets.forEachIndexed { i, p ->
+            button("displayPreset:${p.eye}", Box(916 + i * 168, 666, 156, 48), p.label,
+                on = p.matches(o.eye, o.playbackHz), size = 19) { ui.host.act(Action.DISPLAY_PRESET, p.action) }
+        }
+        button("display", Box(1252, 666, 220, 48), "分辨率与刷新率", Icon.SCREEN, size = 19) { ui.host.act(Action.DISPLAY) }
+        button("edge:glass", Box(808, 720, 144, 50), "玻璃框", on = edgeMode == EdgeMode.GLASS, size = 21) { ui.setEdgeMode(EdgeMode.GLASS) }
+        button("edge:fade", Box(964, 720, 144, 50), "渐隐", on = edgeMode == EdgeMode.FADE, size = 21) { ui.setEdgeMode(EdgeMode.FADE) }
+        button("curvedScreen", Box(1124, 720, 166, 50), "曲面巨幕", on = o.curvedScreen, size = 21) { ui.host.act(Action.CURVED_SCREEN, if (o.curvedScreen) 0 else 1) }
+        button("headParallax", Box(1302, 720, 170, 50), "空间微视差", on = o.headParallax, size = 21) { ui.host.act(Action.HEAD_PARALLAX, if (o.headParallax) 0 else 1) }
         line("渐隐强度", 808, 806, 22, 220, ink, true)
         line(String.format(Locale.ROOT, "%d%%", (fade * 100).roundToInt()), 1330, 806, 24, 142, accent, true)
         val rail = Box(808, 818, 520, 12)

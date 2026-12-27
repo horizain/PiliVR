@@ -60,8 +60,14 @@ struct Refresh {
         for(float t:targets){float r=findNear(t,rates);if(r>0.f)return r;}
         return 0.f;
     }
-    static float selectTargetRate(float videoFps,bool activePlayback,bool interpolating,const std::vector<float>& supported){
+    static float selectTargetRate(float videoFps,bool activePlayback,bool interpolating,
+                                  const std::vector<float>& supported,int playbackHz=0){
         if(supported.empty())return 0.f;
+        // An app preference can only select a mode this session advertises.
+        // Keep the normal UI policy while paused or browsing.
+        if(activePlayback&&(playbackHz==72||playbackHz==90)){
+            if(float hz=findNear(float(playbackHz),supported))return hz;
+        }
         if(!activePlayback||!std::isfinite(videoFps)||videoFps<=1.f){
             float r=findNear(90.f,supported);
             return r>0.f?r:highestSupported(supported);
@@ -79,6 +85,10 @@ struct Refresh {
         }else if(effFps>=29.f&&effFps<=31.f){
             r=firstSupported({90.f,120.f},supported);
             if(r<=0.f)r=highestAtLeast(72.f,supported);
+        }else if(effFps>=39.5f&&effFps<=40.5f){
+            // Prefer an exact multiple. At 90 Hz even the shorter hold
+            // occupies two refreshes, whereas 72 Hz sometimes holds for one.
+            r=firstSupported({80.f,120.f,90.f,72.f},supported);
         }else if(effFps>=58.f&&effFps<=61.5f){
             r=firstSupported({120.f,90.f},supported);
             if(r<=0.f)r=highestSupported(supported);
@@ -88,8 +98,8 @@ struct Refresh {
 
     // Returns true when preferred changed. Debounces cadence switches unless no
     // rate has been selected yet (initial selection or after modes/resume).
-    bool updateTarget(float videoFps,bool activePlayback,bool interpolating,Clock::time_point now){
-        const float desired=selectTargetRate(videoFps,activePlayback,interpolating,supported);
+    bool updateTarget(float videoFps,bool activePlayback,bool interpolating,Clock::time_point now,int playbackHz=0){
+        const float desired=selectTargetRate(videoFps,activePlayback,interpolating,supported,playbackHz);
         if(desired<=0.f)return false;
         if(preferred<=0.f){
             preferred=desired;candidate=0.f;
@@ -139,16 +149,13 @@ struct Refresh {
         }
         LOGI("RATE supported=%s",list.c_str());
     }
-    void setContentCadence(float videoFps,bool activePlayback,bool interpolating){
-        updateTarget(videoFps,activePlayback,interpolating,Clock::now());
-    }
     void resume(XrSession session){if(available)modes(session);preferred=0;candidate=0;pending=true;attempts=0;next={};}
     void changed(const XrEventDataDisplayRefreshRateChangedFB& e){
         LOGI("RATE event from=%.2f to=%.2f",e.fromDisplayRefreshRate,e.toDisplayRefreshRate);
         pending=true;next={};
     }
-    void tick(XrSession session,XrDuration period,bool focused,float videoFps=0.f,bool activePlayback=false,bool interpolating=false){
-        setContentCadence(videoFps,activePlayback,interpolating);
+    void tick(XrSession session,XrDuration period,bool focused,float videoFps,bool activePlayback,bool interpolating,int playbackHz){
+        updateTarget(videoFps,activePlayback,interpolating,Clock::now(),playbackHz);
         if(!pending&&Clock::now()<next)return;
         pending=false;
         float hz=0;
