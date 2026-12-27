@@ -33,6 +33,7 @@ final class Playback implements Av1Video.Listener {
     Tracks network;
     int buffering=100;
     boolean started=false,ended=false,muted=false,wantPlay=false,silent=true;
+    private boolean preserveProgress=false;
     boolean isLive=false;
     float playbackRate=1.0f;
     int width=1920,height=1080;
@@ -91,6 +92,14 @@ final class Playback implements Av1Video.Listener {
         appliedAudioDelayUs=Long.MIN_VALUE;
         appliedSpuDelayUs=Long.MIN_VALUE;
         close();
+        // Replaying the same local clip for a timing comparison must not
+        // overwrite the viewer's bookmark. Consume this opt-in on one open,
+        // retaining it only for a decoder retry of that same item.
+        boolean retry=offsetMs>=0&&newKey.equals(key);
+        preserveProgress=tracks==null&&((retry&&preserveProgress)||
+                (newKey.equals(app.getIntent().getDataString())&&
+                 app.getIntent().getBooleanExtra("preserveProgress",false)));
+        app.getIntent().removeExtra("preserveProgress");
         software=useSoftware;
         retryPending=false;
         sampleAt=-1;cadence="";trackFps=0;
@@ -126,7 +135,8 @@ final class Playback implements Av1Video.Listener {
         // software decoding and all network sources on the original path.
         if(network==null&&!software&&app.captionMode!=2&&(!Library.DEMO.equals(key)||Flags.TEST)){
             resetStartup();
-            av1=new Av1Video(()->library.open(newKey),app.ui,surface,stream,startAt,this);
+            av1=new Av1Video(()->library.open(newKey),app.ui,surface,stream,startAt,this,
+                    app.interpolationEnabled&&app.strength>0&&resolvedStereoMode()==0);
             av1.start();
         }else openPlayer();
     }
@@ -139,7 +149,7 @@ final class Playback implements Av1Video.Listener {
         if(app.dead||av1!=video||retryPending)return;
         av1Ready=true;
         trackFps=video.fps;
-        app.trackRate(stream,trackFps);
+        app.trackRate(stream,trackFps,video.orderedSurface);
         if(stereoOverride==STEREO_AUTO&&looksLikeFullSbs(video.width,video.height)){
             fullSbs=detectedFullSbs=true;
             app.stereoVideo(true);
@@ -170,7 +180,7 @@ final class Playback implements Av1Video.Listener {
     private void playing(){
         if(!started){
             started=true;
-            if(!muted){
+            if(!muted&&!preserveProgress){
                 if(network==null)library.prefs.edit().putString("last",key).apply();
                 app.browser.record(item,startAt,duration(),false);
             }
@@ -184,7 +194,7 @@ final class Playback implements Av1Video.Listener {
         if(retryPending||ended)return;
         ended=true;
         if(av1!=null)av1.play(false,playbackRate);
-        if(!muted){
+        if(!muted&&!preserveProgress){
             if(network==null)library.prefs.edit().putLong("time."+key,0).apply();
             app.browser.record(item,0,duration(),true);
         }
@@ -353,7 +363,7 @@ final class Playback implements Av1Video.Listener {
         IMedia.VideoTrack t=player.getCurrentVideoTrack();
         if(t!=null){
             trackFps=t.frameRateDen>0?(float)t.frameRateNum/t.frameRateDen:0.f;
-            app.trackRate(stream,trackFps);
+            app.trackRate(stream,trackFps,false);
             boolean rotated=t.orientation==IMedia.VideoTrack.Orientation.LeftTop
                     ||t.orientation==IMedia.VideoTrack.Orientation.LeftBottom
                     ||t.orientation==IMedia.VideoTrack.Orientation.RightTop
@@ -541,7 +551,7 @@ final class Playback implements Av1Video.Listener {
         if(av1Ready&&started&&!ended)av1.play(app.allowed(),playbackRate);
     }
     void save(){
-        if(isLive)return;
+        if(isLive||preserveProgress)return;
         if(!muted&&hasMedia()&&started&&!ended&&!Library.DEMO.equals(key)&&time()>0){
             long t=time(),length=duration();
             lastGoodTimeMs=t;

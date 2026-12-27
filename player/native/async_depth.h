@@ -139,7 +139,7 @@ struct DepthFrame {
     uint64_t generation=0, sequence=0;
     int w=0,h=0;
     int64_t pts=0, capturedNs=0;
-    bool inspect=false,paused=false,ok=false;
+    bool inspect=false,paused=false,ok=false,motion=false;
     std::vector<uint8_t> rgba;
     std::vector<float> raw;
 };
@@ -228,7 +228,7 @@ struct DepthStream {
     // model switch. Only CPU-owned snapshots cross the thread boundary.
     float sample(const std::vector<uint8_t>& rgba,int w,int h,int64_t pts,Clock::time_point started,
                  bool paused,bool throttle,bool inspect,bool redraw=false,
-                 int64_t renderPts=0,bool cutBeforeSubmit=false){
+                 int64_t renderPts=0,bool cutBeforeSubmit=false,bool motion=false){
         const auto ns=[](Clock::time_point t){
             return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
         };
@@ -246,7 +246,7 @@ struct DepthStream {
                 job.sequence=++timeline.sequence;
                 job.w=w; job.h=h;
                 job.pts=pts; job.capturedNs=ns(started);
-                job.inspect=inspect; job.paused=paused;
+                job.inspect=inspect; job.paused=paused; job.motion=motion;
                 job.rgba=rgba;
             });
             if(result==DepthQueue::Submitted::Dropped) ++stats.dropped;

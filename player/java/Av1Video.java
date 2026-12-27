@@ -28,6 +28,7 @@ final class Av1Video implements Runnable {
     private final Surface surface;
     private final Listener listener;
     private final int stream;
+    private final boolean motionRequested;
     private final Thread worker;
     private final Av1Clock clock=new Av1Clock();
     private volatile boolean closed;
@@ -35,19 +36,20 @@ final class Av1Video implements Runnable {
     private long generation,seekUs;
     private MediaCodec codec;
     // Published to the UI thread by the prepared or fallback callback.
-    boolean matched,hasAudio;
+    boolean matched,hasAudio,orderedSurface;
     int width,height,sarNum,sarDen;
     long lengthMs;
     float fps;
     String name;
     volatile long rendered,dropped;
 
-    Av1Video(Source source,Handler ui,Surface surface,int stream,long startMs,Listener listener){
+    Av1Video(Source source,Handler ui,Surface surface,int stream,long startMs,Listener listener,boolean motionRequested){
         this.source=source;
         this.ui=ui;
         this.surface=surface;
         this.stream=stream;
         this.listener=listener;
+        this.motionRequested=motionRequested;
         worker=new Thread(this,"PiliAV1");
         seek(startMs);
     }
@@ -104,9 +106,20 @@ final class Av1Video implements Runnable {
             matched=true;
             MediaFormat format=input.getTrackFormat(video);
             readFormat(format);
+            // This is a non-View SurfaceTexture. Keep each frame available for
+            // its adjacent pair, even while the first stereo frames are drawn.
+            orderedSurface=motionRequested&&fps>=23f&&fps<=30.1f;
+            if(orderedSurface)format.setInteger(MediaFormat.KEY_ALLOW_FRAME_DROP,0);
             input.selectTrack(video);
             stage="configure";
-            if(!configure(format))return;
+            if(!configure(format)){
+                // Retain hardware playback if the optional queue policy is
+                // rejected. A seek must reconfigure with the accepted format.
+                if(!orderedSurface||closed)return;
+                orderedSurface=false;
+                format=input.getTrackFormat(video);
+                if(!configure(format))return;
+            }
             stage="decode";
             ui.post(()->{if(!closed)listener.prepared(this);});
             decode(input,format);
@@ -153,14 +166,15 @@ final class Av1Video implements Runnable {
                 codec.configure(format,surface,null,0);
                 codec.start();
                 Log.i(TAG,"AV1 stream="+stream+" decoder="+name+" hardware=true size="+width+"x"+height+
-                        " fps="+fps+" audio="+hasAudio);
+                        " fps="+fps+" audio="+hasAudio+" paced="+orderedSurface);
                 return true;
             }catch(IOException|RuntimeException e){
                 Log.w(TAG,"AV1 stream="+stream+" decoder="+info.getName()+" configure="+e.getClass().getSimpleName());
                 releaseCodec();
             }
         }
-        if(!closed)Log.w(TAG,"AV1 stream="+stream+" no compatible hardware decoder");
+        if(!closed)Log.w(TAG,"AV1 stream="+stream+(orderedSurface?
+                " retrying default surface queue":" no compatible hardware decoder"));
         return false;
     }
     private void releaseCodec(){
@@ -226,6 +240,9 @@ final class Av1Video implements Runnable {
             boolean show=frame&&info.presentationTimeUs>=target-15_000&&awaitFrame(serial,info.presentationTimeUs);
             codec.releaseOutputBuffer(index,show);
             if(show){
+                if(orderedSurface)synchronized(this){
+                    if(serial==generation&&running)clock.released(info.presentationTimeUs,now());
+                }
                 if(++rendered==1)Log.i(TAG,"AV1 stream="+stream+" firstFrameUs="+info.presentationTimeUs+" decoder="+name);
             }else if(frame)dropped++;
             if(outputEnd&&!hasAudio){
@@ -237,7 +254,7 @@ final class Av1Video implements Runnable {
     private synchronized boolean awaitFrame(long serial,long ptsUs)throws InterruptedException{
         while(!closed&&serial==generation){
             if(!running){wait();continue;}
-            long remaining=clock.waitUs(ptsUs,now());
+            long remaining=orderedSurface?clock.motionWaitUs(ptsUs,now()):clock.waitUs(ptsUs,now());
             if(remaining<=1_000)return remaining>=-100_000;
             wait(Math.min(40,remaining/1_000));
         }

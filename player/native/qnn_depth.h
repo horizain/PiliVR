@@ -295,8 +295,9 @@ public:
         });
     }
 
-    bool setPowerMode(bool highPerf) {
-        if (highPerf == highPerfActive_) return true;
+    bool setPowerMode(bool highPerf, bool sustained = false) {
+        sustained = highPerf && sustained;
+        if (highPerf == highPerfActive_ && sustained == sustainedActive_) return true;
         if (!perfInfra_ || !hasPowerConfig_ || !perfInfra_->setPowerConfig) return false;
 
         QnnHtpPerfInfrastructure_PowerConfig_t dcvs{};
@@ -310,9 +311,10 @@ public:
         c.setSleepLatency = 1;
         c.sleepLatency = highPerf ? 40 : 2000;
         c.setBusParams = 1;
-        c.busVoltageCornerMin = highPerf ? DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER : DCVS_VOLTAGE_VCORNER_MIN_VOLTAGE_CORNER;
-        c.busVoltageCornerTarget = highPerf ? DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER : DCVS_VOLTAGE_VCORNER_SVS;
-        c.busVoltageCornerMax = highPerf ? DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER : DCVS_VOLTAGE_VCORNER_NOM;
+        const auto active = sustained ? DCVS_VOLTAGE_VCORNER_NOM_PLUS : DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+        c.busVoltageCornerMin = highPerf ? active : DCVS_VOLTAGE_VCORNER_MIN_VOLTAGE_CORNER;
+        c.busVoltageCornerTarget = highPerf ? active : DCVS_VOLTAGE_VCORNER_SVS;
+        c.busVoltageCornerMax = highPerf ? active : DCVS_VOLTAGE_VCORNER_NOM;
         c.setCoreParams = 1;
         c.coreVoltageCornerMin = c.busVoltageCornerMin;
         c.coreVoltageCornerTarget = c.busVoltageCornerTarget;
@@ -324,7 +326,8 @@ public:
             return false;
         }
         highPerfActive_ = highPerf;
-        PILIVR_QNN_LOGI("QNN HTP power mode -> %s", highPerf ? "highPerf" : "powerSaver");
+        sustainedActive_ = sustained;
+        PILIVR_QNN_LOGI("QNN HTP power mode -> %s", sustained ? "sustained" : highPerf ? "highPerf" : "powerSaver");
         return true;
     }
 
@@ -704,6 +707,7 @@ private:
     uint32_t powerConfigId_ = 0;
     bool hasPowerConfig_ = false;
     bool highPerfActive_ = false;
+    bool sustainedActive_ = false;
     bool ok_ = false;
 };
 

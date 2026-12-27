@@ -166,11 +166,14 @@ inline void attach(GLuint fbo,GLuint tex,GLenum target=GL_FRAMEBUFFER) {
 }
 
 #include "panel_geometry.h"
+#include "motion_pacer.h"
 struct Frame {
     GLuint tex=0;
     GLsync fence=nullptr;
     GLsync consumerFence=nullptr;
     int stream=0,mode=0,strength=0,width=0;
+    int epoch=0;
+    pilivr::MovieFrame kind=pilivr::MovieFrame::Direct;
     int64_t timestamp=0;
     uint64_t id=0;
     Clock::time_point latchedAt{};
@@ -211,7 +214,7 @@ struct App {
     std::atomic<uint64_t> latchedFrames{0},presentedFrames{0};
     std::atomic<int64_t> outputPeriodNs{0};
     std::atomic<float> realFps{0.f}, interpFps{0.f}, trackFps{0.f};
-    std::atomic<bool> interpActive{false};
+    std::atomic<bool> interpActive{false},orderedSurface{false};
     std::atomic<bool> xrFocused{false};
     std::atomic<int> edgeMode{1};
     std::atomic<float> fadeStrength{0.16f};

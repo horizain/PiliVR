@@ -54,6 +54,15 @@ class VideoTiming(unittest.TestCase):
             collect.status(package)
         out.assert_called_once_with("12:00:01.000 METRIC FPS=61/90 FrmGpu=17.34ms ATWGPU=16.52ms FrmLate=27 VsyncDelay=2 LayerCnt=4")
 
+    def test_status_motion_counts_only(self):
+        fields=("MOTION stream=3 src=90 mid=88 predicted=1 pairs=89 cuts=1 unpaired=0 "
+                "omitted=0 maxReady=3 maxGapMs=27.78 windowMs=3000.00 "
+                "oneTick=125 twoTicks=52 threePlus=2 withXrGap=1")
+        log="12-26 12:00:02.000 I/PiliXR(  123): "+fields+" file=private.mp4 src=private"
+        with patch.object(collect,"adb",side_effect=["123",log]),patch("builtins.print") as out:
+            collect.status()
+        out.assert_called_once_with("12:00:02.000 "+fields)
+
     def test_stages(self):
         trace = "\n".join([
             "GPU_TIMING width=518 stage=disp gpuMs=99.0",

@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -21,6 +22,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -56,7 +58,7 @@ std::string loadFile(const std::string& path) {
 
 std::string extractShader(const std::string& text, const std::string& name) {
     const std::string begin = name + "=program(R\"glsl(";
-    const std::string end = ")glsl\");";
+    const std::string end = ")glsl\"";
     size_t b = text.find(begin);
     require(b != std::string::npos, "Missing shader marker for " + name);
     b += begin.size();
@@ -2115,6 +2117,14 @@ int main(int argc, char** argv) {
                 ++pollTrueCount;
                 lastPoll = p;
             }
+        }
+        // A software GPU can still be executing the first dispatch after the
+        // CPU has enqueued all 14 frames. Drain the outstanding async request
+        // without introducing a blocking readback in the renderer.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!pollTrueCount && std::chrono::steady_clock::now() < deadline) {
+            if (gpu.pollLdiStats(lastPoll)) ++pollTrueCount;
+            else std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         checkGl("test16 pollLdiStats GL");
         require(pollTrueCount > 0 && lastPoll.totalTiles > 0, "test16 pollLdiStats never produced a valid async result");

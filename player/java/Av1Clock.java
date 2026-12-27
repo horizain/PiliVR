@@ -5,6 +5,7 @@ package dev.pilivr.zipplayer;
 // frame pacing on every event. The decoder owns the lock around these calls.
 final class Av1Clock {
     private long mediaUs, anchorUs, seekAtUs, lastAudioUs;
+    private long releasedPtsUs=-1, releasedAtUs;
     private boolean seeking, running, following;
     private float speed=1f;
 
@@ -15,6 +16,7 @@ final class Av1Clock {
         return mediaUs+Math.round(Math.max(0,nowUs-anchorUs)*(double)speed);
     }
     void play(boolean run,float rate,long nowUs){
+        if(!run||speed!=rate)releasedPtsUs=-1;
         mediaUs=position(nowUs);
         anchorUs=nowUs;
         if(run&&!running)lastAudioUs=nowUs;
@@ -22,6 +24,7 @@ final class Av1Clock {
         running=run;
     }
     void seek(long targetUs,long nowUs){
+        releasedPtsUs=-1;
         mediaUs=Math.max(0,targetUs);
         seekAtUs=anchorUs=lastAudioUs=nowUs;
         seeking=true;
@@ -40,5 +43,19 @@ final class Av1Clock {
     }
     long waitUs(long ptsUs,long nowUs){
         return Math.round((ptsUs-position(nowUs))/(double)speed);
+    }
+    void released(long ptsUs,long nowUs){
+        releasedPtsUs=ptsUs;
+        releasedAtUs=nowUs;
+    }
+    // A cold decoder can be several frames behind at its first output. A
+    // short catch-up interval protects SurfaceTexture without moving the audio
+    // clock or defeating the existing 100 ms late-frame discard.
+    long motionWaitUs(long ptsUs,long nowUs){
+        long audioWait=waitUs(ptsUs,nowUs);
+        long delta=ptsUs-releasedPtsUs;
+        if(releasedPtsUs<0||delta<29_000||delta>46_000||speed!=1f||audioWait<-100_000)
+            return audioWait;
+        return Math.max(audioWait,releasedAtUs+delta*9/10-nowUs);
     }
 }

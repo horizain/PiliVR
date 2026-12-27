@@ -346,7 +346,14 @@ static void testR1(){
         failStateAlloc=false;
         const std::string path;
         const int before=executions;
-        Queue queue([&]{ return pilivr::DepthBackend(&assets,path); });
+        {
+            pilivr::DepthBackend lazy(&assets,path);
+            assert(!live && executions==before);
+            pilivr::DepthBackend prepared(&assets,path,518);
+            assert(live==4 && executions==before);
+        }
+        assert(!live);
+        Queue queue([&]{ return pilivr::DepthBackend(&assets,path,518); });
         auto submit=[&](int seq){
             return queue.submit([&](pilivr::DepthPacket& p){
                 p.w=518; p.h=294; p.sequence=seq;
@@ -531,6 +538,15 @@ int main(){
         assert(q.setPowerMode(true) && q.isHighPerf() && setPowerCalls==3);
         assert(c.powerMode==QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_PERFORMANCE_MODE && c.dcvsEnable==0);
         assert(q.setPowerMode(true) && setPowerCalls==3);
+        assert(q.setPowerMode(true,true) && setPowerCalls==4);
+        assert(c.coreVoltageCornerTarget==DCVS_VOLTAGE_VCORNER_NOM_PLUS &&
+               c.busVoltageCornerMax==DCVS_VOLTAGE_VCORNER_NOM_PLUS);
+        assert(q.setPowerMode(true,true) && setPowerCalls==4);
+        assert(q.setPowerMode(true) && setPowerCalls==5);
+        assert(c.coreVoltageCornerTarget==DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER);
+        assert(q.setPowerMode(true,true) && setPowerCalls==6);
+        assert(q.setPowerMode(false) && setPowerCalls==7 && !q.isHighPerf());
+        assert(c.powerMode==QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_POWER_SAVER_MODE);
     }
     assert(destroyPowerCalls==1 && powerConfigDestroyed);
     mockPerfInfra=false;

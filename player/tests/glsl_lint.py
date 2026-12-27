@@ -148,6 +148,8 @@ def collect_variants():
             variants = [("", src)]
             if "#ifdef DA2_FLOW" in src:
                 variants.append(("_flow", src.replace("#version 310 es", "#version 310 es\n#define DA2_FLOW 1", 1)))
+            if "#ifdef PILI_GUIDED_EYES" in src:
+                variants.append(("_guided", src.replace("#version 300 es", "#version 300 es\n#define PILI_GUIDED_EYES 1", 1)))
             if "#ifdef STORE_IMG" in src:
                 variants.append(("_store_img", src.replace("#version 310 es", "#version 310 es\n#define STORE_IMG 1", 1)))
             line_no = text.count("\n", 0, m.start()) + 1

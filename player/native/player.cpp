@@ -10,12 +10,18 @@ static std::shared_ptr<App> get(JNIEnv* env,jobject activity) {
     auto a=current;
     return a && env->IsSameObject(a->activity,activity) ? a:nullptr;
 }
-static void runSession(std::shared_ptr<App> a) {
+static void runSession(std::shared_ptr<App> a,int launchDepth) {
     std::lock_guard sessionLock(runtimeMutex);
     try{
         Env j(a->vm);
         try{
             if(!a->quit){
+                // Overlap model setup for a direct 3D launch with OpenXR
+                // initialization. Theater joins the movie worker before the
+                // depth queue leaves scope. All QNN work stays on its thread.
+                pilivr::DepthStream<pilivr::DepthPacket> depth([&]{
+                    return pilivr::DepthBackend(a->assets,a->cachePath,launchDepth);
+                });
                 Theater theater(*a,j.e);
                 theater.init();
                 theater.worker=std::thread([&]{
@@ -23,7 +29,7 @@ static void runSession(std::shared_ptr<App> a) {
                         Env worker(a->vm);
                         try{
                             GLContext gc(&theater.gl);
-                            Movie video(*a,worker.e);
+                            Movie video(*a,worker.e,depth,launchDepth!=0);
                             video.run();
                         }catch(const std::exception& e){if(!a->quit)a->fail(worker.e,e.what());a->requestStop();}
                     }catch(const std::exception& e){LOGE("worker Env failed: %s",e.what());a->requestStop();}
@@ -55,7 +61,7 @@ static void runSession(std::shared_ptr<App> a) {
 static Screen screenSpec(int eye,int width,int distance){
     return {eyeSize(eye)?eye:2400,std::clamp(width,32,72),std::clamp(distance,22,50)};
 }
-JNI_FN(boot)(JNIEnv* env,jobject activity,jobject assets,jstring path,jint eye,jint width,jint distance,jint windowMm,jint windowWidthMm){
+JNI_FN(boot)(JNIEnv* env,jobject activity,jobject assets,jstring path,jint eye,jint width,jint distance,jint windowMm,jint windowWidthMm,jint launchDepth){
     std::lock_guard lock(currentMutex);
     if(current && env->IsSameObject(current->activity,activity) && !current->quit)return;
     if(!path)return;
@@ -86,7 +92,7 @@ JNI_FN(boot)(JNIEnv* env,jobject activity,jobject assets,jstring path,jint eye,j
     current->cachePath=std::move(cachePath);
     pilivr_qnn::QnnDepth::initAdspLibraryPath();
     try{
-        std::thread(runSession,current).detach();
+        std::thread(runSession,current,int(launchDepth)).detach();
     }catch(const std::exception& e){
         LOGE("boot thread launch failed: %s",e.what());
         current->requestStop();
@@ -216,8 +222,9 @@ JNI_FN(inspectDepth)(JNIEnv* env,jobject self,jint presentation){
 }
 JNI_FN(movie)(JNIEnv* env,jobject self,jint stream,jfloat aspect,jboolean reset){
     if(auto app=get(env,self)){
-        if(stream!=app->stream.load())app->trackFps=0.f;
         if(stream==0||stream!=app->stream.load()){
+            app->trackFps=0.f;
+            app->orderedSurface=false;
             app->sourceWidth=1920;
             app->sourceHeight=1080;
         }
@@ -231,9 +238,11 @@ JNI_FN(movie)(JNIEnv* env,jobject self,jint stream,jfloat aspect,jboolean reset)
         app->refresh();
     }
 }
-JNI_FN(trackRate)(JNIEnv* env,jobject self,jint stream,jfloat fps){
-    if(auto app=get(env,self);app && app->stream.load()==stream)
+JNI_FN(trackRate)(JNIEnv* env,jobject self,jint stream,jfloat fps,jboolean ordered){
+    if(auto app=get(env,self);app && app->stream.load()==stream){
+        app->orderedSurface=ordered;
         app->trackFps=fps>0.f && fps<1000.f?fps:0.f;
+    }
 }
 JNI_FN(sourceSize)(JNIEnv* env,jobject self,jint stream,jint width,jint height){
     if(auto app=get(env,self); app && (stream==0 || app->stream.load()==stream)){

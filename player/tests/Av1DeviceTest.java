@@ -42,7 +42,7 @@ public final class Av1DeviceTest implements Av1Video.Listener {
             },handler);
             Av1Video video=new Av1Video(()->new AssetFileDescriptor(
                     ParcelFileDescriptor.open(clip,ParcelFileDescriptor.MODE_READ_ONLY),0,clip.length()),
-                    handler,sink.getSurface(),1,0,this);
+                    handler,sink.getSurface(),1,0,this,true);
             try{
                 video.start();
                 check(opened.await(6,TimeUnit.SECONDS),"probe timeout");

@@ -116,12 +116,56 @@ class DepthBackend {
     std::unique_ptr<DepthModel> model;
     uint64_t generation=0;
     bool high=false;
+    bool sustained=false,needBurst=false;
+    int onTime=0;
     std::chrono::steady_clock::time_point retry{};
+    void loadModel(int width,int height){
+        model.reset(); // one resident context, including during tier switches
+        sustained=needBurst=false;onTime=0;
+        generation=0;
+        void* cache=nullptr;
+#ifndef PILI_DA2_VARIANT
+        if(!pipelines){
+            require(ncnn::get_gpu_count()>0,"Vulkan GPU unavailable");
+            ncnn::set_omp_num_threads(2);
+            ncnn::set_kmp_blocktime(0);
+            LOGI("Vulkan %s",ncnn::get_gpu_info(0).device_name());
+            pipelines=std::make_unique<ncnn::PipelineCache>(ncnn::get_gpu_device(0));
+            if(access(cachePath.c_str(),R_OK)==0) pipelines->load_cache(cachePath.c_str());
+        }
+        cache=pipelines.get();
+#else
+        (void)cachePath;
+#endif
+        model=std::make_unique<DepthModel>(assets,width,height,cache);
+#ifndef PILI_DA2_VARIANT
+        const auto temp=cachePath+".new";
+        if(pipelines->save_cache(temp.c_str())==0) rename(temp.c_str(),cachePath.c_str());
+#endif
+        power(high);
+        LOGI("DEPTH async model ready %dx%d QNN=%d",width,height,int(model->usingQnn));
+    }
 public:
-    DepthBackend(AAssetManager* assets,const std::string& path):assets(assets),cachePath(path){}
+    DepthBackend(AAssetManager* assets,const std::string& path,int launchDepth=0)
+        :assets(assets),cachePath(path){
+#ifdef PILI_DA2_VARIANT
+        // Only a known direct 3D playback request opts in. Opening the library
+        // remains lazy. Preloading runs no inference and advances no state.
+        if(launchDepth==518||launchDepth==448){
+            try {loadModel(launchDepth,launchDepth==518?294:252);}
+            catch(const std::exception& ex){
+                model.reset();
+                LOGI("DEPTH preload unavailable, retry on first frame: %s",ex.what());
+            }
+        }
+#else
+        (void)launchDepth;
+#endif
+    }
     void power(bool value){
         high=value;
-        if(model && model->qnn) model->qnn->setPowerMode(high);
+        if(!high){sustained=false;onTime=0;}
+        if(model && model->qnn) model->qnn->setPowerMode(high,sustained);
     }
     void process(DepthPacket& job) noexcept {
         job.ok=false;
@@ -129,31 +173,24 @@ public:
         try {
             if(!model || model->w!=job.w || model->h!=job.h){
                 if(std::chrono::steady_clock::now()<retry) return;
-                model.reset(); // one resident context, including during tier switches
-                generation=0;
-                void* cache=nullptr;
-#ifndef PILI_DA2_VARIANT
-                if(!pipelines){
-                    require(ncnn::get_gpu_count()>0,"Vulkan GPU unavailable");
-                    ncnn::set_omp_num_threads(2);
-                    ncnn::set_kmp_blocktime(0);
-                    LOGI("Vulkan %s",ncnn::get_gpu_info(0).device_name());
-                    pipelines=std::make_unique<ncnn::PipelineCache>(ncnn::get_gpu_device(0));
-                    if(access(cachePath.c_str(),R_OK)==0) pipelines->load_cache(cachePath.c_str());
-                }
-                cache=pipelines.get();
-#else
-                (void)cachePath;
-#endif
-                model=std::make_unique<DepthModel>(assets,job.w,job.h,cache);
-#ifndef PILI_DA2_VARIANT
-                const auto temp=cachePath+".new";
-                if(pipelines->save_cache(temp.c_str())==0) rename(temp.c_str(),cachePath.c_str());
-#endif
-                power(high);
-                LOGI("DEPTH async model ready %dx%d QNN=%d",job.w,job.h,int(model->usingQnn));
+                loadModel(job.w,job.h);
+            }
+            // Only lower this context's QNN vote after the enhanced model has
+            // demonstrated headroom. Leave a guard before the 33.3 ms deadline.
+            const bool eligible=high&&model->qnn&&job.motion&&!job.inspect&&!job.paused&&job.w==518;
+            if(!eligible){
+                onTime=0;
+                if(sustained){sustained=false;power(high);}
+            }else if(!sustained&&!needBurst&&onTime>=12){
+                sustained=model->qnn->setPowerMode(true,true);
+                needBurst=!sustained;
             }
             model->execute(job,generation!=job.generation);
+            if(sustained&&(!job.ok||job.callMs>31.)){
+                sustained=false;needBurst=true;power(high);
+            }
+            if(eligible&&!sustained&&!needBurst)
+                onTime=job.ok&&job.callMs>=0.&&job.callMs<27.?onTime+1:0;
             generation=job.ok?job.generation:0;
             if(!job.ok) LOGE("DEPTH invalid inference result %dx%d",job.w,job.h);
         } catch(const std::exception& ex) {

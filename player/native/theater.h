@@ -31,7 +31,8 @@ struct Theater {
     int slot=-1,displayedStream=0,displayedMode=0,displayedStrength=-1;
     XrTime base=0;
     uint64_t baseProduced=0,displayedId=0;
-    int baseStream=-1;
+    int baseStream=-1,baseEpoch=-1;
+    pilivr::MotionPacer motionClock;
     int64_t basePeriod=0;
     std::unique_ptr<Controls> controls;
     Refresh refresh;
@@ -55,7 +56,8 @@ struct Theater {
     XrPosef origin{{0,0,0,1},{0,0,0}};
     Clock::time_point stats=Clock::now();
     int submitted=0,changes=0;
-    uint64_t submittedMovieId=0,omitted=0;
+    Frame submittedFilm{};
+    pilivr::MotionDelivery delivery;
     std::vector<double> deliveryMs;
     std::thread worker;
 
@@ -457,7 +459,7 @@ void main(){
         if(!v){controls->clear();pointing.cancelDrag();}
         if(v){
             app.center++;refresh.resume(session);stats=Clock::now();submitted=changes=0;
-            deliveryMs.clear();submittedMovieId=omitted=0;
+            deliveryMs.clear();delivery={};motionClock.reset();
             base=0;baseProduced=0;baseStream=-1;basePeriod=0;
         }
         env->CallVoidMethod(app.activity,app.focus,jboolean(v));
@@ -490,7 +492,30 @@ void main(){
             buf={XR_TYPE_EVENT_DATA_BUFFER};
         }
     }
-    void latch(XrTime when) {
+    // Ordinary/LDI playback retains its bounded presentation queue.
+    uint64_t directFrame(XrTime when,uint64_t total,int64_t period){
+        const bool periodChanged=period>0 && (basePeriod<=0 || std::llabs(period-basePeriod)>basePeriod/20);
+        if(base==0||period<=0||periodChanged){
+            base=when;baseProduced=total;basePeriod=period;
+        }
+        uint64_t wanted=total;
+        if(basePeriod>0&&when>=base){
+            wanted=std::min(total,baseProduced+uint64_t(when-base)/uint64_t(basePeriod));
+            if(displayedId>0&&wanted>displayedId+1&&total-displayedId<=4){
+                wanted=displayedId+1;
+                base=when;baseProduced=wanted;
+            }
+            if(total>wanted+3){
+                wanted=total-3;
+                base=when;baseProduced=wanted;
+            }
+        }
+        if(!app.interpolate&&!app.ldiMode&&!app.isLiveStream&&app.strength>0&&
+           basePeriod>=25000000&&total-displayedId<=3)
+            wanted=std::min(total,displayedId+1);
+        return std::max(displayedId,wanted);
+    }
+    void latch(XrTime when,XrDuration displayPeriod) {
         {
             std::lock_guard lock(app.uiMutex);
             panelKind=app.panel;
@@ -531,55 +556,34 @@ void main(){
         {
         std::lock_guard lock(app.frameMutex);
         const uint64_t total=app.produced.load();
-        if(!total){slot=-1;app.reading=-1;renderSet->filmId=0;renderSet->filmStream=0;return;}
-        const int64_t period=app.outputPeriodNs.load();
-        // Only re-anchor the presentation clock on stream change or a genuine >5%
-        // cadence change (e.g. toggling interpolation). Small EMA jitter in frame
-        // period previously reset baseProduced=total almost every frame and skipped
-        // queued interpolated mid-frames.
-        const bool periodChanged=period>0 && (basePeriod<=0 || std::llabs(period-basePeriod) > basePeriod/20);
-        if(baseStream!=stream)displayedId=0;
-        if(base==0||baseStream!=stream||period<=0||periodChanged){
-            base=when;baseProduced=total;baseStream=stream;basePeriod=period;
+        const int epoch=app.epoch.load();
+        if(baseStream!=stream||baseEpoch!=epoch||total<displayedId){
+            displayedId=0;base=0;baseStream=stream;baseEpoch=epoch;
+            motionClock.reset();
         }
-        uint64_t wanted=total;
-        if(basePeriod>0 && when>=base) {
-            const uint64_t elapsed=uint64_t(when-base);
-            wanted=std::min(total,baseProduced+elapsed/uint64_t(basePeriod));
-            wanted=std::max(wanted,baseProduced);
-            // When the producer publishes an interpolated (mid, cur) pair back-to-back
-            // after an inference interval, advance one frame at a time and re-anchor
-            // the cadence clock so mid frames are paced evenly instead of skipped.
-            if(displayedId>0 && wanted>displayedId+1 && total>displayedId && total-displayedId<=4){
-                wanted=displayedId+1;
-                base=when;
-                baseProduced=wanted;
-            }
-            // Keep audio-video latency bounded (~2-3 frames) without skipping
-            // alternating interpolated frames when the clock slightly lags.
-            if(total>wanted+3){
-                wanted=total-3;
-                base=when;
-                baseProduced=wanted;
-            }
-        }
-        // Decoder signals already pace ordinary 24-30 Hz frames. Never
-        // go back to a previous ID when the PTS clock trails this latch.
-        if(!app.interpolate && !app.ldiMode && !app.isLiveStream && app.strength>0 &&
-           basePeriod>=25000000 && total>=displayedId && total-displayedId<=3)
-            wanted=std::min(total,displayedId+1);
-        if(displayedId<=total)wanted=std::max(displayedId,wanted);
-        int wantedSlot=int((wanted-1)%app.frames.size());
-        if(app.frames[wantedSlot].id!=wanted||app.frames[wantedSlot].stream!=stream)
-            wantedSlot=app.latest;
-        if(wantedSlot<0||app.frames[wantedSlot].id==0||app.frames[wantedSlot].stream!=stream){
-            slot=-1;
-            app.reading=-1;
-            renderSet->filmId=0;renderSet->filmStream=0;
-            base=0;baseStream=-1;baseProduced=0;basePeriod=0;
+        if(!total||app.latest<0||app.frames[app.latest].stream!=stream||
+           app.frames[app.latest].epoch!=epoch){
+            slot=-1;app.reading=-1;renderSet->filmId=0;renderSet->filmStream=0;
             return;
         }
-        if(slot==wantedSlot)return;
+        int64_t period=app.outputPeriodNs.load();
+        uint64_t wanted;
+        if(app.frames[app.latest].kind!=pilivr::MovieFrame::Direct&&app.playing){
+            // Keep the phase of the 2x clock through late ticks. Decode times
+            // are the fallback until the first measured source interval.
+            base=0;
+            const float fps=app.trackFps.load();
+            if(period<=0&&fps>1.f)period=std::llround(5.e8/fps);
+            const auto last=displayedId?displayedId:std::min(total-1,app.consumed.load());
+            delivery.maxReady=std::max(delivery.maxReady,total-last);
+            wanted=motionClock.select(last,total,when,period,displayPeriod,app.frames.size());
+        }else{
+            motionClock.reset();
+            wanted=directFrame(when,total,period);
+        }
+        const int wantedSlot=pilivr::movieSlot(app.frames,wanted,stream,epoch);
+        if(wantedSlot<0)return;
+        if(slot==wantedSlot&&displayedId==app.frames[wantedSlot].id)return;
         slot=wantedSlot;
         app.reading=slot;
         if(slot>=0){
@@ -590,6 +594,7 @@ void main(){
             }
             if(cur.id>app.consumed.load())app.consumed=cur.id;
             displayedId=cur.id;
+            motionClock.selected(cur.kind);
             if(cur.mode!=displayedMode||cur.stream!=displayedStream||cur.strength!=displayedStrength||cur.width!=displayedWidth){
                 shouldLog=true;
                 logFrame.stream=cur.stream;logFrame.id=cur.id;logFrame.mode=cur.mode;
@@ -721,7 +726,8 @@ void main(){
         glcheck("settings quad");
         sw.end();
     }
-    bool render(XrTime when,LayerList& layers){
+    bool render(XrTime when,XrDuration displayPeriod,LayerList& layers){
+        submittedFilm.id=0;
         XrViewLocateInfo loc{XR_TYPE_VIEW_LOCATE_INFO};
         loc.viewConfigurationType=XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
         loc.displayTime=when;loc.space=local;
@@ -755,7 +761,7 @@ void main(){
                 LOGI("Screen centered, view flags=%lld",(long long)state.viewStateFlags);
             }
         }
-        latch(when);
+        latch(when,displayPeriod);
         std::string sample;
 #if PILI_TEST
         {
@@ -859,25 +865,30 @@ void main(){
                     snap.tex=cur.tex;
                     snap.width=cur.width;
                     snap.stream=cur.stream;
-                    validSnap=(snap.id!=0&&snap.tex!=0&&snap.width>0&&snap.stream==activeStream);
+                    snap.epoch=cur.epoch;
+                    snap.kind=cur.kind;
+                    snap.latchedAt=cur.latchedAt;
+                    validSnap=(snap.id!=0&&snap.tex!=0&&snap.width>0&&snap.stream==activeStream&&
+                               snap.epoch==app.epoch.load());
                     if(!validSnap)app.reading=-1;
                 }
                 if(!validSnap){
                     slot=-1;
-                    if(snap.stream!=activeStream||r.filmStream!=activeStream){
+                    if(snap.stream!=activeStream||r.filmStream!=activeStream||snap.epoch!=app.epoch.load()){
                         r.filmId=0;r.filmStream=0;
                     }else if(r.filmId!=0&&room(2)){
                         for(int i=0;i<2;i++)submitFilm(i);
                     }
-                }else{
+                }else if(room(2)){
                     bool filmUpdated=false;
                     for(int i=0;i<2;i++){
                         if(r.filmId==0||r.filmId!=snap.id||edgeChanged||!sample.empty()){
                             updateFilm(snap,i,sample);
                             filmUpdated=true;
                         }
-                        if(room(2))submitFilm(i);
+                        submitFilm(i);
                     }
+                    submittedFilm=snap;
                     if(filmUpdated){
                         r.filmId=snap.id;r.filmStream=snap.stream;
                         GLsync newFence=glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);
@@ -971,29 +982,22 @@ void main(){
         }
         return true;
     }
-    void recorded(){
+    void recorded(XrTime when,XrDuration period){
         ++submitted;
-        if(slot>=0&&panelKind!=CALIBRATION&&!isBrowseKind(panelKind)){
-            uint64_t fid=0;
-            Clock::time_point latchedAt{};
-            {
-                std::lock_guard lock(app.frameMutex);
-                const Frame& f=app.frames[slot];
-                fid=f.id;
-                latchedAt=f.latchedAt;
-            }
+        // Count only the stereo images actually included in this successful
+        // xrEndFrame. A selected slot may have been hidden by a menu.
+        const auto& f=submittedFilm;
 #if PILI_TEST
-            if(fid && fid<submittedMovieId) LOGE("XR nonmonotonic video ID %llu after %llu",
-                (unsigned long long)fid,(unsigned long long)submittedMovieId);
+        if(f.id&&f.id<delivery.lastId&&f.stream==delivery.stream&&f.epoch==delivery.epoch)
+            LOGE("XR nonmonotonic video ID %llu after %llu",
+                (unsigned long long)f.id,(unsigned long long)delivery.lastId);
 #endif
-            if(fid!=0&&fid!=submittedMovieId){
-                ++changes;
-                ++app.presentedFrames;
-                if(submittedMovieId&&fid>submittedMovieId+1)omitted+=fid-submittedMovieId-1;
-                submittedMovieId=fid;
-                if(app.playing)deliveryMs.push_back(millis(latchedAt));
-            }
+        if(delivery.record(f.id,f.stream,f.epoch,f.kind,when,period)){
+            ++changes;
+            ++app.presentedFrames;
+            if(app.playing)deliveryMs.push_back(millis(f.latchedAt));
         }
+        if(!app.playing)delivery.lastKind=pilivr::MovieFrame::Direct;
         if(millis(stats)>=3000){
             const double window=millis(stats);
             LOGI("XR focused=%d display=%.1f newVideo=%.1f stereoViews=2 HUD=%d menu=%d rate=%.1f eye=%d",
@@ -1006,9 +1010,15 @@ void main(){
                 std::sort(deliveryMs.begin(),deliveryMs.end());
                 size_t n=deliveryMs.size();
                 LOGI("DELIVERY samples=%zu omitted=%llu latchToEndAvg=%.2f p95=%.2f max=%.2f",
-                    n,(unsigned long long)omitted,sum/n,deliveryMs[(n*95-1)/100],deliveryMs.back());
+                    n,(unsigned long long)delivery.omitted,sum/n,deliveryMs[(n*95-1)/100],deliveryMs.back());
             }
-            omitted=0;deliveryMs.clear();
+            if(delivery.sources||delivery.midpoints){
+                LOGI("MOTION stream=%d src=%d mid=%d predicted=%d pairs=%d cuts=%d unpaired=%d omitted=%llu maxReady=%llu maxGapMs=%.2f windowMs=%.2f oneTick=%d twoTicks=%d threePlus=%d withXrGap=%d",
+                    delivery.stream,delivery.sources,delivery.midpoints,delivery.predicted,delivery.pairs,delivery.cuts,
+                    delivery.unpaired,(unsigned long long)delivery.omitted,(unsigned long long)delivery.maxReady,
+                    delivery.maxGap*1.e-6,window,delivery.oneTick,delivery.twoTicks,delivery.threePlus,delivery.withXrGap);
+            }
+            delivery.nextWindow();deliveryMs.clear();
             submitted=changes=0;stats=Clock::now();
         }
     }
@@ -1027,11 +1037,11 @@ void main(){
             XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO};
             end.displayTime=state.predictedDisplayTime;
             end.environmentBlendMode=blendMode;
-            if(state.shouldRender&&render(state.predictedDisplayTime,layers)){
+            if(state.shouldRender&&render(state.predictedDisplayTime,state.predictedDisplayPeriod,layers)){
                 end.layerCount=layers.count;end.layers=layers.headers;
             }
             XR(xrEndFrame(session,&end));
-            if(end.layerCount)recorded();
+            if(end.layerCount)recorded(state.predictedDisplayTime,state.predictedDisplayPeriod);
         }
     }
     ~Theater(){

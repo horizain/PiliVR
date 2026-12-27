@@ -38,7 +38,7 @@ public final class MainActivity extends Activity {
         if(!Flags.STAGE_A)System.loadLibrary("ncnn");
         System.loadLibrary("pilivr");
     }
-    private native void boot(AssetManager am,String cachePath,int eye,int width,int distance,int windowMm,int windowWidthMm);
+    private native void boot(AssetManager am,String cachePath,int eye,int width,int distance,int windowMm,int windowWidthMm,int launchDepth);
     private native void subtitles(int mode);
     private native void screen(int eye,int width,int distance);
     private native void activeVideo(boolean enabled);
@@ -55,7 +55,7 @@ public final class MainActivity extends Activity {
     private native void interpolation(boolean enabled);
     private native boolean interpolationCapability();
     native void movie(int sequence,float aspect,boolean reset);
-    native void trackRate(int sequence,float fps);
+    native void trackRate(int sequence,float fps,boolean orderedSurface);
     native void sourceSize(int sequence, int width, int height);
     native void stereoVideo(boolean enabled);
     native void stereoMode(int mode);
@@ -197,8 +197,9 @@ public final class MainActivity extends Activity {
                 // OpenXR XR_FB_display_refresh_rate owns the display cadence.
                 if(!booted&&!dead){
                     booted=true;
+                    int launchDepth=pending!=null&&interpolationEnabled&&strength>0?mode:0;
                     boot(getAssets(),getCacheDir().getPath(),display.eye,display.width,display.distance,
-                        library.prefs.getInt("windowMm",2050),library.prefs.getInt("windowWidthMm",2895));
+                        library.prefs.getInt("windowMm",2050),library.prefs.getInt("windowWidthMm",2895),launchDepth);
                     subtitles(captionMode);
                     applyConfig();
                     applyLdiMode();
@@ -244,7 +245,8 @@ public final class MainActivity extends Activity {
             pendingItem=null;pendingTracks=null;pendingTime=-1;
             pending=key;paused=false;menu=calibration=false;ended=false;seekPreview=-1;
             resumeFile=!intent.getBooleanExtra("fromStart",false);
-            if(!muted)library.prefs.edit().putString("last",key).apply();
+            if(!muted&&!intent.getBooleanExtra("preserveProgress",false))
+                library.prefs.edit().putString("last",key).apply();
             failure="";
         }else if(playingKey==null&&pending==null){
             if(muted)pending=Flags.TEST&&intent.hasExtra("testBvid")?null:library.last();
