@@ -1085,6 +1085,7 @@ object PortalTest {
         val lt = Bili.liveTracks(org.json.JSONObject().put("playurl_info", org.json.JSONObject().put("playurl",
             org.json.JSONObject().put("stream", org.json.JSONArray().put(flv).put(hlsTs).put(hlsFmp4)))))
         check(lt.isLive && lt.video == "https://primary.bilivideo.com/live/avc.m3u8?exp=123") { "HLS fmp4 avc not preferred over ts/FLV/hevc: ${lt.video}" }
+        check(!lt.isDash && lt.retrySeek() === lt && lt.fallback()?.let { it.isLive && !it.isDash && it.video == lt.backupVideo } == true)
         check(lt.backupVideo == "https://backup.bilivideo.com/live/avc.m3u8?exp=123") { "Live backup URL not preserved: ${lt.backupVideo}" }
         check(lt.codec == "avc" && lt.quality == 10000 && lt.width == 1920 && lt.height == 1080 && lt.audio.isEmpty())
         val officialHost = lt.video.substringBefore("/live/")
@@ -1330,6 +1331,27 @@ object PortalTest {
             {"bandwidth":80,"base_url":"https://test.bilivideo.com/b"}]}}""")
         val t=Bili.tracks(d,64)
         check(t.codec=="avc1" && t.video.endsWith("low") && t.audio.endsWith("/b") && t.backupVideo.endsWith("reserve"))
+        check(t.isDash && !t.isLive)
+        val backup = checkNotNull(t.fallback())
+        check(backup.isDash && !backup.isLive && backup.audio == t.audio && backup.video == t.backupVideo)
+        check(backup.fallback() == null && t.fallbackAudio() == null)
+        val separate = Bili.tracks(JSONObject(d.toString()).apply {
+            getJSONObject("dash").getJSONArray("audio").getJSONObject(1)
+                .put("backupUrl", org.json.JSONArray().put("https://test.bilivideo.com/other-audio"))
+        }, 64)
+        val alternate = separate.retrySeek()
+        check(alternate.isDash && alternate.video == separate.backupVideo && alternate.audio == separate.backupAudio)
+        val primary = checkNotNull(alternate.fallback())
+        check(primary.video == separate.video && primary.audio == separate.audio && primary.fallback() == null)
+        check(primary.retrySeek() === primary && t.retrySeek().backupAudio.isEmpty())
+        val audioOnly = checkNotNull(separate.fallbackAudio())
+        check(audioOnly.video == t.video && audioOnly.audio == separate.backupAudio && audioOnly.isDash)
+        check(audioOnly.backupVideo == t.backupVideo && audioOnly.fallbackAudio() == null)
+        check(audioOnly.fallback()?.let { it.video == t.backupVideo && it.audio == audioOnly.audio } == true)
+        val silent = Bili.tracks(JSONObject(d.toString()).apply { getJSONObject("dash").remove("audio") }, 80)
+        check(silent.isDash && silent.audio.isEmpty() && silent.fallbackAudio() == null)
+        val muxed = Bili.tracks(JSONObject("""{"durl":[{"url":"https://test.bilivideo.com/film.mp4"}]}"""), 80)
+        check(!muxed.isDash && !muxed.isLive && muxed.fallback() == null)
         check(Bili.tracks(d,80).quality==80)
         val d4k=JSONObject("""{"dash":{"video":[
             {"id":120,"base_url":"https://test.bilivideo.com/4k-hevc","codecs":"hev1.1.6.L150"},

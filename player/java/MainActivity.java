@@ -1701,6 +1701,8 @@ public final class MainActivity extends Activity {
         }else if(key==OK){
             if(!failure.isEmpty()){toggleMenu();return;}
             if(ended){open(playingKey,false);return;}
+            // Resume at the visible selection even inside the stick repeat window.
+            if(paused&&stickSeekActive)commitSeek();
             paused=!paused;sync();reveal(3500);
         }
         if(menu&&(key==FLAT||key==QUALITY)){

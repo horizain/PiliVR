@@ -15,6 +15,49 @@ final class PlaybackTiming {
         return (deltaMs > 0 ? "快进 +" : "回退 ") + seconds + "s";
     }
 
+    // A DASH seek while VLC is paused can advance its output clock. Keep the
+    // last selection (including zero) until the decoder is running again.
+    static final class DashSeek {
+        // On PICO the old DASH input can stay at 0% buffering after about
+        // ten seconds idle. Reopen only when resuming with a new selection.
+        static final long REOPEN_AFTER_MS = 8000;
+        static final long CHECK_AFTER_MS = 2500;
+        private long targetMs = -1, pausedAt = -1;
+        private long sentMs = -1, checkAt;
+
+        void pause(long now) { pausedAt = now; }
+        void select(long ms) { targetMs = ms; sentMs = -1; }
+        boolean pending() { return targetMs >= 0; }
+        long position(long reportedMs) { return pending() ? targetMs : reportedMs; }
+        void clear() { targetMs = pausedAt = sentMs = -1; }
+
+        long reopenTarget(long now) {
+            return pausedAt >= 0 && now - pausedAt >= REOPEN_AFTER_MS ? targetMs : -1;
+        }
+
+        long take() {
+            long ms = targetMs;
+            targetMs = pausedAt = -1;
+            return ms;
+        }
+
+        // A shorter pause can also leave the input stuck. Check a submitted
+        // seek once, never a normal rebuffer or a replacement stream.
+        void submitted(long ms, long now) {
+            sentMs = ms;
+            checkAt = now + CHECK_AFTER_MS;
+        }
+
+        long checkTarget(long now, boolean running, int buffering) {
+            if (sentMs < 0) return -1;
+            if (!running) checkAt = now + CHECK_AFTER_MS;
+            if (now < checkAt) return -1;
+            long ms = sentMs;
+            sentMs = -1;
+            return buffering == 0 ? ms : -1;
+        }
+    }
+
     static int overlayWidth(float aspect, boolean cover) {
         // Keep a 720-unit vertical coordinate system for the lane and font sizes.
         // Cover crops into the full 16:9 panel, fit uses the visible movie rectangle.

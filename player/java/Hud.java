@@ -324,8 +324,10 @@ final class Hud {
         if(a.seekPreview>=0){
             if(a.stickSeekActive){
                 status=PlaybackTiming.stickSeekLabel(a.stickSeekDeltaMs)+"    ·    "+time(t);
-            }else status="松开跳转    "+time(t);
+            }else status=(a.paused?"松开选定位置    ":"松开跳转    ")+time(t);
         }
+        if(status.isEmpty()&&a.paused&&v!=null&&v.hasPausedSeek())
+            status="继续播放时跳至 "+time(t);
         if(status.isEmpty()&&!a.paused&&v!=null&&!v.cadence.isEmpty())
             status=v.cadence+(a.rateTenths>0?" · 屏幕 "+rate(a):"");
         boolean expanded=a.quickSettings||(a.theaterActive()&&a.browser.snapshot().getSettingsVisible());

@@ -68,7 +68,25 @@ object BiliCatalog {
 // Ephemeral addresses must never be logged, cached in preferences or exported to previews.
 class Tracks(val video: String, val audio: String, val quality: Int, val width: Int, val height: Int,
              val codec: String, val backupVideo: String = "", val backupAudio: String = "",
-             val isLive: Boolean = false)
+             val isLive: Boolean = false, val isDash: Boolean = false) {
+    fun fallback(): Tracks? = alternate(false)
+    // A stalled seek is not a hard failure. Keep the original URLs for
+    // the normal, one-shot error fallback if the other CDN cannot open.
+    fun retrySeek(): Tracks = if (isDash && !isLive) alternate(true) ?: this else this
+
+    private fun alternate(keepOriginal: Boolean): Tracks? {
+        if (backupVideo.isEmpty() && backupAudio.isEmpty()) return null
+        return Tracks(backupVideo.ifEmpty { video }, backupAudio.ifEmpty { audio }, quality,
+            width, height, codec,
+            if (keepOriginal && backupVideo.isNotEmpty()) video else "",
+            if (keepOriginal && backupAudio.isNotEmpty()) audio else "",
+            isLive = isLive, isDash = isDash)
+    }
+    fun fallbackAudio(): Tracks? {
+        if (!isDash || isLive || audio.isEmpty() || backupAudio.isEmpty()) return null
+        return Tracks(video, backupAudio, quality, width, height, codec, backupVideo, isDash = true)
+    }
+}
 class QR(val link: String, val ticket: String, val attempt: Int = 0)
 enum class LoginStatus { WAITING, SCANNED, EXPIRED, SUCCESS }
 // Diagnostics are deliberately finite. Never pass a server message, a URL or

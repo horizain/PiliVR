@@ -401,7 +401,7 @@ class Bili(private val http: BiliHttp = BiliHttp()) : Catalogue {
             if (audio == null && (dash.optJSONArray("audio")?.length() ?: 0) > 0) throw Problem("没有可用的音频地址")
             return Tracks(url(track), audio?.let(::url).orEmpty(), chosen, track.optInt("width"),
                 track.optInt("height"), track.str("codecs").substringBefore('.'), backup(track),
-                audio?.let(::backup).orEmpty())
+                audio?.let(::backup).orEmpty(), isDash = true)
         }
         fun liveRoom(o: JSONObject): Video? {
             if (o.optInt("live_status", 1) != 1) return null
