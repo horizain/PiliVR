@@ -15,65 +15,55 @@ import numpy as np
 from da2_eval import TIERS, digest, normalized, save
 
 NATIVE = Path(__file__).resolve().parents[1] / "player/native"
+# Optional fourth diagnostic column. Existing callers allocate three.
+WITH_VOLUME = 32
 
 
 def compile_replay(folder, *, diagnostics=False):
-    # Isolate the host-compatible portions of video.h from Android and GLES.
-    video = (NATIVE / "video.h").read_text()
-
-    def section(start, stop):
-        offset = video.index(start)
-        return video[offset:video.index(stop, offset)]
-
     cpp = """
-#include "disparity.h"
-#include "temporal_depth.h"
-""" + section("    static float luma709(", "    static float halfValue(") + """
+#include "depth_normalization.h"
 extern "C" void replay_diagnostic(const float* maps, const uint8_t* pixels, float* norm,
                        float* filtered, float* stereo, int w, int h, int frames,
                        int flags, float* states) {
     int n=w*h;
-    bool history=false, externalCut=false;
-    float loState=0,hiState=0,convState=.080f,sceneScale=1.f;
-    std::vector<float> lastLuma(n);
-    constexpr bool useMotionPrior=false,keepMotionHistory=false;
-    auto retainMotionPrior=[](){}; // no motion interpolation in this replay
     auto cfg=(flags&1) ? pilivr::TemporalDepthConfig::forDa2E7()
                        : pilivr::TemporalDepthConfig::forViTW8A8();
     if(flags&2) cfg.enableAffineAlign=false;
+    pilivr::DepthNormalization depth(w,h,cfg);
     pilivr::TemporalDepthStabilizer stabilizer(w,h,cfg);
+    const int stride=(flags&32)?4:3;
     float firstScale=1.f, firstConv=.08f;
     Disparity disparity;
     for(int j=0;j<frames;++j){
         auto* raw=maps+j*n;
         auto* rgba=pixels+j*n*4;
         auto* smooth=filtered+j*n;
-        bool cut=false;
-        auto flat=[&](){
-            std::fill(smooth,smooth+n,.5f);
-            history=false;loState=hiState=0;convState=.080f;sceneScale=1.f;
-            stabilizer.reset();
-        };
-        auto normalize=[&](){
-""" + section("        // Detect and exclude cinemascope", "        bool finalCut=sceneCut;").replace("rgba.data()", "rgba") + """
-            cut=sceneCut;
-            history=true;
-            return false;
-        };
-        const bool skip=normalize();
+        std::copy_n(rgba,n*4,depth.rgba.begin());
+        const bool cut=depth.normalize(raw,false,false,true,false);
+        float* state=states?states+j*stride:nullptr;
+        std::copy_n(depth.smooth.data(),n,smooth);
         std::copy(smooth,smooth+n,norm+j*n);
-        if(!skip && !(flags&4)) stabilizer.processRGBA(smooth,rgba,cut);
-        if(!j || cut || skip){ firstScale=sceneScale;firstConv=convState; }
+        if(!depth.history){
+            stabilizer.reset();
+            std::fill_n(stereo+j*n,n,0.f);
+            if(state){std::fill_n(state,stride,0.f);state[2]=1.f;}
+            continue;
+        }
+        float sceneScale=depth.framing.scale,convState=depth.framing.conv;
+        if(!(flags&4)) stabilizer.processRGBA(smooth,rgba,cut);
+        if(!j || cut || depth.lastTempParams.reset){ firstScale=sceneScale;firstConv=convState; }
         if(flags&8) sceneScale=firstScale;
         if(flags&16) convState=firstConv;
-        const float shift=eyeShift(2,10000)*sceneScale;
-        const float conv=computeSafeConv(convState,shift,5.2f,3.1f);
-        if(states){
-            states[3*j]=sceneScale;
-            states[3*j+1]=conv;
-            states[3*j+2]=float(skip || cut);
+        const auto optics=stereoProjection(2,10000,100,sceneScale,convState,0,5.2f,3.1f,true);
+        const float shift=optics.shift,conv=optics.conv;
+        if(state){
+            state[0]=sceneScale;
+            state[1]=conv;
+            state[2]=float(cut);
+            if(stride==4)state[3]=0.f;
         }
-        const float* surface=disparity.prepare(smooth,w,h,shift,16.f/9,1.f,rgba);
+        const auto preset=DisparityPreset::fromInt(0);
+        const float* surface=disparity.prepare(smooth,w,h,shift,16.f/9,1.f,rgba,preset);
         for(int i=0;i<n;++i) stereo[j*n+i]=2400.f*2.f*shift*comfortableDisparityOffset(surface[i]-.5f-conv,shift);
     }
 }

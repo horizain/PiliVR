@@ -15,7 +15,7 @@ import tempfile
 import numpy as np
 
 from da2_eval import TIERS, digest, normalized, save
-from da2_replay import NATIVE, compare, compile_replay
+from da2_replay import NATIVE, WITH_VOLUME, compare, compile_replay
 
 E7, NO_ALIGN, NO_TEMPORAL, FIX_SCALE, FIX_CONV = 1, 2, 4, 8, 16
 
@@ -66,14 +66,14 @@ def run_clip(cpu, gpu, rgba, arrays, ablate):
     lum = rgba[..., :3].astype("f") @ np.array([.2126, .7152, .0722], "f") / 255
     def render(raw, flags, use_gl):
         norm, filtered, stereo = (np.empty_like(raw) for _ in range(3))
-        states = np.empty((n, 3), "f")
+        states = np.empty((n, 4), "f")
         cpu(*(a.ctypes.data for a in (raw, rgba, norm, filtered, stereo)),
-            w, h, n, flags, states.ctypes.data)
+            w, h, n, flags | WITH_VOLUME, states.ctypes.data)
         pixels = {"cpu": stereo}
         if use_gl:
             gl_px = np.full_like(stereo, np.nan)
             status = gpu(*(a.ctypes.data for a in (norm, rgba, states, gl_px)),
-                         w, h, n, flags & E7)
+                         w, h, n, (flags & E7) | WITH_VOLUME)
             if status:
                 raise RuntimeError(f"GLES replay failed with status {status}")
             pixels["gles"] = gl_px

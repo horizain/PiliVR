@@ -285,7 +285,9 @@ int main() {
             assert(src.find("wSeed")==std::string::npos);
             assert(src.find("bgDonor")==std::string::npos);
         }
-        assert(sInter.find("wb*=1.0-smoothstep(0.015,0.045,abs(da-db))")!=std::string::npos);
+        assert(sInter.find("m.z=mix(m.z,step(db,da),mask)")!=std::string::npos);
+        assert(sInter.find("m.z=visibleWeight(c,m.xy,m.z)")!=std::string::npos);
+        assert(sInter.find("revealedTrack(q,f,r,px,revealed)")!=std::string::npos);
         assert(sStereo.find("finalX = p.x + s * finalDisp * rect.z;") != std::string::npos);
         assert(sInter.find("finalX = p.x + s * finalDisp * rect.z;") != std::string::npos);
         assert(sStereo.find("float uEye = clamp(sourceRect.x + uv.x * sourceRect.z, 0.0, 1.0);") != std::string::npos);
@@ -315,13 +317,18 @@ int main() {
         assert(after<before && after>0);
         std::cout << "PASS [8] step background width " << before << " -> " << after << "\n";
     }
-    // [9] A motion match on another layer cannot contribute a ghost.
-    auto temporalWeight=[](float diff){
-        return .5f*(1.f-smoothstepf(.015f,.045f,std::abs(diff)));
+    // [9] Visibility is symmetric under exchanging the source images.
+    // StereoJbuTest renders this decision on independently moving layers.
+    auto weight=[](float da,float db,float colorError2,float phase){
+        const float mask=smoothstepf(.025f,.075f,std::abs(da-db))*smoothstepf(.14f,.34f,colorError2);
+        return phase+((da>=db?1.f:0.f)-phase)*mask*std::min(1.f,4.f*std::min(phase,1.f-phase));
     };
-    assert(temporalWeight(.40f)==0.f && temporalWeight(-.40f)==0.f);
-    assert(temporalWeight(0.f)==.5f);
-    std::cout << "PASS [9] reject occluded motion samples\n";
+    for(float t:{0.f,.125f,.25f,.5f,.75f,.875f,1.f}){
+        assert(weight(.8f,.6f,0.f,t)==t && weight(.7f,.7f,.4f,t)==t);
+        assert(std::abs(weight(.8f,.6f,.4f,t)+weight(.6f,.8f,.4f,1.f-t)-1.f)<1.e-6f);
+    }
+    assert(weight(.8f,.6f,.4f,.5f)==1.f && weight(.6f,.8f,.4f,.5f)==0.f);
+    std::cout << "PASS [9] symmetric occlusion and exact endpoints\n";
 
     // [10] uOverlayMask / contentPreset / hudMask wiring and exclusion contract.
     {
@@ -444,8 +451,13 @@ int main() {
         assert(videoCode.find("if(reset) invalidateDepth();") != std::string::npos);
         assert(videoCode.find("depthStream.reset();") != std::string::npos);
         assert(videoCode.find("depthStream.sample(") != std::string::npos);
-        for(const auto* sync : {"qnn->", ".infer(", "->infer(", "graphExecute(", "setPowerMode("})
+        for(const auto* sync : {"qnn->", "->infer(", "graphExecute(", "setPowerMode("})
             assert(videoCode.find(sync)==std::string::npos);
+        // EcoCadence decides *whether* to request inference. Only the depth
+        // thread actually calls the backend.
+        const std::string cadence="ecoCadence";
+        for(auto i=videoCode.find(".infer(");i!=std::string::npos;i=videoCode.find(".infer(",i+1))
+            assert(i>=cadence.size() && videoCode.compare(i-cadence.size(),cadence.size(),cadence)==0);
         assert(videoCode.find("uBandRange") != std::string::npos);
         assert(videoCode.find("uLdiEnabled") != std::string::npos);
         assert(videoCode.find("evalLocalLdiOrBase") != std::string::npos);

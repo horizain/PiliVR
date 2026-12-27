@@ -1051,19 +1051,14 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
         line("瞳距与立体舒适度标定", 808, 906, 26, 460, ink, true)
         val sysIpd = o.systemIpdTenths.takeIf { it > 0 } ?: 640
         val r = if (o.baseline > 0 && o.systemIpdTenths > 0) o.baseline.toFloat() / o.systemIpdTenths else 1f
-        val effScore = r * (o.spaceDepth / 100f) + o.convBias * 0.04f
-        val comfortable = effScore <= 1.12f
-        val comfortLabel = if (comfortable) "舒适融合区" else "立体较强"
-        val iconSpace = if (comfortable) 26 else 0
-        val comfortW = (c.measure(comfortLabel, 19, true) + 32).roundToInt() + iconSpace
-        val comfortBox = Box(1472 - comfortW, 878, comfortW, 38)
-        c.fill(comfortBox, 19, if (comfortable) 0x1e188a55 else 0x22d97706)
-        if (comfortable) c.icon(Icon.CHECK, comfortBox.x + 26, comfortBox.cy, 20, colors.success)
-        center(comfortLabel, comfortBox.cx + iconSpace / 2, comfortBox.cy + 7, 19, comfortW - 16,
-            if (comfortable) colors.success else colors.warning, true)
+        val ratioLabel = "眼距倍率 %.2f×".format(Locale.ROOT, r.coerceIn(0.8f, 1.25f))
+        val ratioW = (c.measure(ratioLabel, 19, true) + 32).roundToInt()
+        val ratioBox = Box(1472 - ratioW, 878, ratioW, 38)
+        c.fill(ratioBox, 19, colors.control)
+        center(ratioLabel, ratioBox.cx, ratioBox.cy + 7, 19, ratioW - 16, sub, true)
         line("物理镜片 ${if (o.systemIpdTenths > 0) "%.1f mm".format(Locale.ROOT, o.systemIpdTenths / 10f) else "读取中"}   ·   虚拟眼距 ${if (o.baseline > 0) "%.1f mm".format(Locale.ROOT, o.baseline / 10f) else "跟随系统"}",
             808, 944, 21, 664, sub)
-        button("ipdPreset:0", Box(808, 964, 212, 50), "护眼柔和",
+        button("ipdPreset:0", Box(808, 964, 212, 50), "柔和立体",
             on = o.convBias <= -2 && o.baseline > 0 && o.baseline < sysIpd, size = 22) { ui.host.act(Action.IPD_PRESET, 0) }
         button("ipdPreset:1", Box(1034, 964, 212, 50), "跟随系统",
             on = o.baseline == 0 && o.convBias == 0, size = 22) { ui.host.act(Action.IPD_PRESET, 1) }
@@ -1071,7 +1066,7 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
             on = o.convBias >= 1 && o.baseline > sysIpd, size = 22) { ui.host.act(Action.IPD_PRESET, 2) }
 
         line("会聚平面", 808, 1066, 22, 110, sub, true)
-        button("conv:minus", Box(930, 1034, 178, 50), "← 推远护眼", size = 21) {
+        button("conv:minus", Box(930, 1034, 178, 50), "← 推远画面", size = 21) {
             ui.host.act(Action.CONV_BIAS, (o.convBias - 1).coerceIn(-3, 3))
         }
         center(when { o.convBias < 0 -> "推远 ${o.convBias}"; o.convBias > 0 -> "出屏 +${o.convBias}"; else -> "标准 0" },
@@ -1079,7 +1074,7 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
         button("conv:plus", Box(1294, 1034, 178, 50), "增强出屏 →", size = 21) {
             ui.host.act(Action.CONV_BIAS, (o.convBias + 1).coerceIn(-3, 3))
         }
-        line("久看易累可点「推远护眼」，想更立体可点「增强出屏」", 808, 1118, 20, 664, muted)
+        line("调节画面的前后位置，远景达到限制后不再推远。", 808, 1118, 20, 664, muted)
         button("ipd", Box(808, 1144, 344, 64), "双眼对齐标定板", Icon.EYE, size = 23, filled = true) { ui.host.act(Action.IPD) }
         button("ipdSys", Box(1168, 1144, 304, 64), "调节物理瞳距", Icon.SLIDERS, size = 23) { ui.host.act(Action.IPD_SYSTEM) }
     }

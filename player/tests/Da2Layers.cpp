@@ -12,14 +12,14 @@ constexpr float vertical=Disparity::kLipDy/(1.f-gx);
 
 GLuint mapped(const char* src){
     std::string s(src);
-    const auto first=s.find("float finalX=uv.x");
-    const auto last=s.find("float clampedX=",first);
+    const auto first=s.find("float finalX = p.x");
+    const auto last=s.find("float clampedX =",first);
     require(first!=std::string::npos && last!=std::string::npos,"Update layer shader anchors");
     s.replace(first,last-first,R"glsl(
-    ivec2 p=ivec2(gl_FragCoord.xy);
-    p.y=textureSize(depthMap,0).y-1-p.y;
-    float du=texelFetch(depthMap,p,0).r/float(textureSize(movie,0).x);
-    float finalX=uv.x+du,finalDisp=du/s;
+    ivec2 pixel=ivec2(gl_FragCoord.xy);
+    pixel.y=textureSize(depthMap,0).y-1-pixel.y;
+    float du=texelFetch(depthMap,pixel,0).r/float(textureSize(movie,0).x);
+    float finalX=p.x+du,finalY=p.y,finalDisp=du/s;
     )glsl");
     return program(s.c_str());
 }

@@ -133,6 +133,16 @@ static void economyDisplay(int hz){
 }
 
 int main(){
+    for(float fps:{23.976f,24.f,25.f,29.97f,30.f}){
+        const auto ordered=motionTiming(fps,true,true,false);
+        const auto vlc=motionTiming(fps,false,true,false);
+        check(ordered&&ordered.leadUs==20000+std::lround(1.e6/fps)&&!ordered.delayMs,"ordered lead");
+        check(vlc&&!vlc.leadUs&&vlc.delayMs==std::lround(1000./fps),"VLC delay");
+        check(!motionTiming(fps,false,true,true)&&!motionTiming(fps,false,false,false),"unpaced VLC");
+        check(motionTiming(fps,true,true,true).leadUs==ordered.leadUs,"ordered economy");
+    }
+    for(float fps:{0.f,20.f,50.f,59.94f,60.f,NAN})
+        check(!motionTiming(fps,true,true,false)&&!motionTiming(fps,false,true,false),"unsupported clock");
     {
         FilmPicture picture{42,7};
         MotionDelivery cadence;
@@ -177,6 +187,20 @@ int main(){
     check(!sourcePassOffsetNs(16666667,false,false)&&!sourcePassOffsetNs(66666666,false,false),
           "do not defer high frame rates or discontinuities");
     using Step=MotionStep;
+    for(float phase:{.125f,.25f,.5f,.75f,.875f}){
+        const StereoSample a{.14f,.9f},b{.24f,1.1f};
+        const auto blend=sampleStereo(Step::Blend,phase,a,b);
+        const auto reverse=sampleStereo(Step::Blend,1.f-phase,b,a);
+        check(std::abs(blend.conv-(.14f+.1f*phase))<1.e-6f &&
+              std::abs(blend.scale-(.9f+.2f*phase))<1.e-6f,"stereo tracks RGB phase");
+        check(std::abs(blend.conv-reverse.conv)<1.e-6f && std::abs(blend.scale-reverse.scale)<1.e-6f,"symmetric pair");
+        const auto predict=sampleStereo(Step::Predict,phase,a,b);
+        check(predict.scale==a.scale && predict.conv==a.conv,"no cross-cut convergence");
+        const auto in=sampleStereo(Step::FadeIn,phase,a,b),out=sampleStereo(Step::FadeOut,phase,a,b);
+        check(in.conv==b.conv && in.scale==b.scale*phase && out.conv==a.conv && out.scale==a.scale*(1-phase),
+              "fade owns its visible plane");
+        check(!sampleStereo(Step::Flat,phase,a,b).scale,"no depth during flat transition");
+    }
     check(motionStep(true,false,false,false,true,true,true)==Step::Blend,"ordinary midpoint");
     check(motionStep(true,true,false,false,false,false,false)==Step::Flat,"initial motion before depth");
     check(motionStep(true,true,false,false,false,true,false)==Step::FadeIn,"first depth");

@@ -1,9 +1,145 @@
-#include "../native/disparity.h"
+#include "../native/depth_normalization.h"
+#include "../native/immersive_geometry.h"
 #include <cassert>
 #include <cmath>
 #include <iostream>
 #include <vector>
+
+static void testProjection(){
+    int cases=0;
+    for(int level:{0,1,2,3})for(int baseline:{8000,10000,12500})for(int pct:{75,100,115,135})
+    for(float w:{3.2f,5.2f,7.2f})for(float d:{2.2f,3.1f,5.f})for(float scale:{0.f,.6f,1.f,1.12f})
+    for(float conv:{.13f,.16f,.25f})for(bool tracked:{false,true}){
+        float lastNear=-1.f,lastFar=-1.f;
+        for(int step=-3;step<=3;++step){
+            const auto p=stereoProjection(level,baseline,pct,scale,conv,6*step,w,d,tracked);
+            const auto text=stereoProjection(level,baseline,pct,1.f,.16f,0,w,d,tracked);
+            assert(p.referenceShift==text.shift);
+            const float near=p.leftOffset(1.f),far=p.leftOffset(.5f);
+            assert(near>=0.f && far<=0.f && near>=lastNear && far>=lastFar);
+            assert(-2.f*far*w<=.052001f && -2.f*far*w/d<=.015711f);
+            const float shift=computeFovSafeShift(eyeShift(level,baseline)*pct*.01f,w,d)*scale;
+            assert(std::abs(p.shift-(tracked?std::min(.034f,shift):shift))<1.e-6f);
+            if(p.shift==0.f)assert(near==0.f && far==0.f);
+            else if(step>0)assert(near>lastNear);
+            lastNear=near;lastFar=far;++cases;
+        }
+    }
+    const auto p=stereoProjection(3,10000,135,1.f,.16f,0,5.2f,3.1f,true);
+    auto head=updateHeadParallax(.08f,0.f,3.1f,p.shift,0.f,true,{});
+    float hp=std::min(head.x,std::min(p.shift*.32f,.036f-p.shift));
+    const float delta=1920.f*hp*(p.leftOffset(1.f)-p.leftOffset(.5f))/p.shift;
+    assert(delta>1.f && p.shift+hp<=.036f);
+    std::cout<<"PASS "<<cases<<" projection cases, tracked 135% relative travel "<<delta<<"px\n";
+}
+
+static void testFramingAndSmallSubject(){
+    int bins[512]{};
+    bins[0]=801;bins[511]=199;
+    const float before=stereoBandMean(bins,1000,70,90);
+    bins[0]=799;bins[511]=201;
+    assert(std::abs(stereoBandMean(bins,1000,70,90)-before)<6.f);
+    StereoScene normal,close;
+    normal.update(.4f,.75f,.6f,0.f,true);
+    close.update(.8f,.95f,.6f,0.f,true);
+    assert(close.scale<normal.scale);
+    StereoScene pumping=normal;
+    for(int i=0;i<60;++i)pumping.update(.4f,.75f,i%2?.592f:.608f,0.f,false);
+    assert(pumping.scale==normal.scale);
+    for(int i=0;i<30;++i){
+        const float prev=pumping.scale;
+        pumping.update(.4f,.75f,1.f,0.f,false);
+        assert(pumping.scale>prev && pumping.scale-prev<=.00301f);
+    }
+    assert(pumping.scale>normal.scale+.05f);
+    StereoScene pan=normal,still=normal;
+    for(int i=0;i<10;++i){
+        pan.update(.8f,.95f,.6f,1.f,false);
+        still.update(.8f,.95f,.6f,0.f,false);
+    }
+    assert(pan.conv<still.conv);
+    pan.update(.8f,.95f,.6f,1.f,true);
+    assert(pan.conv==close.conv && pan.scale==close.scale);
+
+    // Indoor room with angled side walls (~0.50..0.68), deep doorway (0.12),
+    // and a narrow standing person (~10% / ~5% width at 0.90) must soften
+    // pop-out while close-ups and gradual corridors retain full depth.
+    constexpr int W=518,H=294;
+    auto makeRoom=[&](float personWidth,float personHeight,float yTop){
+        std::vector<float> img(size_t(W)*H,0.52f);
+        for(int y=0;y<H;++y)for(int x=0;x<W;++x){
+            if(y>(H*76)/100) img[y*W+x]=0.76f;
+            else if(x<(W*48)/100) img[y*W+x]=0.68f-0.22f*(float(x)/float((W*48)/100));
+            else if(x<(W*68)/100) img[y*W+x]=0.12f;
+            else img[y*W+x]=0.46f+0.24f*(float(x-(W*68)/100)/float(W-(W*68)/100));
+        }
+        const int cx=W/2,hw=std::max(2,int(0.5f*personWidth*W));
+        const int y0=int(yTop*H),y1=std::min(H,int((yTop+personHeight)*H));
+        for(int y=y0;y<y1;++y)for(int x=std::max(0,cx-hw);x<std::min(W,cx+hw);++x) img[y*W+x]=0.90f;
+        return img;
+    };
+    const auto fullBody=makeRoom(0.10f,0.72f,0.18f);
+    const auto distant=makeRoom(0.05f,0.42f,0.34f);
+    const auto closeup=makeRoom(0.48f,0.85f,0.10f);
+    std::vector<float> corridor(size_t(W)*H);
+    for(int y=0;y<H;++y)for(int x=0;x<W;++x){
+        const float dx=std::abs(float(x)/W-0.5f)*2.f;
+        const float dy=std::max(0.f,(float(y)/H-0.5f)*2.f);
+        corridor[y*W+x]=0.15f+0.65f*std::max(dx,dy);
+    }
+    const float fgFull=Disparity::computeFgScale(fullBody.data(),W,H);
+    const float fgDist=Disparity::computeFgScale(distant.data(),W,H);
+    const float fgClose=Disparity::computeFgScale(closeup.data(),W,H);
+    const float fgCorr=Disparity::computeFgScale(corridor.data(),W,H);
+    assert(fgFull>=0.58f && fgFull<=0.78f);
+    assert(fgDist>=0.42f && fgDist<=0.55f);
+    assert(fgClose>=0.99f);
+    assert(fgCorr>=0.98f);
+    assert(Disparity::fgScaleForShift(fgClose,0.034f)==fgClose);
+    assert(Disparity::fgScaleForShift(fgFull,0.021f)==fgFull);
+    assert(Disparity::fgScaleForShift(fgFull,0.028f)<fgFull*0.80f);
+    std::cout<<"PASS framing, pan damping, cut reset and indoor small-subject fgScale ("
+             <<fgFull<<", "<<fgDist<<", close="<<fgClose<<", corr="<<fgCorr<<")\n";
+}
+
+static void testNormalization(){
+    const int w=96,h=64;
+    pilivr::DepthNormalization z(w,h),clean(w,h);
+    std::vector<float> raw(w*h);
+    // Similar luma, different chroma and depth range. The second stage
+    // must detect the edit, and the first displayed map must match a cold start.
+    auto shot=[&](bool next,int dx){
+        for(int i=0;i<w*h;++i){
+            int stripe=(((i%w+dx)/8)&1)*72;
+            z.rgba[i*4]=next?32+stripe:176+stripe;
+            z.rgba[i*4+1]=next?88+stripe:46+stripe;
+            z.rgba[i*4+2]=32+stripe;
+            z.rgba[i*4+3]=255;
+            raw[i]=(next?2.f:0.f)+float(i%w)/w;
+        }
+    };
+    shot(false,0);
+    z.normalize(raw.data(),false,true,true,false);
+    shot(false,8);
+    assert(!z.normalize(raw.data(),false,false,true,false,nullptr,20.f));
+    assert(!z.lastTempParams.reset && !z.lastTempParams.affineApplied);
+    shot(true,8);
+    clean.rgba=z.rgba;
+    clean.normalize(raw.data(),false,true,true,false);
+    assert(z.normalize(raw.data(),false,false,true,false));
+    assert(z.lastTempParams.reset && z.smooth==clean.smooth && z.framing.conv==clean.framing.conv);
+    assert(z.normalize(raw.data(),false,true,true,false,nullptr,20.f));
+    assert(z.lastTempParams.reset);
+    raw[10]=NAN;
+    assert(z.normalize(raw.data(),false,false,true,false));
+    assert(!z.history && z.smooth[0]==.5f);
+    std::cout<<"PASS pan continuity, equal-luma edit, explicit cut and invalid prediction\n";
+}
+
 int main(){
+  testProjection();
+  testFramingAndSmallSubject();
+  testNormalization();
   for(float space: {.75f,1.f,1.15f,1.35f}){
     float prev=-1;
     for(int i=0;i<=10000;i++){

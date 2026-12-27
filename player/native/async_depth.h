@@ -1,4 +1,5 @@
 #pragma once
+#include "motion_match.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -156,8 +157,10 @@ class DepthScene {
     };
     std::vector<Sample> previous;
     int width=0,height=0;
+    float lastGain=1.f;
 public:
-    void reset(){ width=height=0; }
+    void reset(){ width=height=0; lastGain=1.f; }
+    void breakExposure(){ lastGain=1.f; }
     // Check a proposed camera translation before update() advances history.
     // Compare actual colors, including chroma on equal-luma shot changes.
     bool matchesPan(const uint8_t* rgba,int w,int h,int x0,int y0,int x1,int y1,int dx,int dy) const {
@@ -167,7 +170,8 @@ public:
         if(left>=right || top>=bottom)return false;
         int count=0,base=0,aligned=0,outliers=0;
         for(int y=top;y<bottom;y+=5){
-            for(int i=(y*w+left+15)&~15;i<y*w+right;i+=16){
+            for(int i=firstSceneSample(w,y);i<y*w+right;i+=16){
+                if(i<y*w+left)continue;
                 const auto& sample=previous[i/16];
                 const int e=sample.error(rgba+4*(i+dy*w+dx));
                 base+=std::min(96,sample.error(rgba+4*i));
@@ -181,20 +185,103 @@ public:
         return count>=64 && base>=8*count && 2*aligned<base &&
             aligned<14*count && outliers*10<count;
     }
+    // An actor, zoom or rotating camera need not have one dominant vector.
+    // Check the actual previous colours against their forward destinations
+    // and sample reverse flow *there*, not at the original block.
+    template<class Flow>
+    float localMotion(const uint8_t* rgba,int w,int h,int x0,int y0,int x1,int y1,
+                      bool fast,Flow flow) const {
+        if(width!=w || height!=h)return 0.f;
+        if(!fast){
+            // Most pairs are far from either luma threshold. Avoid decoding
+            // additional motion samples in this common case.
+            int changed=0,n=0;
+            for(int y=y0;y<y1;y+=11)for(int i=firstSceneSample(w,y);i<y*w+x1;i+=16){
+                if(i<y*w+x0)continue;
+                const auto p=rgba+4*i;
+                changed+=std::abs(previous[i/16].luma()-(54*p[0]+183*p[1]+19*p[2]))>9140;
+                ++n;
+            }
+            if(changed*5<n)return 0.f;
+        }
+        int count=0,inside=0,matched=0,outliers=0,base=0,aligned=0;
+        int changed=0,confirmed=0;
+        double a=0,b=0,aa=0,bb=0,ab=0,c=0,cc=0,ac=0;
+        float travel=0.f;
+        for(int y=y0;y<y1;y+=5)for(int i=firstSceneSample(w,y);i<y*w+x1;i+=16){
+            const int x=i-y*w;
+            if(x<x0)continue;
+            ++count;
+            const auto f=flow(x,y,false);
+            if(!(std::abs(f.x)<=128 && std::abs(f.y)<=128))continue;
+            const int xx=x+int(std::round(f.x*w/960.f)),yy=y+int(std::round(f.y*h/536.f));
+            if(xx<x0 || xx>=x1 || yy<y0 || yy>=y1)continue;
+            const auto r=flow(xx,yy,true);
+            if(!(std::abs(r.x)<=128 && std::abs(r.y)<=128))continue;
+            const auto& old=previous[i/16];
+            const auto p=rgba+4*(yy*w+xx);
+            // Correlate the unadjusted destination. A small colour search
+            // alone can find spurious matches in unrelated texture.
+            const double u=old.luma()/256.,v=(54*p[0]+183*p[1]+19*p[2])/256.;
+            a+=u;b+=v;aa+=u*u;bb+=v*v;ab+=u*v;
+            const auto current=rgba+4*i;
+            const double stationary=(54*current[0]+183*current[1]+19*current[2])/256.;
+            c+=stationary;cc+=stationary*stationary;ac+=stationary*u;
+            int err=old.error(p);
+            if(err>8){
+                for(int j=std::max(y0,yy-1);j<=std::min(y1-1,yy+1);++j)
+                    for(int k=std::max(x0,xx-1);k<=std::min(x1-1,xx+1);++k)
+                        err=std::min(err,old.error(rgba+4*(j*w+k)));
+            }
+            const float speed=std::sqrt(f.x*f.x+f.y*f.y),tol=2.5f+.16f*speed;
+            const float dx=f.x+r.x,dy=f.y+r.y;
+            const bool match=err<=25 && dx*dx+dy*dy<tol*tol;
+            matched+=match;
+            if(std::abs(stationary-u)>35.7){++changed;confirmed+=match;}
+            outliers+=err>44;
+            base+=old.error(rgba+4*i);aligned+=err;
+            travel+=speed;
+            ++inside;
+        }
+        if(inside<64 || inside*5<count*4 || travel<inside || base<inside*8 || aligned*2>=base)return 0.f;
+        // Static bars, logos and unmoving background must not outvote
+        // a genuine replacement of the moving subject.
+        if(!changed || confirmed*6<changed)return 0.f;
+        const double va=inside*aa-a*a,vb=inside*bb-b*b;
+        if(std::min(va,vb)<16.*inside*inside)return 0.f;
+        const double corr=(inside*ab-a*b)/std::sqrt(va*vb);
+        // For very fast motion some blocks exceed the reverse search
+        // range. Require exceptionally good colour agreement in that case.
+        const bool tracked=corr>.78 && matched*10>=inside*6 && outliers*12<inside && aligned<15*inside;
+        const bool blurred=fast && corr>.55 && matched*3>=inside && outliers*50<inside && aligned<8*inside;
+        if(tracked || blurred)return travel/inside;
+        // In a zoom through changing light even a correct track can fail
+        // an absolute RGB threshold. Require a continuing exposure ramp,
+        // a substantial improvement in structure and real two-way matches.
+        const double gain=(c+2.*inside)/(a+2.*inside);
+        if(!fast || corr<.75 || matched*6<inside || outliers*6>inside ||
+           std::abs(gain-1.)<.18 || std::abs(gain-lastGain)>.12*gain)return 0.f;
+        const double vc=inside*cc-c*c;
+        if(vc<16.*inside*inside)return 0.f;
+        const double unaligned=(inside*ac-a*c)/std::sqrt(va*vc);
+        return unaligned>.50 && corr>unaligned+.10 ? travel/inside : 0.f;
+    }
     bool update(const uint8_t* rgba,int w,int h,int x0,int y0,int x1,int y1,bool checkColor=false){
         const bool known=width==w && height==h;
         width=w; height=h;
         previous.resize((w*h+15)/16);
         int changed=0,colorChanges=0,count=0;
+        int64_t prevSum=0,sum=0;
         for(int y=0;y<h;++y){
             const int row=y*w;
-            for(int i=(row+15)&~15;i<row+w;i+=16){
+            for(int i=firstSceneSample(w,y);i<row+w;i+=16){
                 const auto p=rgba+i*4;
                 const Sample value{p[0],p[1],p[2]};
                 if(y>=y0 && y<y1 && i>=row+x0 && i<row+x1){
                     const Sample& old=previous[i/16];
                     changed+=std::abs(value.luma()-old.luma())>9140;
                     if(checkColor){
+                        prevSum+=old.luma();sum+=value.luma();
                         // A change in exposure alone shifts all three channels
                         // together. A cut between equal-luma colors does not.
                         const int r=value.r-old.r,g=value.g-old.g,b=value.b-old.b;
@@ -205,6 +292,8 @@ public:
                 previous[i/16]=value;
             }
         }
+        // Two levels of black offset avoid amplifying dark quantization noise.
+        lastGain=known && checkColor && count ? float(sum+512LL*count)/float(prevSum+512LL*count) : 1.f;
         return known && (changed*10>count*3 || colorChanges*10>count*6);
     }
 };

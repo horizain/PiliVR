@@ -31,7 +31,7 @@ def section(text, start, end):
 
 
 def shader(text, name):
-    return section(text, name+'=program(R"glsl(', ')glsl");').split('R"glsl(', 1)[1]
+    return section(text, name+'=program(R"glsl(', ')glsl"').split('R"glsl(', 1)[1]
 
 
 def build(tmp, *, layers=False):
@@ -46,18 +46,6 @@ def build(tmp, *, layers=False):
     code += section(common, "inline GLuint program(", '#include "panel_geometry.h"')
     for name in ("reduce2d", "stereo2d", "intermediate"):
         code += f'const char* {name}Src=R"glsl({shader(video,name)})glsl";\n'
-    # Extract the full player normalization and temporal state transitions.
-    code += "struct OfflineZip { int w,h,n;\n"
-    code += section(video, "    pilivr::TemporalDepthStabilizer stabilizer;", "    Zip(AAssetManager")
-    code += section(video, "    void retainMotionPrior()", "    void rotateDepthTexture()")
-    code += section(video, "    static float luma709(", "    static float halfValue(")
-    code += """    OfflineZip(int width,int height):w(width),h(height),n(w*h),
-        stabilizer(w,h,pilivr::TemporalDepthConfig::forViTW8A8()),
-        rgba(4*n),smooth(n,.5f),lastLuma(n){}
-    bool normalize(const float* raw){return normalize(raw,false,false,true,false);}
-"""
-    code += section(video, "    bool normalize(const float* raw,", "struct Movie {")
-    code += section(video, "    static float effectiveShift(", "    void draw2d(")
     # Run a separate diagnostic pass after the untouched app shader.
     fs = shader(video,"stereo2d")
     audit = fs.replace("color=vec4(outRgb,1.);", """
@@ -67,6 +55,12 @@ def build(tmp, *, layers=False):
     """)
     if "color=vec4(strain" not in audit:
         raise RuntimeError("Update stereo audit shader anchors")
+    # The player returns the unwarped movie early on missing/flat depth.
+    # Emit zero strain and the 16-bit center code for that diagnostic path.
+    if "color=vec4(texture(movie,p).rgb,1.);" not in audit:
+        raise RuntimeError("Update flat-frame audit shader anchor")
+    audit = audit.replace("color=vec4(texture(movie,p).rgb,1.);",
+                          "color=vec4(0.,128./255.,0.,1.);")
     code += f'const char* auditSrc=R"glsl({audit})glsl";\n'
     (tmp / "generated.h").write_text(code)
     # Host lacks Android external image producers. Only change the overlay

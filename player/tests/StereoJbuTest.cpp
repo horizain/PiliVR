@@ -1081,14 +1081,55 @@ void testShotBoundary(const std::string& midFs,const std::string& predictionFs) 
     std::puts("PASS both eyes, fractional motion/weights, no cross-shot blend, flow rejection");
 }
 
+// A vertical silhouette between motion blocks can still own its last
+// pixel even when both block centres already see the background.
+void testVerticalReveal(GLuint prog,GLuint guided){
+    constexpr int w=96,h=536,fw=120,fh=h/8;
+    for(int direction:{1,-1}){
+        const int fg=24*direction,bg=-8*direction;
+        auto front=[&](int y,float t){return y>=182+fg*t && y<354+fg*t;};
+        GLuint frames[2],depths[2],flows[2];
+        for(int t:{0,1}){
+            std::vector<uint8_t> rgba(4*w*h,255);
+            std::vector<float> depth(w*h),flow(4*fw*fh);
+            for(int y=0;y<h;++y)for(int x=0;x<w;++x){
+                const int i=y*w+x;
+                const bool near=front(y,t);
+                rgba[i*4]=near?206:36;
+                rgba[i*4+1]=near?79:82+((x+3*(y-t*bg)+1000)*3)%47;
+                rgba[i*4+2]=near?52:198;
+                depth[i]=.71f+std::clamp(.013f*(86.f-std::abs(y+.5f-268.f-t*fg)),-.14f,.14f);
+            }
+            for(int i=0;i<fw*fh;++i)flow[i*4+1]=(front(i/fw*8+4,t)?fg:bg)*(t?-1:1);
+            frames[t]=createTexture2D(w,h,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,rgba.data());
+            depths[t]=createDepthTex(w,h,depth);
+            flows[t]=createTexture2D(fw,fh,GL_RGBA16F,GL_RGBA,GL_FLOAT,flow.data());
+        }
+        for(float t:{.25f,.5f,.75f}){
+            const auto out=renderMid(prog,w,h,frames[0],frames[1],depths[0],depths[1],
+                                     flows[0],flows[1],.02f,true,0,guided,t);
+            for(int eye:{0,1})for(int y=100;y<440;++y)for(int x=8;x<w-8;++x){
+                const auto i=4*((2*y+eye)*w+x);
+                const int expected=front(y,t)?206:36;
+                require(std::abs(int(out[i])-expected)<=24,"vertical motion mixed the foreground and background");
+            }
+        }
+        glDeleteTextures(2,frames);glDeleteTextures(2,depths);glDeleteTextures(2,flows);
+    }
+    std::puts("PASS vertical reveal preserves the last foreground row in both eyes");
+}
+
 // Render the true intermediate scene independently. The two ends of a
 // moving bar expose different parts of a counter-moving, textured backdrop.
 void testMovingLayers(const std::string& midFs,const std::string& stereoFs){
     constexpr int w=960,h=48,fw=w/8,fh=67;
     const auto prog=buildProgram(midFs),guided=guidedProgram(midFs),real=buildProgram(stereoFs);
+    testVerticalReveal(prog,guided);
     const auto audit=buildProgram(makeAuditSource(midFs));
-    for(int direction:{1,-1}){
+    for(bool textured:{false,true})for(int direction:{1,-1}){
         const int fg=direction*24,bg=-direction*8;
+        double textureError=0.;
+        int bandPixels=0,wrongLayer=0;
         auto bar=[&](int x,float t){return x>=352+t*fg && x<552+t*fg;};
         auto picture=[&](float t){
             std::vector<uint8_t> pixels(w*h*4);
@@ -1098,7 +1139,9 @@ void testMovingLayers(const std::string& midFs,const std::string& stereoFs){
                 const int u=x-int(t*(front?fg:bg));
                 const int pattern=((u+3*y)&16)?20:0;
                 pixels[i]=front?206:36;
-                pixels[i+1]=94+pattern;
+                // A non-repeating background makes a wrong track visible
+                // even if it happens to have the correct foreground color.
+                pixels[i+1]=textured?(front?79:82+((u+3*y+1000)*3)%47):94+pattern;
                 pixels[i+2]=front?52:198;
                 pixels[i+3]=255;
             }
@@ -1110,7 +1153,8 @@ void testMovingLayers(const std::string& midFs,const std::string& stereoFs){
                 // A continuous input ramp within the stereo slope limit.
                 const float u=float(i%w)+.5f-t*fg;
                 const float dist=std::min(u-352.f,552.f-u);
-                z[i]=direction<0?.5f:.5f+std::clamp(dist*.016f,-.08f,.08f);
+                z[i]=textured?.71f+std::clamp(dist*.015f,-.14f,.14f):
+                     direction<0?.5f:.5f+std::clamp(dist*.016f,-.08f,.08f);
             }
             return createDepthTex(w,h,z);
         };
@@ -1134,7 +1178,14 @@ void testMovingLayers(const std::string& midFs,const std::string& stereoFs){
                 int bad=0,different=0;
                 for(int y=0;y<h;++y)for(int x=300;x<604;++x){
                     const int i=(y*2*w+eye*w+x)*4;
-                    bad+=std::max(std::abs(out[i]-ref[i]),std::abs(out[i+2]-ref[i+2]))>=48;
+                    const int error=std::max(std::abs(out[i]-ref[i]),std::abs(out[i+2]-ref[i+2]));
+                    bad+=error>=48;
+                    if(textured && phase>0 && phase<1 &&
+                       std::min(std::abs(x-352-phase*fg),std::abs(x-552-phase*fg))<=35){
+                        ++bandPixels;
+                        wrongLayer+=error>24;
+                        textureError+=std::abs(out[i+1]-ref[i+1]);
+                    }
                     different+=std::max(std::abs(out[i]-reverse[i]),std::abs(out[i+2]-reverse[i+2]))>=48;
                 }
                 const bool endpoint=phase==0.f || phase==1.f;
@@ -1142,6 +1193,12 @@ void testMovingLayers(const std::string& midFs,const std::string& stereoFs){
                 require(different<=h,"reversing motion changed the visible layer");
             }
             glDeleteTextures(1,&truth);glDeleteTextures(1,&z);
+        }
+        if(textured){
+            std::printf("[Reveal %d] texture MAE %.3f, cross-layer %.3f%%\n",direction,
+                        textureError/bandPixels,100.*wrongLayer/bandPixels);
+            require(textureError/bandPixels<4.8,"revealed background sampled the wrong texture");
+            require(wrongLayer*100<bandPixels,"motion mixing sampled the occluder");
         }
         const GLuint textures[]={a,b,da,db,f,r};
         glDeleteTextures(6,textures);

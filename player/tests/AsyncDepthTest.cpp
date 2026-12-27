@@ -280,9 +280,83 @@ static void cameraMotion(){
     assert(!note(a,false));
 }
 
+static void opposingMotion(){
+    for(int w:{448,518}){
+        const int h=156,bar=12,dx=7;
+        auto image=[&](int move,int seed,bool recolor=false){
+            std::vector<uint8_t> frame(w*h*4,0);
+            for(int y=bar;y<h-bar;++y)for(int x=0;x<w;++x){
+                const int i=4*(y*w+x),src=x+(y<h/2?-move:move);
+                unsigned v=unsigned(y*w+src+seed)*2654435761u;
+                v=(v^(v>>16))*2246822519u;
+                const int g=36+int((v>>22)%172);
+                frame[i]=recolor?0:128;
+                frame[i+1]=recolor?g+24:g;
+                frame[i+2]=recolor?255:128;
+            }
+            return frame;
+        };
+        const auto a=image(0,0),b=image(dx,0),edit=image(dx,95173),chroma=image(dx,0,true);
+        auto flow=[&](int,int y,bool rev){
+            return Pan{(rev!=(y<h/2)?1.f:-1.f)*dx*960.f/w,0.f};
+        };
+        DepthScene scene;
+        auto verify=[&](const auto& frame,auto motion,bool fast=false){
+            return scene.localMotion(frame.data(),w,h,0,bar,w,h-bar,fast,motion);
+        };
+        assert(verify(b,flow)==0.f);
+        assert(!scene.update(a.data(),w,h,0,bar,w,h-bar));
+        assert(!scene.matchesPan(b.data(),w,h,0,bar,w,h-bar,dx,0));
+        assert(verify(b,flow)>12.f && verify(b,flow,true)>12.f);
+        assert(!verify(edit,flow,true) && !verify(chroma,flow,true));
+        assert(!verify(b,[&](int x,int y,bool){return flow(x,y,false);}));
+        assert(!verify(b,[&](int x,int y,bool r){return flow(x,y,!r);}));
+        assert(!verify(b,[](int,int,bool){return Pan{NAN,0.f};},true));
+        assert(!verify(b,[&](int x,int y,bool r){return r?Pan{0.f,INFINITY}:flow(x,y,r);}));
+        assert(scene.update(b.data(),w,h,0,bar,w,h-bar));
+        scene.reset();
+        assert(!verify(a,flow,true));
+    }
+    // A fixed grid used to sample only the unchanged stripe at width 448.
+    DepthScene scene;
+    std::vector<uint8_t> stripes(448*64*4);
+    assert(!scene.update(stripes.data(),448,64,0,0,448,64));
+    for(int i=0;i<448*64;++i)if(i%16)stripes[4*i+1]=255;
+    assert(scene.update(stripes.data(),448,64,0,0,448,64));
+    std::puts("[PASS] local motion, reverse consistency, edits and staggered scene sampling");
+}
+
+static void exposureRamp(){
+    constexpr int w=448,h=160,dx=14;
+    auto image=[](int move,float gain){
+        std::vector<uint8_t> frame(w*h*4,255);
+        for(int y=0;y<h;++y)for(int x=0;x<w;++x){
+            const float wave=std::sin((x-move+2*y)*.06545f);
+            std::fill_n(frame.data()+4*(y*w+x),3,uint8_t(gain*(58.f+54.f*wave)));
+        }
+        return frame;
+    };
+    auto flow=[](int,int y,bool reverse){
+        // A fast move with only one in four rows tracking in both directions.
+        return Pan{(reverse?(y%4==0?-1.f:0.f):1.f)*dx*960.f/w,0.f};
+    };
+    DepthScene scene;
+    auto push=[&](const auto& f){scene.update(f.data(),w,h,0,0,w,h,true);};
+    auto verify=[&](const auto& f){return scene.localMotion(f.data(),w,h,0,0,w,h,true,flow);};
+    const auto a=image(0,1.f),b=image(dx,1.25f);
+    push(a);
+    assert(!verify(b)); // One sudden flash is not evidence.
+    push(image(0,.80f));push(a);
+    assert(verify(b)>29.f);
+    assert(!verify(image(-dx,1.25f)) && !verify(image(dx,.8f)));
+    scene.breakExposure();
+    assert(!verify(b));
+    std::puts("[PASS] consistent moving exposure ramp, isolated flash and hard boundary");
+}
+
 int main(int argc,char** argv){
     if(argc==2 && std::string(argv[1])=="--demo"){replay();return 0;}
-    policy(); cameraMotion(); pairedCuts(false); pairedCuts(true); economy(); stress();
+    policy(); cameraMotion(); opposingMotion(); exposureRamp(); pairedCuts(false); pairedCuts(true); economy(); stress();
     if(argc==1){
         simulate(25,40,true,false);
         simulate(30,40,true,false);

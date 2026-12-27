@@ -234,7 +234,7 @@ struct App {
     std::atomic<bool> interpActive{false},orderedSurface{false};
     std::atomic<bool> ecoMotion{false},ecoActive{false};
     std::atomic<bool> normalRate{true};
-    std::atomic<int> motionLeadUs{0};
+    std::atomic<int> motionLeadUs{0},motionDelayMs{0};
     std::atomic<bool> xrFocused{false};
     std::atomic<int> edgeMode{1};
     std::atomic<float> fadeStrength{0.16f};
@@ -260,8 +260,8 @@ struct App {
     int settingsUiW=0,settingsUiH=0;
     uint64_t settingsVersion=0;
     std::vector<Target> settingsTargets;
-    float previewShift=0;
-    float previewConv = 0;
+    float previewNear=0;
+    float previewFar = 0;
 #if PILI_TEST
     std::string sampleDirectory;
     int sampleStream=0;

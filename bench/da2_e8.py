@@ -13,7 +13,7 @@ import cv2
 import numpy as np
 
 from da2_e7 import compile_gles, compile_replay, load_clip, digest, TIERS, save
-from da2_replay import compare
+from da2_replay import WITH_VOLUME, compare
 
 LUMA = (960, 536)
 BLOCKS = (120, 67)
@@ -61,16 +61,18 @@ def metrics(candidate, reference, pairs):
 def normalize(fn, depth, rgba):
     n, h, w = depth.shape
     norm, filtered, disp = (np.empty_like(depth) for _ in range(3))
-    states = np.empty((n, 3), 'f')
+    states = np.empty((n, 4), 'f')
     fn(*(a.ctypes.data for a in (depth, rgba, norm, filtered, disp)), w, h, n,
-       4, states.ctypes.data)
+       4 | WITH_VOLUME, states.ctypes.data)
     return norm, states
 
 
 def render(fn, depth, rgba, states, flow=None, unfiltered=False):
     n, h, w = depth.shape
     out = np.full_like(depth, np.nan)
-    args = [x.ctypes.data for x in (depth, rgba, states, out)] + [w, h, n, 2 if unfiltered else 0]
+    assert states.shape in ((n, 3), (n, 4)) and states.dtype == np.float32 and states.flags.c_contiguous
+    mode = (2 if unfiltered else 0) | (WITH_VOLUME if states.shape[1] == 4 else 0)
+    args = [x.ctypes.data for x in (depth, rgba, states, out)] + [w, h, n, mode]
     if len(fn.argtypes) == 9:
         if flow is not None:
             assert flow.shape == (n-1, 2, *BLOCKS[::-1], 4)
@@ -97,6 +99,16 @@ def sanity(fn, baseline):
     flow[0, 0, ..., 0] = dx*LUMA[0]/w
     flow[0, 1, ..., 0] = -dx*LUMA[0]/w
     control = render(baseline, depth, rgba, state)
+    # Current diagnostics add a fourth column. Zero gain must preserve the
+    # three-column replay and a flat frame must invalidate both histories.
+    shaped = np.zeros((2, 4), 'f')
+    shaped[:, :3] = state
+    np.testing.assert_allclose(render(fn, depth, rgba, shaped), control, rtol=0, atol=2e-5)
+    shaped[0] = [0, 0, 1, 0]
+    recovered = render(fn, depth, rgba, shaped, flow)
+    np.testing.assert_array_equal(recovered[0], 0.)
+    np.testing.assert_allclose(recovered[1:], render(fn, depth[1:], rgba[1:], shaped[1:]),
+                               rtol=0, atol=2e-5)
     np.testing.assert_allclose(render(fn, depth, rgba, state), control, rtol=0, atol=2e-5)
     np.testing.assert_allclose(render(fn, depth, rgba, state, np.zeros_like(flow)),
                                control, rtol=0, atol=2e-5)

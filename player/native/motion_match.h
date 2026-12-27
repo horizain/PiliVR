@@ -4,10 +4,25 @@
 
 namespace pilivr {
 
+// The early cut detector and depth normalization must compare the same
+// points. Stagger rows at 448 / 512 so a vertical pattern cannot alias
+// every sample. Keep one entry per 16-pixel bin, including at width 518.
+inline int firstSceneSample(int width,int y){
+    const int row=width*y;
+    return width%16==0 ? row+((5*y)&15) : ((row+15)&~15);
+}
+
 // Forward displacement in pixels of the 960 x 536 motion input.
 struct Pan {
     float x=0,y=0;
     explicit operator bool() const {return x!=0 || y!=0;}
+};
+
+// Non-rigid motion can confirm the same shot without a single camera
+// velocity. Never pass an average of opposing movements to the shader.
+struct VerifiedMotion {
+    Pan camera{};
+    float pixels=0.f;
 };
 
 // Reuse the two readbacks already needed by the cut detector. A large pan

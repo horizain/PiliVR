@@ -4,8 +4,7 @@
 #include "caption_gl.h"
 #include "caption.h"
 #include "overlay_mask.h"
-#include "temporal_depth.h"
-#include "disparity.h"
+#include "depth_normalization.h"
 #include "disparity_gpu.h"
 #include "video_source_sizing.h"
 #include "depth_cadence.h"
@@ -100,12 +99,13 @@ struct PixelReadback {
     }
 };
 
-struct Zip {
-    int w,h,n;
-    bool isDa2=false;
-    pilivr::TemporalDepthStabilizer stabilizer;
-    pilivr::TemporalFrameParams lastTempParams{};
-    ActiveFrameRect lastActiveRect{};
+struct Zip : pilivr::DepthNormalization {
+#ifdef PILI_DA2_VARIANT
+    static constexpr bool isDa2=true;
+#else
+    static constexpr bool isDa2=false;
+#endif
+    std::vector<float> motFwdF,motRevF;
     GLuint small=0,depth=0,priorDepthTex=0;
     GLuint heldSmall=0;
     bool holdUnavailable=false;
@@ -118,39 +118,27 @@ struct Zip {
     GLuint ldiBgTex=0, ldiFgTex=0, ldiRangeTex=0;
     int ldiColorW=0, ldiColorH=0;
     bool ldiReady=false;
-    std::vector<uint8_t> rgba;
-    std::vector<float> smooth,lastLuma,previousDepth,previousLuma,motFwdF,motRevF;
-    bool history=false;
-    float loState=0.f,hiState=0.f,convState=0.14f,sceneScale=1.f;
-
-    Zip(AAssetManager* assets,int width,int height,void* cache=nullptr):w(width),h(height),n(w*h),
-        rgba(n*4),smooth(n,.5f),lastLuma(n) {
-        (void)assets; (void)cache;
-#ifdef PILI_DA2_VARIANT
-        isDa2=true;
-#endif
+    static pilivr::TemporalDepthConfig temporalConfig(){
 #ifdef PILI_DA2_E7
-        const auto temporalConfig = pilivr::TemporalDepthConfig::forDa2E7();
-        LOGI("DA2 E7 temporal preset, E6 graph %dx%d", w, h);
+        return pilivr::TemporalDepthConfig::forDa2E7();
 #else
-        const auto temporalConfig = isDa2 ? pilivr::TemporalDepthConfig::forViTW8A8()
-                                          : pilivr::TemporalDepthConfig::forZipW8A16();
+        return isDa2 ? pilivr::TemporalDepthConfig::forViTW8A8()
+                     : pilivr::TemporalDepthConfig::forZipW8A16();
 #endif
-        stabilizer = pilivr::TemporalDepthStabilizer(w, h, temporalConfig);
+    }
+
+    Zip(AAssetManager* assets,int width,int height,void* cache=nullptr):
+        DepthNormalization(width,height,temporalConfig()){
+        (void)assets; (void)cache;
+#ifdef PILI_DA2_E7
+        LOGI("DA2 E7 temporal preset, E6 graph %dx%d", w, h);
+#endif
         small=makeTexture(w,h);
         depth=makeTexture(w,h,GL_RGBA16F);
     }
     ~Zip(){glDeleteTextures(1,&heldSmall);glDeleteTextures(1,&small);glDeleteTextures(1,&depth);glDeleteTextures(1,&priorDepthTex);
         glDeleteTextures(1,&overlayMaskTex);
         glDeleteTextures(1,&ldiBgTex);glDeleteTextures(1,&ldiFgTex);glDeleteTextures(1,&ldiRangeTex);}
-    void retainMotionPrior(){
-        // Normal stabilization owns its history. A valid midpoint also needs
-        // the previous maps while normalization overwrites both current maps.
-        previousDepth.resize(n);
-        previousLuma.resize(n);
-        previousDepth.swap(smooth);
-        previousLuma.swap(lastLuma);
-    }
     void rotateDepthTexture(){
         // Only a midpoint consumes two surfaces. The first frame and cuts
         // seed depth directly, with no second texture until the first pair.
@@ -182,9 +170,6 @@ struct Zip {
             glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
             glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
         }
-    }
-    static float luma709(const uint8_t* p){
-        return (0.2126f*p[0]+0.7152f*p[1]+0.0722f*p[2])*(1.f/255.f);
     }
     static float halfValue(uint16_t h){
         const int s=(h>>15)&1,e=(h>>10)&31,m=h&1023;
@@ -260,153 +245,7 @@ struct Zip {
             }
         }
     }
-    bool normalize(const float* raw,bool useMotionPrior,bool externalCut,bool skipCpuTemporal,
-                   bool keepMotionHistory,const uint8_t* overlayMask=nullptr){
-        // Detect and exclude cinemascope letterbox / 4:3 pillarbox black bars from
-        // percentile normalization and scene-cut statistics so black bars never crush
-        // dark-scene dynamic range or trigger depth breathing.
-        const ActiveFrameRect active=detectActiveFrameRGBA(rgba.data(),w,h);
-        lastActiveRect=active;
-        const int activeN=active.width()*active.height();
-        int unmaskedN=0,firstIdx=active.y0*w+active.x0;
-        if(overlayMask){
-            for(int y=active.y0;y<active.y1;++y){
-                const int row=y*w;
-                for(int x=active.x0;x<active.x1;++x){
-                    if(overlayMask[row+x]<128){if(unmaskedN==0)firstIdx=row+x;++unmaskedN;}
-                }
-            }
-            if(unmaskedN<32){overlayMask=nullptr;unmaskedN=activeN;firstIdx=active.y0*w+active.x0;}
-        }
-        const int histN=overlayMask?unmaskedN:activeN;
-        // Check the entire prediction, including bars. A reduction vectorizes
-        // without an early-exit branch at every pixel.
-        unsigned invalid=0;
-        for(int i=0;i<n;++i)invalid|=unsigned(!std::isfinite(raw[i]));
-        if(invalid){flat();return true;}
-        const float first=raw[firstIdx];
-        float lower[4]={first,first,first,first},upper[4]={first,first,first,first};
-        int lumMin=255,lumMax=0,changed=0,sampled=0;
-        const bool fullLuma=keepMotionHistory||useMotionPrior;
-        for(int y=0;y<h;++y){
-            const int row=y*w;
-            const bool inside=y>=active.y0 && y<active.y1;
-            const int begin=row+active.x0,end=row+active.x1;
-            // Keep the old flat-index sampling grid, even at 518 where a row
-            // is not a multiple of 16. Seed hidden samples if bars later move.
-            for(int i=(row+15)&~15;i<row+w;i+=16){
-                const float ly=luma709(&rgba[i*4]);
-                const int index=fullLuma?i:i/16;
-                const float previous=lastLuma[index];
-                if(!fullLuma)lastLuma[index]=ly;
-                if(!inside||i<begin||i>=end)continue;
-                if(overlayMask && overlayMask[i]>=128)continue;
-                const int yi=int(ly*255.f);
-                lumMin=std::min(lumMin,yi);lumMax=std::max(lumMax,yi);
-                changed+=(std::abs(ly-previous)>.14f);
-                ++sampled;
-            }
-            if(!inside)continue;
-            if(overlayMask){
-                for(int i=begin;i<end;++i){
-                    if(overlayMask[i]>=128)continue;
-                    lower[0]=std::min(raw[i],lower[0]);upper[0]=std::max(raw[i],upper[0]);
-                }
-                continue;
-            }
-            // Independent lanes avoid a frame-long serial min/max reduction.
-            int i=begin;
-            for(;i+4<=end;i+=4){
-                for(int k=0;k<4;++k){
-                    lower[k]=std::min(raw[i+k],lower[k]);upper[k]=std::max(raw[i+k],upper[k]);
-                }
-            }
-            for(;i<end;++i){
-                lower[0]=std::min(raw[i],lower[0]);upper[0]=std::max(raw[i],upper[0]);
-            }
-        }
-        const float lo=*std::min_element(lower,lower+4),hi=*std::max_element(upper,upper+4);
-        // Uniform title cards, fade to black and other low-signal frames stay on the screen.
-        if(!std::isfinite(hi-lo) || hi-lo<1.e-6f || lumMax-lumMin<6){flat();return true;}
-        int counts[512]{};
-        const float scale=511.f/(hi-lo);
-        for(int y=active.y0;y<active.y1;y++){
-            const int row=y*w;
-            for(int x=active.x0;x<active.x1;x++){
-                if(overlayMask && overlayMask[row+x]>=128)continue;
-                counts[std::clamp(int((raw[row+x]-lo)*scale),0,511)]++;
-            }
-        }
-        auto pctBin=[&](int p)->int{
-            int acc=0,target=histN*p/100;
-            for(int k=0;k<512;k++){
-                acc+=counts[k];
-                if(acc>=target) return k;
-            }
-            return 511;
-        };
-        // Use stable p3..p97 on the active movie frame to avoid 1% outlier depth breathing
-        // while keeping full front-to-back dynamic range.
-        const int bLo=pctBin(3),b10=pctBin(10),b25=pctBin(25),b45=pctBin(45),b80=pctBin(80),b75=pctBin(75),b90=pctBin(90),bHi=pctBin(97);
-        // Combined luminance + external motion scene-cut detection (catches dark/fast cuts).
-        const bool lumCut=history && sampled>0 && (changed*10>sampled*3);
-        const bool sceneCut=externalCut || lumCut;
-        const float loTarget=lo+bLo/scale,hiTarget=lo+bHi/scale;
-        if(history && !sceneCut){
-            loState=.90f*loState+.10f*loTarget;
-            hiState=.90f*hiState+.10f*hiTarget;
-        }else{
-            loState=loTarget;hiState=hiTarget;
-        }
-        const float start=loState,inv=(hiState-loState>1.e-5f)?1.f/(hiState-loState):scale/std::max(1,bHi-bLo);
-        // Blend IQR (p75-p25) and IDR (p90-p10) so small subjects on flat backgrounds
-        // keep full 3D pop instead of being crushed flat.
-        const float iqrNorm=std::clamp(((b75-b25)/scale)*inv,0.f,1.f);
-        const float idrNorm=std::clamp(((b90-b10)/scale)*inv,0.f,1.f);
-        const float rangeNorm=0.5f*iqrNorm+0.5f*idrNorm;
-        const float scaleTarget=std::clamp(0.88f+0.26f*rangeNorm,0.90f,1.12f);
-        sceneScale=(history && !sceneCut)?(.92f*sceneScale+.08f*scaleTarget):scaleTarget;
-        // Anchor convergence plane around p45 midground with slew-rate limit & deadband
-        // so vergence stays rock-steady on dark/static scenes while snapping on scene cuts.
-        const float norm45=std::clamp(((lo+b45/scale)-start)*inv,0.f,1.f);
-        const float norm80=std::clamp(((lo+b80/scale)-start)*inv,0.f,1.f);
-        const float normAnchor=0.55f*norm45+0.45f*norm80;
-        const float convTarget=std::clamp((Disparity::remap(normAnchor)-.5f)*.92f,0.13f,0.25f);
-        convState=stepConvergence(convState,convTarget,history,sceneCut);
-        if(history && useMotionPrior && !sceneCut)retainMotionPrior();
-        // The ordinary path only needs the sampled luma above. Seed the full
-        // maps on the first interpolation frame and after a cut as well.
-        if(fullLuma){
-            for(int i=0;i<n;++i)lastLuma[i]=luma709(&rgba[i*4]);
-        }
-        for(int y=active.y0;y<active.y1;++y){
-            const int row=y*w;
-            const int begin=row+active.x0,end=row+active.x1;
-            for(int i=begin;i<end;++i)smooth[i]=std::clamp((raw[i]-start)*inv,0.f,1.f);
-            std::fill_n(&smooth[row],active.x0,smooth[begin]);
-            if(active.x1<w)std::fill_n(&smooth[end],w-active.x1,smooth[end-1]);
-        }
-        for(int y=0;y<active.y0;++y)std::copy_n(&smooth[active.y0*w],w,&smooth[y*w]);
-        for(int y=active.y1;y<h;++y)std::copy_n(&smooth[(active.y1-1)*w],w,&smooth[y*w]);
-        bool finalCut=sceneCut;
-        if(!useMotionPrior){
-            if(skipCpuTemporal){
-                lastTempParams=stabilizer.estimateParamsRGBA(smooth.data(),rgba.data(),sceneCut,
-                    active.x0,active.y0,active.x1,active.y1,overlayMask);
-                finalCut=lastTempParams.sceneCut;
-            }else{
-                lastTempParams=pilivr::TemporalFrameParams{};
-                const auto tst=stabilizer.processRGBA(smooth.data(),rgba.data(),sceneCut,
-                    active.x0,active.y0,active.x1,active.y1,overlayMask);
-                finalCut=tst.sceneCut;
-            }
-        }else{
-            lastTempParams=pilivr::TemporalFrameParams{};
-        }
-        history=true;
-        return finalCut;
-    }
-    void flat(){std::fill(smooth.begin(),smooth.end(),.5f);history=false;loState=hiState=0.f;convState=0.14f;sceneScale=1.f;stabilizer.reset();lastTempParams=pilivr::TemporalFrameParams{};}
+
 };
 
 // With a shared guide the expensive filtering is already done. Compile
@@ -493,6 +332,7 @@ struct Movie {
     DisparityGpu disparityGpu;
     pilivr::VodLookaheadRing vodRing;
     pilivr::TemporalFrameParams vodTempParams[pilivr::VodLookaheadRing::kCapacity]{};
+    DisparityPreset vodPresets[pilivr::VodLookaheadRing::kCapacity]{};
     int vodRgbW=0, vodRgbH=0, vodDepthW=0, vodDepthH=0, vodColorW=0, vodColorH=0;
     bool vodOomDisabled=false;
     bool lastWasVodLdi=false;
@@ -541,7 +381,7 @@ struct Movie {
         int64_t pts=0;
         Clock::time_point started{};
         bool cut=false, motion=false, pair=false;
-        pilivr::Pan pan{};
+        pilivr::VerifiedMotion verified{};
     } held;
     // While the decoder captures C, interpolation still needs A and B, as
     // well as A -> B. Rotate ownership without copying full-size images.
@@ -551,6 +391,7 @@ struct Movie {
     void invalidateDepth(bool resetScene=true){
         held={};
         app.motionLeadUs=0;
+        app.motionDelayMs=0;
         depthStream.reset();
         if(resetScene) scene.reset();
         uploadedSequence=0;
@@ -599,7 +440,7 @@ struct Movie {
     struct PendingCapture {
         bool valid=false, rgbaReady=false, motionReady=false;
         bool sceneBoundary=false;
-        pilivr::Pan pan{};
+        pilivr::VerifiedMotion verified{};
         bool motionTokenReady[2]{false,false};
         Zip* zip=nullptr;
         int sourceIndex=-1,outputIndex=-1;
@@ -613,7 +454,7 @@ struct Movie {
         std::vector<uint16_t> motionForward, motionReverse;
         PendingCapture():motionForward(120*67*4),motionReverse(120*67*4){}
         void clear(){
-            valid=false; rgbaReady=false; motionReady=false;drain=false; zip=nullptr;sceneBoundary=false;pan={};
+            valid=false; rgbaReady=false; motionReady=false;drain=false; zip=nullptr;sceneBoundary=false;verified={};
             sourceIndex=outputIndex=-1; timestamp=0; rgbaToken=-1;
             motionToken[0]=motionToken[1]=-1; motionTokenReady[0]=motionTokenReady[1]=false;
             temporalCandidate=false; reproject=false; pausedOrPreview=false; depthRedraw=false;
@@ -626,7 +467,7 @@ struct Movie {
         heldReverse.swap(pending.motionReverse);
         pending.outputIndex=output.index;
         pending.sceneBoundary=output.cut;
-        pending.pan=output.pan;
+        pending.verified=output.verified;
         pending.temporalCandidate=pending.reproject=output.pair;
     }
 
@@ -1400,10 +1241,12 @@ float comfortableDisp(float rawOffset,float absOff){
     return kNearKnee+nearHeadroom*excess/(nearHeadroom+excess);
 }
 
+bool validFlow(vec2 v){
+    return all(lessThanEqual(abs(v),vec2(128.)));
+}
 vec2 safeFlow(sampler2D tex,vec2 q){
     vec2 v=texture(tex,q).rg;
-    if(any(isnan(v))||any(isinf(v))||max(abs(v.x),abs(v.y))>128.0)return vec2(0.0);
-    return v;
+    return validFlow(v)?v:vec2(0.);
 }
 
 float safeDepth(float d){
@@ -1456,9 +1299,67 @@ vec4 matchFlow(vec2 q,vec2 v,vec2 px){
     return vec4(d,wb,score);
 }
 
+// A single visible background endpoint has no photometric match at the
+// occluded endpoint. Check its velocity one block beyond the moving edge,
+// where both frames see the background. Only take the actual endpoint
+// pixel, never the neighbour used to establish the correspondence.
+bool revealedTrack(vec2 q,vec2 f,vec2 r,vec2 px,out vec3 result){
+    vec2 split=f-r;
+    float span=length(split);
+    if(!(span>4. && span<56.))return false;
+    float dz=safeDepth(texture(DA,q).r)-safeDepth(texture(DB,q).r);
+    if(abs(dz)<.045)return false;
+    bool takeB=dz>0.;
+    vec2 front=takeB?f:r,back=takeB?r:f;
+    // A bilinear block at the silhouette can underestimate the relative
+    // speed. Look one block into the foreground, along the separating
+    // direction. The same endpoint and background checks still apply.
+    vec2 insideFront=q+split*(8./span)*px;
+    if(all(lessThan(abs(insideFront-.5),vec2(.5)))){
+        vec2 inner=takeB?texture(F,insideFront).rg:-texture(R,insideFront).rg;
+        vec2 candidate=inner-back;
+        float len=length(candidate);
+        if(validFlow(inner) && len>span+1. && len<56. && dot(candidate,front-back)>.96*len*span){
+            front=inner;
+            span=len;
+            split=takeB?candidate:-candidate;
+        }
+    }
+    // The foreground still owns this pixel while its projected points
+    // track that layer. Require both to have left it before revealing.
+    vec2 fd=warpDelta(front,px),fc=sampleCenter(q,fd);
+    if(any(greaterThan(abs(fc-.5)+abs(fd),vec2(.5))))return false;
+    // A failed flow lookup must not count as proof of a static background.
+    vec2 a=texture(F,fc-fd).rg,b=-texture(R,fc+fd).rg;
+    if(!(length(a-back)<=.35*span && length(b-back)<=.35*span))return false;
+    vec2 d=warpDelta(back,px),c=sampleCenter(q,d);
+    vec2 check=c-split*(1.+8./span)*px;
+    if(any(greaterThan(max(abs(c-.5),abs(check-.5))+abs(d),vec2(.499))))return false;
+    vec2 vf=texture(F,check-d).rg,vr=-texture(R,check+d).rg;
+    if(!(length(vf-back)<1.75 && length(vr-back)<1.75 && length(vf-vr)<2.))return false;
+    vec3 diff=texture(A,check-d).rgb-texture(B,check+d).rgb;
+    if(!(dot(diff,diff)<.0075))return false;
+    float za=safeDepth(texture(DA,c-d).r),zb=safeDepth(texture(DB,c+d).r);
+    float supportA=safeDepth(texture(DA,check-d).r),supportB=safeDepth(texture(DB,check+d).r);
+    if((takeB?za-zb:zb-za)<.035 || abs(supportA-supportB)>.04 ||
+       abs(min(za,zb)-.5*(supportA+supportB))>.055)return false;
+    // The flow blocks can already see the background while the last
+    // row of the foreground is still visible. If the two actual source
+    // pixels agree on a different colour, keep the ordinary match.
+    vec3 fa=texture(A,fc-fd).rgb,fb=texture(B,fc+fd).rgb;
+    vec3 seen=takeB?texture(B,c+d).rgb:texture(A,c-d).rgb;
+    vec3 contrast=.5*(fa+fb)-seen;
+    if(dot(fa-fb,fa-fb)<.012 && dot(contrast,contrast)>.06)return false;
+    result=vec3(d,takeB?1.:0.);
+    return true;
+}
+
 vec3 motionAt(vec2 q){
     vec2 px=.125/vec2(textureSize(F,0));
-    vec2 f=safeFlow(F,q),r=-safeFlow(R,q);
+    vec2 f=texture(F,q).rg,r=-texture(R,q).rg;
+    bool validF=validFlow(f),validR=validFlow(r);
+    if(!validF)f=vec2(0.);
+    if(!validR)r=vec2(0.);
     vec2 v=.5*(f+r);
     vec2 d=warpDelta(v,px),c=sampleCenter(q,d);
     vec2 a=safeFlow(F,c-d),b=-safeFlow(R,c+d);
@@ -1466,6 +1367,8 @@ vec3 motionAt(vec2 q){
     // Use the ordinary symmetric warp on coherent blocks. Additional
     // matches run in the shared 960x536 guide, once for the two eyes.
     if(max(length(f-r),err)<=1.)return vec3(d,phase());
+    vec3 revealed;
+    if(validF && validR && revealedTrack(q,f,r,px,revealed))return revealed;
     if(dot(cameraFlow,cameraFlow)>0.){
         // Even a verified pan must explain this pixel. An independently
         // moving subject can have a completely different velocity.
@@ -1688,6 +1591,16 @@ void main(){
     vec3 motion;
     if(mid==3){
         motion=texture(guide,q).rgb;
+        // Interpolating across a visibility boundary can synthesize a
+        // third velocity that samples the occluder. Keep depth continuous
+        // and snap only the conflicting RGB track to the closest texel.
+        if(abs(motion.z-phase())>.001){
+            ivec2 size=textureSize(guide,0);
+            ivec2 ij=min(ivec2(q*vec2(size)),size-1);
+            vec3 local=texelFetch(guide,ij,0).rgb;
+            vec2 err=(motion.xy-local.xy)*vec2(960.,536.);
+            if(dot(err,err)>.25)motion=local;
+        }
     }else{
         motion=mid==0?vec3(0.):visibleMotion(q);
     }
@@ -1973,7 +1886,15 @@ void main(){
         const auto pan=evidence.proposal();
         if(pan && scene.matchesPan(zip.rgba.data(),zip.w,zip.h,active.x0,active.y0,active.x1,active.y1,
                 int(std::lround(pan.x*zip.w/960.f)),int(std::lround(pan.y*zip.h/536.f))))
-            pending.pan=pan;
+            pending.verified={pan,std::hypot(pan.x,pan.y)};
+        else {
+            pending.verified.pixels=scene.localMotion(zip.rgba.data(),zip.w,zip.h,
+                active.x0,active.y0,active.x1,active.y1,evidence.cut(),[&](int x,int y,bool reverse){
+                    const auto& map=reverse?r:f;
+                    const int i=4*((y*67/zip.h)*120+x*120/zip.w);
+                    return pilivr::Pan{Zip::halfValue(map[i]),Zip::halfValue(map[i+1])};
+                });
+        }
         return evidence.cut();
     }
     using CaptureRenderTarget = pilivr::CaptureRenderTarget;
@@ -2047,8 +1968,9 @@ void main(){
             shift>0 && !app.isLiveStream && !app.captionMode;
         // The LDI lookahead ring only runs without interpolation. A motion
         // source can still use single-frame LDI after a scene reset.
-        const bool motionHold=canHold && interpolation && app.orderedSurface.load() && app.normalRate.load() &&
-            app.playing.load() && !app.inspection && fps>=23.f && fps<=30.1f && ensureMotionHold();
+        const auto timing=pilivr::motionTiming(fps,app.orderedSurface.load(),app.normalRate.load(),ecoPeriod!=0);
+        const bool motionHold=canHold && interpolation && timing &&
+            app.playing.load() && !app.inspection && ensureMotionHold();
         bool staged=motionHold || (canHold && !paused && !interpolation && !app.ldiMode && !pending.reproject &&
             pending.timestamp>0 && fps<=32.f && delta>=29000000 && delta<=46000000);
         if(staged && !zip.heldSmall){
@@ -2056,7 +1978,11 @@ void main(){
             if(zip.heldSmall)zip.heldRgba.resize(zip.rgba.size());
             else { zip.holdUnavailable=true; staged=false; }
         }
-        app.motionLeadUs=staged&&motionHold?int(std::lround(1000000./fps))+20000:0;
+        app.motionLeadUs=staged&&motionHold?timing.leadUs:0;
+        // Draining on pause neither changes the media clock nor the next
+        // playback mode. Keep its compensation stable until resume/reset.
+        if(!pending.drain&&!pending.depthRedraw&&app.playing.load())
+            app.motionDelayMs=staged&&motionHold?timing.delayMs:0;
         int renderIndex=pending.sourceIndex;
         int64_t renderPts=pending.timestamp;
         pending.outputStarted=pending.started;
@@ -2072,7 +1998,8 @@ void main(){
             const bool flowCut=!gap && pending.temporalCandidate && motionCut(zip,active);
             const bool imageCut=scene.update(zip.rgba.data(),zip.w,zip.h,
                 active.x0,active.y0,active.x1,active.y1,pending.temporalCandidate);
-            cut=gap || (!pending.pan && (imageCut || flowCut));
+            cut=gap || (pending.verified.pixels<=0.f && (imageCut || flowCut));
+            if(cut)scene.breakExposure();
             pending.sceneBoundary=cut;
             // A skipped inference still consumes the previous result and
             // resamples its map with the current optical flow. Never reuse
@@ -2083,7 +2010,7 @@ void main(){
             const auto request=infer?Request::Infer:Request::Reproject;
             if(staged){
                 const HeldInput output=held;
-                held={pending.sourceIndex,pending.timestamp,pending.started,cut,motionHold,pending.temporalCandidate,pending.pan};
+                held={pending.sourceIndex,pending.timestamp,pending.started,cut,motionHold,pending.temporalCandidate,pending.verified};
                 confidence=depthStream.sample(zip.rgba,zip.w,zip.h,pending.timestamp,pending.started,
                     false,false,app.inspection.load()!=0,false,output.pts,cut,motionHold,request);
                 zip.rotateGuide();
@@ -2121,7 +2048,9 @@ void main(){
         if(confidence>0){
             // An interpolation pair needs a valid preceding normalized map.
             cut=cut || !zip.history;
-            if(zip.normalize(anchor.raw.data(),useMotion&&!gpuTemporal,cut,gpuTemporal,interpolation&&!gpuTemporal,overlayMaskPtr)) cut=true;
+            const float motionPixels=useMotion?pending.verified.pixels:0.f;
+            if(zip.normalize(anchor.raw.data(),useMotion&&!gpuTemporal,cut,gpuTemporal,
+                             interpolation&&!gpuTemporal,overlayMaskPtr,motionPixels))cut=true;
         }
         postHostMs=millis(tNcnn);
         motionMs=0;
@@ -2171,13 +2100,14 @@ void main(){
         // for half-frame prediction. Leave that texture intact until drawMid.
         if(useMotion || (pending.outputIndex>=0 && pending.temporalCandidate)) zip.rotateDepthTexture();
         const auto tDisp=Clock::now();
-        const float frameScale=noDepth?0.f:zip.sceneScale*confidence;
-        const float effectiveShift=shift*frameScale;
+        const float frameScale=noDepth?0.f:zip.framing.scale*confidence;
+        const bool tracked=app.headParallax.load() && !app.inspection.load();
+        const float effectiveShift=sceneShift(shift,frameScale,tracked);
         const bool runGpuTemp=gpuTemporal && effectiveShift>0.f && zip.lastTempParams.enabled;
 #if PILI_TEST
         diag.begin("disp",zip.w);
 #endif
-        const DisparityPreset preset = DisparityPreset::fromInt(app.contentPreset.load());
+        const auto preset=DisparityPreset::fromInt(app.contentPreset.load());
         const bool ldiReq = keepVod || (app.ldiMode.load() != 0 && !useMotion && effectiveShift > 0.f && disparityGpu.init() && disparityGpu.hasLdi);
         int ldiCW = zip.w, ldiCH = zip.h;
         if (ldiReq) {
@@ -2188,7 +2118,7 @@ void main(){
             !vodOomDisabled && (int64_t(rgbW) * int64_t(rgbH) <= kVodRingMaxSourcePixels);
         const bool useVodRing = vodEligible && (app.playing.load() || vodRing.pendingCount() > 0);
         bool gpuOk = false;
-        target = {true, rgb[renderIndex], renderPts, zip.convState, frameScale, captionBox};
+        target = {true, rgb[renderIndex], renderPts, zip.framing.conv, frameScale, captionBox};
         if (useVodRing) {
             if (vodRgbW != rgbW || vodRgbH != rgbH || vodDepthW != zip.w || vodDepthH != zip.h ||
                 vodColorW != ldiCW || vodColorH != ldiCH) {
@@ -2237,13 +2167,15 @@ void main(){
                 ws.capR = captionBox.right; ws.capB = captionBox.bottom;
                 ws.capW = captionBoxW; ws.capH = captionBoxH;
                 ws.smoothDepth = zip.smooth;
-                ws.convState = zip.convState;
+                ws.convState = zip.framing.conv;
                 ws.sceneScale = frameScale;
                 ws.w = zip.w;
                 ws.h = zip.h;
                 vodTempParams[wIdx] = zip.lastTempParams;
+                vodPresets[wIdx] = preset;
                 const bool preOk = !noDepth && disparityGpu.computePreDepth(zip.smooth.data(), ws.smallTex, ws.preDepthTex,
-                                                                zip.w, zip.h, effectiveShift, aspect, preset, anchorFwd, anchorRev);
+                                                                zip.w, zip.h, effectiveShift, aspect, preset, anchorFwd, anchorRev,
+                                                                ws.hasOverlayMask ? ws.overlayMaskTex : 0);
                 const bool slotCut = cut || !preOk;
                 const auto dec = vodRing.commitPush(wIdx, pending.timestamp, slotCut, slotHasFlow && preOk);
                 app.ldiLookaheadDelayMs = vodRing.activeDelayMs();
@@ -2270,14 +2202,14 @@ void main(){
                     la.revFlowTex[j] = fs.hasFlow ? fs.revFlowTex : 0;
                     la.overlayMaskTex[j] = fs.hasOverlayMask ? fs.overlayMaskTex : 0;
                 }
-                const float rShift = shift * rs.sceneScale;
+                const float rShift = sceneShift(shift,rs.sceneScale,tracked);
                 const bool rGpuTemp = gpuTemporal && rShift > 0.f && vodTempParams[dec.renderSlot].enabled;
                 if (!rGpuTemp || !lastWasVodLdi || rs.sceneCut) disparityGpu.resetTemporal();
                 const bool rsFlowOk = rs.hasFlow && !rs.sceneCut;
                 gpuOk = rShift<=0.f || disparityGpu.run(rs.smoothDepth.data(), rs.smallTex, zip.depth, rs.w, rs.h, rShift, aspect,
                                          rGpuTemp ? &vodTempParams[dec.renderSlot] : nullptr,
                                          rsFlowOk ? rs.fwdFlowTex : 0, rsFlowOk ? rs.revFlowTex : 0,
-                                         true, preset, true, rs.hasOverlayMask ? rs.overlayMaskTex : 0,
+                                         true, vodPresets[dec.renderSlot], true, rs.hasOverlayMask ? rs.overlayMaskTex : 0,
                                          zip.ldiBgTex, zip.ldiFgTex, &la,
                                          rs.halfRgbTex ? rs.halfRgbTex : rs.rgbTex, zip.ldiColorW, zip.ldiColorH,
                                          rs.hasAnchorFlow?rs.anchorFwd:0, rs.hasAnchorFlow?rs.anchorRev:0);
@@ -2366,13 +2298,15 @@ void main(){
         if (app.screen.width > 0) scrW = app.screen.width * 0.1f;
         if (app.screen.distance > 0) scrD = app.screen.distance * 0.1f;
     }
-    float fovSafeShift(int strength, int baseline, float sceneScale, int spaceDepth) {
-        float scrW = 5.2f, scrD = kDefaultViewDistM;
-        readScreenMetrics(scrW, scrD);
-        return computeFovSafeShift(effectiveShift(strength, baseline, sceneScale, spaceDepth), scrW, scrD);
+    float fovBaseShift(int strength,int baseline,int spaceDepth){
+        float w,d;
+        readScreenMetrics(w,d);
+        return computeFovSafeShift(baseStereoShift(strength,baseline,spaceDepth),w,d);
     }
-    static float effectiveShift(int strength,int baseline,float sceneScale,int spaceDepth){
-        return eyeShift(strength,baseline)*sceneScale*float(std::clamp(spaceDepth,75,135))/100.f;
+    StereoProjection projection(int strength,int baseline,int spaceDepth,float scale,float conv,bool tracked){
+        float w,d;
+        readScreenMetrics(w,d);
+        return stereoProjection(strength,baseline,spaceDepth,scale,conv,app.convBias.load(),w,d,tracked);
     }
     // With no depth preview or packed stereo, both eyes can sample the decoder
     // directly. The old OES -> RGB -> eye path flipped Y twice and copied a full frame.
@@ -2417,8 +2351,9 @@ void main(){
                 const Zip* captured=nullptr,bool coverFit=false,int edgeMode=0,float fadeStrength=0.16f,
                 const CaptionBox* capOverride=nullptr){
         ensureFrame(frame,W);const int H=videoHeight(W);
-        const float shift=fovSafeShift(strength,baseline,sceneScale,spaceDepth);
         sbs=std::clamp(sbs,0,3);
+        const bool hpOn=app.headParallax.load() && !sbs && !inspection;
+        const auto [shift,safeConv,referenceShift]=projection(strength,baseline,spaceDepth,sceneScale,convBase,hpOn);
         const int slot=(inspection==1&&!sbs)?W/2:W;
         const bool useCover=coverFit&&inspection!=1;
         const int effSlot=useCover?W:slot;
@@ -2441,13 +2376,8 @@ void main(){
         glUniform2f(stereo2dInvMovieSize,texW>0?1.f/float(texW):0.f,texH>0?1.f/float(texH):0.f);
         glUniform1i(stereo2dEdgeMode,edgeMode);
         glUniform1f(stereo2dFadeStrength,fadeStrength);
-        float scrW=5.2f, scrD=kDefaultViewDistM;
-        readScreenMetrics(scrW,scrD);
-        const float convAdj=std::clamp(app.convBias.load(),-30,30)*0.001f;
-        const float safeConv=computeSafeConv(convBase+convAdj,shift,scrW,scrD);
         glUniform1f(stereo2dConv,safeConv);
         glUniform1i(stereo2dSbs,sbs);
-        const bool hpOn = app.headParallax.load() && !sbs && !inspection && shift > 0.f;
         const float hpRawX = hpOn ? app.headParallaxX.load() : 0.f;
         const float hpRawY = hpOn ? app.headParallaxY.load() : 0.f;
         glUniform2f(stereo2dHeadParallax, hpRawX, hpRawY);
@@ -2516,8 +2446,7 @@ void main(){
             if(!sbs && depthTex && activeCap && captured){
                 captions.protect(source,activeCap,captured->w,captured->h,shift,W,H,w,h);
             }
-            drawSubtitle(W,H,w,h,subtitleDisparityShift(strength,spaceDepth));
-            drawDanmaku(W,H,w,h,danmakuDisparityShift(strength,spaceDepth));
+            drawTextLayers(W,H,w,h,referenceShift);
         }
         if(inspection&&!sbs&&depthTex!=0){
             const float size=inspection==1?1.f:std::min(.298f*W/w,.342f*H/h);
@@ -2538,10 +2467,11 @@ void main(){
         glActiveTexture(GL_TEXTURE0);
         glcheck("stereo2d frame");
     }
-    float subtitleDisparityShift(int strength,int spaceDepth=100) const {
-        if(strength<=0)return 0.f;
-        // Slight near-plane parallax keeps subtitles readable without clashing with close foregrounds.
-        return std::clamp(effectiveShift(strength,app.baseline.load(),1.f,spaceDepth)*0.10f,0.f,0.006f);
+    void drawTextLayers(int W,int H,int w,int h,float referenceShift){
+        // Use a fixed plane for each text layer. A cut or a temporarily
+        // missing depth map must not move text between the two eye passes.
+        drawSubtitle(W,H,w,h,std::min(.006f,.10f*referenceShift));
+        drawDanmaku(W,H,w,h,std::min(.008f,.14f*referenceShift));
     }
     void drawSubtitle(int W,int H,int w,int h,float disparityShift=0.f){
         if(!subtitleTexture||app.captionMode!=2)return;
@@ -2564,10 +2494,6 @@ void main(){
             }
         }
         if(hasSubtitle)captions.overlay(subtitleInput,subtitleTransform,W,H,w,h,disparityShift);
-    }
-    float danmakuDisparityShift(int strength,int spaceDepth=100) const {
-        if(strength<=0)return 0.f;
-        return std::clamp(effectiveShift(strength,app.baseline.load(),1.f,spaceDepth)*0.14f,0.f,0.008f);
     }
     void latchDanmaku(){
         if(!danmakuTexture)return;
@@ -2602,7 +2528,8 @@ void main(){
                  bool coverFit=false,int edgeMode=0,float fadeStrength=0.16f,bool predict=false,float phase=.5f,
                  pilivr::Pan pan={}){
         ensureFrame(frame,W);const int H=videoHeight(W);
-        const float shift=fovSafeShift(strength,baseline,sceneScale,spaceDepth);
+        const bool hpOn=app.headParallax.load() && !inspection;
+        const auto [shift,safeConv,referenceShift]=projection(strength,baseline,spaceDepth,sceneScale,convBase,hpOn);
         const int slot=inspection==1?W/2:W;
         const bool useCover=coverFit&&inspection!=1;
         const int effSlot=useCover?W:slot;
@@ -2630,12 +2557,7 @@ void main(){
         const auto crop=filmCrop(useCover,aspect,w,h);
         glUniform4fv(intermediateRect,1,crop.data());
         glUniform1f(intermediateOffset,shift);
-        float scrW=5.2f, scrD=kDefaultViewDistM;
-        readScreenMetrics(scrW,scrD);
-        const float convAdj=std::clamp(app.convBias.load(),-30,30)*0.001f;
-        const float safeConv=computeSafeConv(convBase+convAdj,shift,scrW,scrD);
         glUniform1f(intermediateConv,safeConv);
-        const bool hpOn = app.headParallax.load() && !inspection && shift > 0.f;
         const float hpX=hpOn?app.headParallaxX.load():0.f,hpY=hpOn?app.headParallaxY.load():0.f;
         glUniform2f(intermediateHeadParallax,hpX,hpY);
         const bool cached=stereoGuide && shift>0.f;
@@ -2690,10 +2612,7 @@ void main(){
             glUniform2f(grayIo,htpP95,float(htpIo));
             for(int i=0;i<2;i++){glViewport(i*W+dx,dy,dw,dh);glDrawArrays(GL_TRIANGLES,0,3);}
         }
-        if(!inspection){
-            drawSubtitle(W,H,w,h,subtitleDisparityShift(strength,spaceDepth));
-            drawDanmaku(W,H,w,h,danmakuDisparityShift(strength,spaceDepth));
-        }
+        if(!inspection)drawTextLayers(W,H,w,h,referenceShift);
         glActiveTexture(GL_TEXTURE0);
         glcheck("interpolated midpoint");
     }
@@ -2779,7 +2698,8 @@ void main(){
         auto& depthStats=depthStream.stats;
         const auto& anchor=depthStream.anchor;
         int lastStream=-1,lastEpoch=-1,lastStrength=-1,lastMode=-1,lastBaseline=-1,lastSpaceDepth=-1,lastWidth=-1,lastInspect=-1,lastVideoSbs=-1;
-        int lastConvBias=0,lastLdiMode=-1;
+        int lastConvBias=0,lastLdiMode=-1,lastPreset=-1;
+        bool lastParallax=false;
         bool lastLiveStream=false;
         uint64_t count=0,got=0,serial=0;
         int boundStream=0;
@@ -2904,10 +2824,12 @@ void main(){
             const int captionsNow=app.captionMode.load();
             const int ldiModeNow=app.ldiMode.load();
             const bool isLiveNow=app.isLiveStream.load();
-            bool reset=sourceChanged||captionsNow!=lastCaptionMode||mode!=lastMode||strength!=lastStrength||
+            const int presetNow=app.contentPreset.load();
+            const bool parallaxNow=app.headParallax.load();
+            const bool reset=sourceChanged||lastInspect!=inspect||captionsNow!=lastCaptionMode||mode!=lastMode||strength!=lastStrength||
                 baseline!=lastBaseline||spaceDepth!=lastSpaceDepth||convBias!=lastConvBias||W!=lastWidth||
                 interpolation!=lastInterpolation||stereoModeNow!=lastVideoSbs||ldiModeNow!=lastLdiMode||
-                isLiveNow!=lastLiveStream||period!=ecoPeriod;
+                isLiveNow!=lastLiveStream||period!=ecoPeriod||presetNow!=lastPreset||parallaxNow!=lastParallax;
             if(interpolation!=lastInterpolation)
                 LOGI("INTERPOLATE active=%d requested=%d capability=%d",interpolation?1:0,app.interpolate?1:0,motionReady?1:0);
             if(reset){
@@ -2916,8 +2838,6 @@ void main(){
                 app.ecoActive=ecoPeriod!=0;
                 LOGI("ECO requested=%d active=%d periodNs=%lld",economy,ecoPeriod!=0,(long long)ecoPeriod);
             }
-            bool inspectionChanged=lastInspect!=inspect;
-            if(inspectionChanged && (strength==0 || (interpolation && app.orderedSurface)))reset=true;
             lastInspect=inspect;
             // A theater redraw is not a decoder signal. Keep the existing frame,
             // recurrent state and motion history until the next distinct PTS.
@@ -2927,11 +2847,9 @@ void main(){
             // A redraw and a real decoder frame can arrive in the same wakeup.
             // Only a change that invalidates video history should reset the model.
             if(reset) invalidateDepth();
-            if(reset||inspectionChanged){
+            if(reset){
                 htp={};htpIo=0;
                 htpNpu=htpWait=htpRpc=htpVtcm=htpP95=-1.f;
-            }
-            if(reset){
                 captionBox={};
                 overlayMaskBuilder.reset();
                 if(sourceChanged||captionsNow!=lastCaptionMode){
@@ -2990,6 +2908,7 @@ void main(){
             lastStream=stream;lastEpoch=epoch;lastMode=mode;lastStrength=strength;
             lastBaseline=baseline;lastSpaceDepth=spaceDepth;lastConvBias=convBias;lastWidth=W;lastInterpolation=interpolation;
             lastVideoSbs=stereoModeNow;lastLdiMode=ldiModeNow;lastLiveStream=isLiveNow;
+            lastParallax=parallaxNow;lastPreset=presetNow;
             const bool coverFit=app.coverFit.load();
             const int edgeMode=app.edgeMode.load();
             const float fadeStrength=app.fadeStrength.load();
@@ -3012,7 +2931,7 @@ void main(){
                 double aiMs=0,ncnnMs=0,motionMs=0,dispHostMs=0; bool cut=false;
                 CaptureRenderTarget renderTarget{};
                 const float aspect=app.aspect.load();
-                const float shift=fovSafeShift(strength,baseline,1.f,spaceDepth);
+                const float shift=fovBaseShift(strength,baseline,spaceDepth);
                 const GLuint previousDepth=pending.zip?pending.zip->depth:0;
                 const auto pollStart=Clock::now();
                 if(!pollCapture(aspect,shift,interpolation,lastOutputPts,aiMs,ncnnMs,motionMs,dispHostMs,cut,renderTarget)){
@@ -3035,7 +2954,7 @@ void main(){
                     previousIndex>=0&&lastOutputPts>=0&&videoPts>lastOutputPts&&
                     (!pending.drain||app.playing.load());
                 const bool boundary=pending.sceneBoundary;
-                const auto pan=pending.pan;
+                const auto pan=pending.verified.camera;
                 auto started=pending.started;
                 const auto outputStarted=pending.outputStarted;
 #if PILI_TEST
@@ -3066,10 +2985,9 @@ void main(){
                 using Step=pilivr::MotionStep;
                 const bool rightDepth=renderTarget.sceneScale>0.f;
                 const bool leftIntact=previousDepth&&(!rightDepth||previousDepth!=pzip.depth);
-                // Depth normalization can reset independently on a pan. Only
-                // the RGB pair with verified motion and intact maps can blend.
-                const bool panPair=pan && leftIntact && prevScale>0.f && rightDepth;
-                const auto step=pilivr::motionStep(temporal,cut&&!panPair,boundary,inspect!=0,prevScale>0.f,
+                // Normalization already discounted verified motion. Never
+                // override a remaining hard cut with an intervening blend.
+                const auto step=pilivr::motionStep(temporal,cut,boundary,inspect!=0,prevScale>0.f,
                     rightDepth,havePriorFlow&&stereoGuide&&leftIntact);
                 const bool predict=step==Step::Predict;
                 const bool recover=step==Step::FadeIn;
@@ -3093,15 +3011,14 @@ void main(){
 #endif
                     const GLuint* flow=predict?priorFlow:motionMap;
                     const bool leftOnly=predict||step==Step::FadeOut;
-                    float scale=leftOnly?prevScale:renderTarget.sceneScale;
-                    if(recover)scale*=sample.phase;
-                    if(step==Step::FadeOut)scale*=1.f-sample.phase;
+                    const auto [conv,scale]=pilivr::sampleStereo(step,sample.phase,
+                        {prevConv,prevScale},{renderTarget.convState,renderTarget.sceneScale});
                     const GLuint leftMap=leftOnly?previousDepth:recover?pzip.depth:pzip.priorDepthTex;
                     const GLuint left=outputIndex>=0?motionLeft:rgb[previousIndex];
                     drawMid(frame,left,predict?left:renderTarget.rgbTex,
                         leftMap,leftOnly?leftMap:pzip.depth,
                         flow[0],flow[1],W,aspect,strength,baseline,inspect,spaceDepth,
-                        leftOnly?prevConv:pzip.convState,scale,coverFit,edgeMode,fadeStrength,predict,sample.phase,pan);
+                        conv,scale,coverFit,edgeMode,fadeStrength,predict,sample.phase,pan);
 #if PILI_TEST
                     diag.end();
 #endif
@@ -3140,15 +3057,9 @@ void main(){
                     slotMs=millis(slotStart);
                     // Schedule diagnostics before the next capture.
                     if(gpuSurface&&millis(stats)>3000){
-                        const float effShift=shift*renderTarget.sceneScale;
-                        float scrW=5.2f, scrD=3.1f;
-                        {
-                            std::lock_guard lock(app.uiMutex);
-                            if(app.screen.width>0) scrW=app.screen.width*0.1f;
-                            if(app.screen.distance>0) scrD=app.screen.distance*0.1f;
-                        }
-                        const float conv=computeSafeConv(pzip.convState,effShift,scrW,scrD);
-                        diag.schedule(disparityGpu.bOutLast,pzip.w,pzip.h,effShift,conv);
+                        const auto p=projection(strength,baseline,spaceDepth,renderTarget.sceneScale,
+                                                renderTarget.convState,app.headParallax.load() && !inspect);
+                        diag.schedule(disparityGpu.bOutLast,pzip.w,pzip.h,p.shift,p.conv);
                     }
 #endif
                     auto& frame=app.frames[slot];
@@ -3156,7 +3067,7 @@ void main(){
                     diag.begin("stereo",pzip.w);
 #endif
                     const bool flat=renderTarget.sceneScale<=0.f;
-                    draw2d(frame,renderTarget.rgbTex,flat?0:pzip.depth,W,aspect,flat?0:strength,baseline,flat?0:inspect,spaceDepth,stereoModeNow,
+                    draw2d(frame,renderTarget.rgbTex,flat?0:pzip.depth,W,aspect,strength,baseline,flat?0:inspect,spaceDepth,stereoModeNow,
                            renderTarget.convState,renderTarget.sceneScale,&pzip,coverFit,edgeMode,fadeStrength,&renderTarget.capBox);
 #if PILI_TEST
                     diag.end();
@@ -3191,7 +3102,7 @@ void main(){
                     app.outputPeriodNs=ecoPeriod?ecoPeriod:interpolation?std::max<int64_t>(1,sourcePeriod/2):sourcePeriod;
                 }
                 previousIndex=pi;previousPts=ppts;havePrevious=true;
-                if(inspectionChanged||reset)
+                if(reset)
                     LOGI("DEPTH rendered=%d view=%d source=%dx%d",strength!=0||inspect,inspect,pzip.w,pzip.h);
                 flushFps(interpolation);
                 if(millis(stats)>2500 && !ldiStatsQueued && ldiModeNow!=0 && pzip.ldiReady){
@@ -3222,7 +3133,7 @@ void main(){
                     LOGI("VIDEO stream=%d mode=%d level=%d frames=%d inferred=%d skipped=%d fps=%.2f avg=%.2f max=%.2f infer=%.2f ncnn=%.2f mot=%.2f dispHostMs=%.2f pts=%lld inputPts=%lld leadUs=%d eye=%dx%d pbo=async misses=%d scale=%.2f waits=%d prefetched=0 trackFps=%.3f signalFps=%.2f graphMs=%.2f asyncDepth=1 acceptedDepthFps=%.2f exact=%d submitted=%d replaced=%d dropped=%d failed=%d reused=%d expired=%d flat=%d warped=%d maxAgeMs=%.1f dm=%d/%d/%llu/%llu/%d/%d/%d%s",
                         stream,mode,strength,frames,depthStats.received,skips,rate*frames,work/std::max(1,frames),maxMs,
                         inferTotal/captures,ncnnTotal/std::max(1,depthStats.received),motionTotal/captures,dispTotal/captures,
-                        (long long)videoPts,(long long)ppts,app.motionLeadUs.load(),W,videoHeight(W),pboMiss,pzip.sceneScale,pboWaits,app.trackFps.load(),signalFps,graphMs,
+                        (long long)videoPts,(long long)ppts,app.motionLeadUs.load(),W,videoHeight(W),pboMiss,pzip.framing.scale,pboWaits,app.trackFps.load(),signalFps,graphMs,
                         rate*depthStats.received,depthStats.exact,depthStats.submitted,depthStats.replaced,depthStats.dropped,depthStats.failed,depthStats.reused,
                         depthStats.expired,depthStats.flat,depthStats.warped,depthStats.maxAgeMs,
                         danmakuTexture!=nullptr?1:0,app.danmakuEnabled.load()?1:0,(unsigned long long)app.danmakuSerial.load(),(unsigned long long)lastDanmaku,hasDanmaku?1:0,inspect,lastDanmakuRc,ldiLog);
@@ -3242,8 +3153,7 @@ void main(){
                 computeLdiColorSize(rgbW,rgbH,fzip.w,fzip.h,fCW,fCH);
                 fzip.ensureLdiTextures(fCW,fCH);
                 const float fAspect=app.aspect.load();
-                const float fShift=fovSafeShift(strength,baseline,1.f,spaceDepth);
-                const DisparityPreset fPreset=DisparityPreset::fromInt(app.contentPreset.load());
+                const float fShift=fovBaseShift(strength,baseline,spaceDepth);
                 while(vodRing.pendingCount()>0 && !app.quit &&
                       app.signaled.load()==got && app.revision.load()==serial){
                     const auto dec=vodRing.flushNext();
@@ -3260,7 +3170,7 @@ void main(){
                         la.revFlowTex[j]=fs.hasFlow ? fs.revFlowTex : 0;
                         la.overlayMaskTex[j]=fs.hasOverlayMask ? fs.overlayMaskTex : 0;
                     }
-                    const float rShift=fShift*rs.sceneScale;
+                    const float rShift=sceneShift(fShift,rs.sceneScale,app.headParallax.load() && !inspect);
                     const bool rGpuTemp=rShift>0.f && disparityGpu.hasImgStore && vodTempParams[dec.renderSlot].enabled;
                     if(!rGpuTemp || rs.sceneCut) disparityGpu.resetTemporal();
                     const bool rsFlowOk=rs.hasFlow && !rs.sceneCut;
@@ -3269,7 +3179,7 @@ void main(){
                         rs.smoothDepth.data(),rs.smallTex,fzip.depth,rs.w,rs.h,rShift,fAspect,
                         rGpuTemp ? &vodTempParams[dec.renderSlot] : nullptr,
                         rsFlowOk ? rs.fwdFlowTex : 0, rsFlowOk ? rs.revFlowTex : 0,
-                        true,fPreset,true,rs.hasOverlayMask ? rs.overlayMaskTex : 0,
+                        true,vodPresets[dec.renderSlot],true,rs.hasOverlayMask ? rs.overlayMaskTex : 0,
                         fzip.ldiBgTex,fzip.ldiFgTex,&la,
                         rs.halfRgbTex ? rs.halfRgbTex : rs.rgbTex, fzip.ldiColorW, fzip.ldiColorH,
                         rs.hasAnchorFlow?rs.anchorFwd:0, rs.hasAnchorFlow?rs.anchorRev:0);
@@ -3283,7 +3193,7 @@ void main(){
                     if(fSlot<0) break;
                     auto& frame=app.frames[fSlot];
                     const CaptionBox slotCap{rs.capL,rs.capT,rs.capR,rs.capB};
-                    draw2d(frame,rs.rgbTex,flatSlot?0:fzip.depth,W,fAspect,flatSlot?0:strength,baseline,flatSlot?0:inspect,spaceDepth,
+                    draw2d(frame,rs.rgbTex,flatSlot?0:fzip.depth,W,fAspect,strength,baseline,flatSlot?0:inspect,spaceDepth,
                            stereoModeNow,rs.convState,rs.sceneScale,&fzip,coverFit,edgeMode,fadeStrength,&slotCap);
                     if(!publish(frame,fSlot,stream,mode,strength,rs.ptsNs,count,Clock::now(),epoch)) break;
                     frames++; fpsOutCnt++;

@@ -239,6 +239,7 @@ JNI_FN(movie)(JNIEnv* env,jobject self,jint stream,jfloat aspect,jint presentati
             app->orderedSurface=false;
             app->normalRate=true;
             app->motionLeadUs=0;
+            app->motionDelayMs=0;
             app->sourceWidth=1920;
             app->sourceHeight=1080;
         }
@@ -275,7 +276,7 @@ JNI_FN(stereoVideo)(JNIEnv* env,jobject self,jboolean enabled){
         LOGI("VIDEO_SBS enabled=%d",enabled?1:0);
     }
 }
-JNI_FN(panel)(JNIEnv* env,jobject self,jobject bitmap,jint kind,jintArray targets,jfloat previewShift,jfloat previewConv) {
+JNI_FN(panel)(JNIEnv* env,jobject self,jobject bitmap,jint kind,jintArray targets,jint previewLevel,jint previewBaseline,jint previewBias) {
     auto app=get(env,self);if(!app)return;
     if(!bitmap||kind==HIDDEN){
         std::lock_guard lock(app->uiMutex);
@@ -340,8 +341,16 @@ JNI_FN(panel)(JNIEnv* env,jobject self,jobject bitmap,jint kind,jintArray target
     app->uiWidth=int(info.width);
     app->targets=std::move(nextTargets);
     app->lenses=std::move(nextLenses);
-    app->previewShift=previewShift;
-    app->previewConv=std::isfinite(previewConv)?previewConv:0.f;
+    if(kind==CALIBRATION){
+        // Reference shot at unit scale. Express each ring's signed per-eye
+        // displacement on the angular scale of the calibration panel.
+        const float w=.1f*app->screen.width,d=.1f*app->screen.distance;
+        const auto ref=stereoProjection(previewLevel,previewBaseline,app->spaceDepth.load(),1.f,
+                                        .16f,previewBias,w,d,app->headParallax.load());
+        const float px=(w/d)*(PANEL_DISTANCE/PANEL_WIDTH)*PW;
+        app->previewNear=px*ref.leftOffset(1.f);
+        app->previewFar=px*ref.leftOffset(.5f);
+    }
     app->panel=kind;
     if(kind==BROWSE||kind==BROWSE_HOME||kind==LIST){
         app->menuActive=true;app->playlistVisible=false;app->settingsVisible=false;app->dockVisible=false;
@@ -405,7 +414,10 @@ JNI_FN(streamLive)(JNIEnv* env,jobject self,jboolean isLive){
     }
 }
 extern "C" JNIEXPORT jint JNICALL Java_dev_pilivr_zipplayer_MainActivity_lookaheadDelayMs(JNIEnv* env,jobject self){
-    if(auto app=get(env,self)) return jint(app->ldiLookaheadDelayMs.load());
+    if(auto app=get(env,self)){
+        if(app->isLiveStream)return 0;
+        return jint(std::max(app->motionDelayMs.load(),app->ldiLookaheadDelayMs.load()));
+    }
     return 0;
 }
 JNI_FN(theaterLayout)(JNIEnv* env,jobject self,jboolean dualPane,jboolean playlistOpen,jboolean settingsOpen,jboolean dockOpen,jboolean coverFit){

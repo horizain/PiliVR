@@ -69,7 +69,7 @@ public final class MainActivity extends Activity {
     private native void theaterLayout(boolean dualPane,boolean playlistOpen,boolean settingsOpen,boolean dockOpen,boolean coverFit);
     private native void playlistPanel(Bitmap bitmap,int[] targets);
     private native void settingsPanel(Bitmap bitmap,int[] targets);
-    private native void panel(Bitmap b,int kind,int[] targets,float previewShift,float previewConv);
+    private native void panel(Bitmap b,int kind,int[] targets,int previewLevel,int previewBaseline,int previewBias);
     private native void proof(String directory);
     private native void testAim(int x,int y,int click);
     final Handler ui=new Handler(Looper.getMainLooper());
@@ -133,7 +133,7 @@ public final class MainActivity extends Activity {
                     video.stats();statsAt=now+(Flags.TEST?1000:3000);
                 }
                 if(video!=null&&video.started&&booted&&!dead){
-                    int curDelay=(ldiMode!=0&&!video.isLive)?Math.max(0,Math.min(150,lookaheadDelayMs())):0;
+                    int curDelay=extraVideoDelayMs();
                     if(curDelay!=lastLookaheadDelayMs) syncAudioSync();
                 }
                 if(!menu&&!hidden)repaint();
@@ -505,10 +505,14 @@ public final class MainActivity extends Activity {
     }
     void onVideoPosition(long ms){danmakuOverlay.onPosition(ms);}
     void onVideoSeek(long ms){danmakuOverlay.onSeek(ms);}
+    private int extraVideoDelayMs(){
+        if(!booted||dead||video.isLive||!video.isActive3d()||(!interpolationEnabled&&ldiMode==0))return 0;
+        return Math.max(0,Math.min(150,lookaheadDelayMs()));
+    }
     private void syncAudioSync(){
         if(video==null||browser==null)return;
-        boolean active3d=strength>0&&video.resolvedStereoMode()==0&&video.stereoOverride!=Playback.STEREO_2D;
-        int extraDelayMs=(active3d&&booted&&!dead&&ldiMode!=0&&!video.isLive)?Math.max(0,Math.min(150,lookaheadDelayMs())):0;
+        boolean active3d=video.isActive3d();
+        int extraDelayMs=extraVideoDelayMs();
         lastLookaheadDelayMs=extraDelayMs;
         video.setAudioSync(active3d,65,browser.audioOffsetMs(),extraDelayMs);
         if(danmakuOverlay!=null)danmakuOverlay.setDisplayDelayMs(extraDelayMs);
@@ -548,7 +552,7 @@ public final class MainActivity extends Activity {
     private void hidePlayback(){
         quickSettings=false;playFocus=0;
         if(!ready || video==null || !video.started || !failure.isEmpty() || ended || seekPreview>=0)return;
-        hidden=true;until=0;panel(null,0,null,0,0f);
+        hidden=true;until=0;panel(null,0,null,0,0,0);
         Log.i(TAG,"HUD hidden paused="+paused);
     }
     private void setInspection(int next){
@@ -934,17 +938,6 @@ public final class MainActivity extends Activity {
         int ch=Math.max(64,Math.min(2160,h));
         try{ texture.setDefaultBufferSize(cw,ch); }catch(Exception ignored){}
     }
-    float comfortDisparityDeg(int virtTenths,int convSteps){
-        float screenWidthM=display.width/10f,viewDistM=Math.max(0.5f,display.distance/10f);
-        float[] ranges={0f,.014f,.021f,.027f};
-        float shift=ranges[Math.max(0,Math.min(3,strength))]*(baseline(virtTenths)/10000f)*
-            (Math.max(75,Math.min(135,spaceDepth))/100f);
-        float refRatio=5.2f/3.1f; float curRatio=screenWidthM/viewDistM;
-        if(curRatio>refRatio) shift*=Math.max(0.55f,refRatio/curRatio);
-        float convFraction=Math.max(0.01f,0.10f+convSteps*0.006f);
-        double separationM=2.0*shift*convFraction*screenWidthM;
-        return (float)Math.toDegrees(2.0*Math.atan(separationM/(2.0*viewDistM)));
-    }
     private void chooseInterpolation(int value){
         if(value!=0&&!interpolationAvailable){message("当前设备不支持插帧");return;}
         interpolationEnabled=value!=0;
@@ -1311,22 +1304,18 @@ public final class MainActivity extends Activity {
                 settingsPanel(hud.drawSideSettings(this),hud.sideSettingsTargets());
             }
             if(snap.getMode()==AppMode.FOCUS||!snap.getDockVisible()){
-                if(!hidden)panel(null,0,null,0,0f);
+                if(!hidden)panel(null,0,null,0,0,0);
                 hidden=true;return;
             }
         }else{
             syncTheaterNative();
             if(!menu&&!quickSettings&&ready&&video.started&&video.buffering>=100&&(focused||muted)&&failure.isEmpty()&&!ended&&seekPreview<0&&SystemClock.uptimeMillis()>until){
-                if(!hidden)panel(null,0,null,0,0f);
+                if(!hidden)panel(null,0,null,0,0,0);
                 hidden=true;return;
             }
         }
-        // Same near/far displacement as a film at the current strength, projected onto the guide.
         int level=strength==0?savedStrength:strength;
-        float shift=(display.width/(float)display.distance)*(2.95f/3.72f)*1536*.5f*
-            (level==3?.044f:level==2?.035f:.022f)*baseline(calibration?draftTenths:virtualTenths)/10000f;
-        float previewConv=calibration?(draftConvSteps*0.006f*1536f*0.5f):0f;
-        panel(hud.draw(this),panelKind(),hud.targets(),shift,previewConv);
+        panel(hud.draw(this),panelKind(),hud.targets(),level,baseline(draftTenths),draftConvSteps*6);
         hidden=false;
     }
     private void choose(){
@@ -1419,7 +1408,7 @@ public final class MainActivity extends Activity {
             case IPD:startCalibration();return;
             case IPD_PRESET:
                 applyIpdPreset(value,true);
-                message(value==0?"已应用护眼柔和预设":value==2?"已应用影院立体预设":"已跟随系统瞳距");
+                message(value==0?"已应用柔和立体预设":value==2?"已应用影院立体预设":"已跟随系统瞳距");
                 repaint();return;
             case CONV_BIAS:
                 convBiasSteps=Math.max(-3,Math.min(3,value));

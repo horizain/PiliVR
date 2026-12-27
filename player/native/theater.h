@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include "controls.h"
 #include "refresh.h"
+#include "disparity.h"
 
 #include "pointing.h"
 #include "glass.h"
@@ -22,8 +23,8 @@ struct Theater {
     bool requireProjection=false;
     uint32_t maxLayerCount=16;
     int panelKind=HIDDEN,lastEyes=0;
-    float previewShift=0;
-    float previewConv = 0;
+    float previewNear=0;
+    float previewFar = 0;
     Pointing pointing;
     Glass glass;
     std::vector<Target> targets,playlistTargets,settingsTargets;
@@ -343,13 +344,13 @@ void main(){
                 c=mix(c,vec4(tint,1.),1.-smoothstep(2.5,3.5,halfLine));
             }
             if(s.x<0.){
-                vec2 nearCenter=vec2(-178.-guide.y*0.85-guide.z,0.);
+                vec2 nearCenter=vec2(-178.+guide.y,0.);
                 float dist=length(s-nearCenter);
                 float ring=1.-smoothstep(1.2,2.2,abs(dist-22.));
                 float dotMask=1.-smoothstep(4.,5.,dist);
                 c=mix(c,vec4(.35,.95,.85,1.),max(ring,dotMask));
             }else if(s.x>0.){
-                vec2 farCenter=vec2(178.+guide.y*0.85-guide.z,0.);
+                vec2 farCenter=vec2(178.+guide.z,0.);
                 float dist=length(s-farCenter);
                 float ring=1.-smoothstep(1.2,2.2,abs(dist-22.));
                 float dotMask=1.-smoothstep(4.,5.,dist);
@@ -524,8 +525,8 @@ void main(){
             panelKind=app.panel;
             latchedMenuActive=app.menuActive.load();
             show=panelKind!=HIDDEN;menu=panelKind>=LIST&&panelKind!=TOOLS;
-            previewShift=app.previewShift;
-            previewConv=app.previewConv;
+            previewNear=app.previewNear;
+            previewFar=app.previewFar;
             playlistVisible=app.playlistVisible;
             settingsVisible=app.settingsVisible;
             dockVisible=app.dockVisible;
@@ -684,7 +685,7 @@ void main(){
             glUniform4fv(sceneLenses,glass.active,glass.rects.data());
             glUniform2f(sceneLightPoint,glass.x,glass.y);
         }
-        glUniform3f(sceneGuide,i?1.f:-1.f,(i?1.f:-1.f)*previewShift,(i?1.f:-1.f)*previewConv);
+        glUniform3f(sceneGuide,i?1.f:-1.f,(i?-1.f:1.f)*previewNear,(i?-1.f:1.f)*previewFar);
         glDrawArrays(GL_TRIANGLES,0,3);
 #if PILI_TEST
         proof(sw,sample,"ui",i);
@@ -806,11 +807,8 @@ void main(){
         if(parallaxOn){
             const XrVector3f headPos=mul(add(views[0].pose.position,views[1].pose.position),0.5f);
             const XrVector3f rel=rotate(inverse(origin.orientation),add(headPos,mul(origin.position,-1)));
-            constexpr float kBaseShifts[]={0.f,.014f,.021f,.027f};
-            const float baseRatio=5.2f/3.1f,curRatio=pointing.film.width/pointing.film.distance;
-            const float fovScale=curRatio>baseRatio?std::clamp(baseRatio/curRatio,0.55f,1.0f):1.0f;
-            const float baseOff=kBaseShifts[std::clamp(app.strength.load(),0,3)]*
-                (std::clamp(app.baseline.load(),8000,12500)*0.0001f)*(std::clamp(app.spaceDepth.load(),75,135)*0.01f)*fovScale;
+            const float base=baseStereoShift(app.strength.load(),app.baseline.load(),app.spaceDepth.load());
+            const float baseOff=sceneShift(computeFovSafeShift(base,pointing.film.width,pointing.film.distance),1.f,true);
             parallaxState=updateHeadParallax(rel.x,rel.y,pointing.film.distance,baseOff,dtSec,true,parallaxState);
         }else{
             parallaxState={0.f,0.f};

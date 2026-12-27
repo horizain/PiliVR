@@ -223,21 +223,51 @@ layout(std430,binding=0) readonly buffer InputDepth { float src[]; };
 layout(std430,binding=1) writeonly buffer AlignedDepth { float dst[]; };
 layout(binding=0) uniform highp sampler2D fwd;
 layout(binding=1) uniform highp sampler2D rev;
+layout(binding=2) uniform highp sampler2D currentRgb;
+layout(binding=3) uniform highp sampler2D overlay;
 layout(location=0) uniform ivec2 dims;
+layout(location=1) uniform int guideMode;
+const vec2 px=1./vec2(960.,536.);
+bool inside(vec2 q){return all(lessThan(abs(q-.5),vec2(.5)));}
+
+// At a retreating silhouette the backward lookup lands on the old
+// foreground. Verify its new position, then step behind the moving edge
+// to a background track visible in both frames. Only transfer depth.
+float revealedDepth(vec2 uv,vec2 q,vec2 f,vec2 r,float separation,float original){
+    if(guideMode==0 || !(separation>4. && separation<48.))return original;
+    vec2 moved=q+f*px;
+    vec2 support=uv-(f+r)*(1.+6./separation)*px;
+    if(!inside(moved)||!inside(support))return original;
+    vec2 back=textureLod(rev,support,0.).rg;
+    vec2 prev=support+back*px;
+    if(!inside(prev)||!(length(back-r)<2.))return original;
+    if(!(length(textureLod(fwd,prev,0.).rg+back)<2. &&
+         length(textureLod(rev,moved,0.).rg+f)<2.5))return original;
+    ivec2 s=min(ivec2(prev*vec2(dims)),dims-1);
+    float farD=src[s.y*dims.x+s.x];
+    if(!(original-farD>.075))return original;
+    if(guideMode==2 && max(textureLod(overlay,uv,0.).r,textureLod(overlay,support,0.).r)>=.5)
+        return original;
+    vec3 here=textureLod(currentRgb,uv,0.).rgb;
+    vec3 bg=here-textureLod(currentRgb,support,0.).rgb;
+    vec3 fg=here-textureLod(currentRgb,moved,0.).rgb;
+    float confidence=(1.-smoothstep(.002,.016,dot(bg,bg)))*smoothstep(.018,.075,dot(fg,fg));
+    return mix(original,farD,confidence);
+}
 void main(){
     ivec2 p=ivec2(gl_GlobalInvocationID.xy);
     if(any(greaterThanEqual(p,dims))) return;
     int i=p.y*dims.x+p.x;
     vec2 uv=(vec2(p)+0.5)/vec2(dims);
     vec2 r=textureLod(rev,uv,0.0).rg;
-    vec2 q=uv+r/vec2(960.,536.);
+    vec2 q=uv+r*px;
     if(!(dot(r,r)<=16384.) || any(lessThan(q,vec2(0))) || any(greaterThan(q,vec2(1)))){
         dst[i]=src[i]; return;
     }
     vec2 f=textureLod(fwd,q,0.0).rg;
     float err=length(f+r);
     float limit=2.5+0.16*length(r);
-    if(!(err<limit)){dst[i]=src[i];return;}
+    if(!(err<limit)){dst[i]=revealedDepth(uv,q,f,r,err,src[i]);return;}
     vec2 t=clamp(q*vec2(dims)-0.5,vec2(0),vec2(dims-1));
     ivec2 a=ivec2(t),b=min(a+1,dims-1);
     vec2 m=fract(t);
@@ -2635,12 +2665,15 @@ void main(){
 
     // bABTmp is scratch until the box-mean pass, after despike consumed
     // this buffer. No readback or CPU fence is needed for anchor motion.
-    GLuint alignDepth(GLuint raw,int w,int h,GLuint fwd,GLuint rev){
+    GLuint alignDepth(GLuint raw,int w,int h,GLuint fwd,GLuint rev,GLuint guide=0,GLuint mask=0){
         if(!pAlignDepth || !fwd || !rev) return raw;
         glUseProgram(pAlignDepth);
         glUniform2i(0,w,h);
+        glUniform1i(1,guide?(mask?2:1):0);
         glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D,fwd);
         glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D,rev);
+        if(guide){glActiveTexture(GL_TEXTURE2);glBindTexture(GL_TEXTURE_2D,guide);}
+        if(mask){glActiveTexture(GL_TEXTURE3);glBindTexture(GL_TEXTURE_2D,mask);}
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,raw);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bABTmp);
         glDispatchCompute((w+7)/8,(h+7)/8,1);
@@ -2691,7 +2724,7 @@ void main(){
         const GLsizeiptr rawBytes = GLsizeiptr(size_t(w)*size_t(h)*sizeof(float));
         glBindBuffer(GL_SHADER_STORAGE_BUFFER,bRaw);
         glBufferData(GL_SHADER_STORAGE_BUFFER,rawBytes,rawDepth,GL_STREAM_DRAW);
-        bRaw=alignDepth(bRaw,w,h,anchorFwd,anchorRev);
+        bRaw=alignDepth(bRaw,w,h,anchorFwd,anchorRev,guideTex,overlayMaskTex);
 
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D,guideTex);
@@ -2736,7 +2769,7 @@ void main(){
 #endif
             glUniform4f(lTemp.uAffine, temporal->affineScale, temporal->affineShift, temporal->expShift, temporal->panScale);
             glUniform4f(lTemp.uPhoto, c.lumaStaticTol, invLumaRange, c.chromaWeight, invDarkRef);
-            glUniform4f(lTemp.uStiff, c.baseKeep, c.flatKeep, c.deadband, c.flatDeadband);
+            glUniform4f(lTemp.uStiff,c.baseKeep,c.flatKeep,c.deadband,c.flatDeadband);
             glUniform4f(lTemp.uDisocc, c.disoccDepthDrop, c.disoccEdgeGrad, c.disoccKeepScale, invFlatRef);
             glUniform4f(lTemp.uPersist, c.persistGain, c.persistDecay, c.persistRelease, c.staticMaxStep);
             glUniform1f(lTemp.uPersistMinMag, c.persistMinMag);
@@ -2807,7 +2840,7 @@ void main(){
         const float dx=std::min(Disparity::kLipDx,Disparity::kLipDxShift*shift)/(shift*w);
         const float dy=std::min(Disparity::kLipDy,Disparity::kLipDyShift*shift)/(shift*h*aspect);
         const float halfLimit=std::min(.5f,.045f/std::max(shift,1.e-6f));
-        const float targetFg=Disparity::computeFgScale(rawDepth,w,h);
+        const float targetFg=Disparity::fgScaleForShift(Disparity::computeFgScale(rawDepth,w,h),shift);
         const bool fgCut=(temporal&&(temporal->reset||temporal->sceneCut));
         fgScaleState=Disparity::smoothFgScale(targetFg,fgScaleState,fgScaleHasHistory,fgCut);
         fgScaleHasHistory=true;
@@ -2817,8 +2850,8 @@ void main(){
         bindProg(pBox7Relief,lBox7Relief);
         glUniform1f(lBox7Relief.uExtra1,halfLimit);
         glUniform1f(lBox7Relief.uExtra2,effFgScale);
-        glUniform1f(lBox7Relief.uExtra3,preset.reliefGain);
-        glUniform1f(lBox7Relief.uExtra4,preset.sCurveGain);
+        glUniform1f(lBox7Relief.uExtra3,Disparity::reliefGainForFg(preset.reliefGain,effFgScale));
+        glUniform1f(lBox7Relief.uExtra4,Disparity::sCurveGainForFg(preset.sCurveGain,effFgScale));
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bClean);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bV);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,2,bOut);
@@ -3189,7 +3222,7 @@ void main(){
     bool computePreDepth(const float* rawDepth, GLuint guideTex, GLuint outPreDepthTex,
                          int w, int h, float shift, float aspect,
                          DisparityPreset preset = DisparityPreset::standard(),
-                         GLuint anchorFwd=0, GLuint anchorRev=0){
+                         GLuint anchorFwd=0, GLuint anchorRev=0, GLuint overlayMaskTex=0){
         if(!init()||!pStorePreDepth||!rawDepth||!guideTex||!outPreDepthTex||w<=0||h<=0||!std::isfinite(shift)||shift<=0.f) return false;
         if(!std::isfinite(aspect)||aspect<=0.f) aspect=float(w)/float(std::max(1,h));
         while(glGetError()!=GL_NO_ERROR){}
@@ -3201,7 +3234,7 @@ void main(){
         rawSlot=(rawSlot+1)%kRawSlots;
         glBindBuffer(GL_SHADER_STORAGE_BUFFER,bRaw);
         glBufferData(GL_SHADER_STORAGE_BUFFER,GLsizeiptr(size_t(w)*size_t(h)*sizeof(float)),rawDepth,GL_STREAM_DRAW);
-        bRaw=alignDepth(bRaw,w,h,anchorFwd,anchorRev);
+        bRaw=alignDepth(bRaw,w,h,anchorFwd,anchorRev,guideTex,overlayMaskTex);
 
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D,guideTex);
@@ -3261,13 +3294,13 @@ void main(){
 
         // 7. 15x15 box + relief + S-curve + remap -> bBoxTmp (remB); surf scratch goes to bV/bAB, never bOutRing.
         const float halfLimit=std::min(.5f,.045f/std::max(shift,1.e-6f));
-        const float targetFg=Disparity::computeFgScale(rawDepth,w,h);
+        const float targetFg=Disparity::fgScaleForShift(Disparity::computeFgScale(rawDepth,w,h),shift);
         const float effFgScale=std::clamp(Disparity::smoothFgScale(targetFg,1.f,false,true)*preset.depthScale,0.35f,1.0f);
         bindProg(pBox7Relief,lBox7Relief);
         glUniform1f(lBox7Relief.uExtra1,halfLimit);
         glUniform1f(lBox7Relief.uExtra2,effFgScale);
-        glUniform1f(lBox7Relief.uExtra3,preset.reliefGain);
-        glUniform1f(lBox7Relief.uExtra4,preset.sCurveGain);
+        glUniform1f(lBox7Relief.uExtra3,Disparity::reliefGainForFg(preset.reliefGain,effFgScale));
+        glUniform1f(lBox7Relief.uExtra4,Disparity::sCurveGainForFg(preset.sCurveGain,effFgScale));
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bClean);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bV);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,2,bAB);

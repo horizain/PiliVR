@@ -258,7 +258,7 @@ public:
     // globalMotion/panScale, and 2-iter Huber-IRLS affine alignment for `DisparityGpu`.
     TemporalFrameParams estimateParamsRGBA(const float* rawDepth, const uint8_t* rgba, bool externalCut = false,
                                            int activeX0 = 0, int activeY0 = 0, int activeX1 = 0, int activeY1 = 0,
-                                           const uint8_t* overlayMask = nullptr) {
+                                           const uint8_t* overlayMask = nullptr, bool verifiedMotion = false) {
         TemporalFrameParams out;
         out.enabled = true;
         out.cfg = cfg_;
@@ -365,7 +365,9 @@ public:
         const bool lumCut = (centeredMean > cfg_.cutMeanAbsLuma) && (centeredFrac > cfg_.cutChangedFrac);
         const bool hardLumaCut = (prevMeanY > 0.14f && curMeanY < 0.035f) ||
                                  (curMeanY - prevMeanY > 0.45f && curMeanY > 0.85f);
-        const bool sceneCut = externalCut || lumCut || hardLumaCut;
+        // A bidirectional flow candidate confirmed against both RGB frames
+        // can fail an unregistered luma comparison during a camera move.
+        const bool sceneCut = externalCut || (!verifiedMotion && lumCut) || hardLumaCut;
         out.sceneCut = sceneCut;
         out.reset = sceneCut;
 
@@ -392,7 +394,7 @@ public:
 
         // 2-iteration Huber-IRLS affine alignment on static subsampled active points.
         float a = 1.f, b = 0.f;
-        if (cfg_.enableAffineAlign && idx >= 32) {
+        if (!verifiedMotion && cfg_.enableAffineAlign && idx >= 32) {
             float curA = 1.f, curB = 0.f;
             int lastInliers = 0, staticSamples = 0;
             for (int iter = 0; iter < 2; ++iter) {

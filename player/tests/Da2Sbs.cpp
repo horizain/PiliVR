@@ -4,6 +4,7 @@
 #include <stdexcept>
 #include <string>
 #include "qnn_rgb.h"
+#include "depth_normalization.h"
 static void require(bool ok,const char* what){if(!ok)throw std::runtime_error(what);}
 #include "generated.h"
 #include "caption_gl.h"
@@ -40,6 +41,11 @@ extern "C" int reduceRgb(const uint8_t* frame,uint8_t* dst,int w,int h) try {
     pilivr_qnn::packRgb(rgba.data(),dst,w*h,pilivr_qnn::RgbLayout::NHWC);
     return 0;
 } catch(const std::exception& e){LOGE("%s",e.what());return -1;}
+
+struct OfflineZip : pilivr::DepthNormalization {
+    using DepthNormalization::DepthNormalization;
+    GLuint small=0,depth=0;
+};
 
 struct Replay {
     OfflineZip zip;
@@ -111,7 +117,7 @@ extern "C" int enableContour(int mode,float* capture) try {
 // Exercise the actual player normalization with and without keeping the dense
 // motion history. The grid is continuous across rows (518 % 16 != 0).
 extern "C" int checkLumaHistory(int w,int h) try {
-    OfflineZip compact(w,h),full(w,h);
+    OfflineZip compact(w,h),full(w,h),alternating(w,h);
     std::vector<float> raw(w*h);
     for(int frame=0;frame<12;++frame){
         const int barX=(frame%3)*12,barY=(frame%4)*10;
@@ -123,16 +129,19 @@ extern "C" int checkLumaHistory(int w,int h) try {
                 compact.rgba[4*i+c]=bar?0:32+(x+y+3*c+frame)%90+(frame>=5?100:0);
         }
         if(frame==7)raw[0]=NAN; // invalid prediction hidden under the bars
-        full.rgba=compact.rgba;
-        const bool cut=compact.normalize(raw.data());
+        alternating.rgba=full.rgba=compact.rgba;
+        const bool cut=compact.normalize(raw.data(),false,false,true,false);
         require(cut==full.normalize(raw.data(),false,false,true,true),"scene-cut mismatch");
-        require(full.smooth==compact.smooth&&full.convState==compact.convState&&
-                full.sceneScale==compact.sceneScale,"normalization mismatch");
+        require(cut==alternating.normalize(raw.data(),false,false,true,frame%2!=0) &&
+                alternating.framing.conv==full.framing.conv &&
+                alternating.framing.scale==full.framing.scale,"luma layout transition");
+        require(full.smooth==compact.smooth&&full.framing.conv==compact.framing.conv&&
+                full.framing.scale==compact.framing.scale,"normalization mismatch");
         if(frame==7){
             require(cut&&!compact.history&&!full.history,"invalid depth retained history");
             continue;
         }
-        for(int i=0;i<w*h;i+=16)
+        for(int y=0;y<h;++y)for(int i=pilivr::firstSceneSample(w,y);i<(y+1)*w;i+=16)
             require(compact.lastLuma[i/16]==full.lastLuma[i],"luma sample drift");
     }
     return 0;
@@ -151,16 +160,21 @@ extern "C" int renderFrame(const uint8_t* rgb,const uint8_t* input,const float* 
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D,z.small);
     glTexSubImage2D(GL_TEXTURE_2D,0,0,0,z.w,z.h,GL_RGBA,GL_UNSIGNED_BYTE,z.rgba.data());
-    bool cut=z.normalize(raw);
-    const float shift=effectiveShift(2,10000,z.sceneScale,100);
-    const float conv=computeSafeConv(z.convState,shift,5.2f,3.1f);
+    bool cut=z.normalize(raw,false,false,true,false);
+    const auto optics=stereoProjection(2,10000,100,z.history?z.framing.scale:0.f,z.framing.conv,0,5.2f,3.1f,true);
+    const float shift=optics.shift,conv=optics.conv;
+    const auto preset=DisparityPreset::fromInt(0);
     auto* params=z.lastTempParams.enabled?&z.lastTempParams:nullptr;
     if(!params)r.gpu.resetTemporal();
-    require(r.gpu.run(z.smooth.data(),z.small,z.depth,z.w,z.h,shift,16.f/9,params),"DisparityGpu failed");
-    if(r.contour.mode>=0)
+    if(z.history)
+        require(r.gpu.run(z.smooth.data(),z.small,z.depth,z.w,z.h,shift,16.f/9,params,0,0,false,preset),"DisparityGpu failed");
+    if(!z.history && r.contour.mode>=0){
+        r.contour.valid=false;
+        std::fill_n(r.contour.capture,r.contour.mode?ContourProbe::W*ContourProbe::H:z.n,.5f);
+    }else if(r.contour.mode>=0)
         r.contour.run(r.gpu,r.source.rgb,shift,cut||!params||params->reset);
     r.pass(r.mainProgram,shift,conv,result);
-    const CaptionBox box{bounds[0],bounds[1],bounds[2],bounds[3]};
+    const CaptionBox box=bounds?CaptionBox{bounds[0],bounds[1],bounds[2],bounds[3]}:CaptionBox{};
     if(box)r.layers.protect(r.source.rgb,box,z.w,z.h,shift,r.W,r.H,r.W,r.H);
     if(layer){
         if(!r.soft)r.soft=makeTexture(1920,1080);
@@ -350,7 +364,8 @@ extern "C" void protectText(uint8_t* input,int w,int h,int* box){
 }
 
 // Exercise the actual interpolation shader with deterministic zero flow.
-// A red sample can blend with blue on the same surface, never across a cut in depth.
+// Blend on a single surface. At a disocclusion either endpoint can
+// supply the farther visible layer, independent of time ordering.
 extern "C" int checkMidpoint() try {
     const GLuint shader=program(intermediateSrc);
     GLuint fbo=0, textures[7]{};
@@ -381,8 +396,9 @@ extern "C" int checkMidpoint() try {
             glDrawArrays(GL_TRIANGLES,0,3);
             uint8_t rgba[4]{};
             glReadPixels(16,16,1,1,GL_RGBA,GL_UNSIGNED_BYTE,rgba);
-            require(depth==180 ? (std::abs(rgba[0]-128)<=1 && std::abs(rgba[2]-128)<=1)
-                               : (rgba[0]>=254 && rgba[2]<=1), "Midpoint layer rejection");
+            const int red=depth==180?128:depth>180?255:0;
+            require(std::abs(rgba[0]-red)<=1 && std::abs(rgba[2]-(255-red))<=1,
+                    "Midpoint layer rejection");
         }
     }
     glActiveTexture(GL_TEXTURE0);

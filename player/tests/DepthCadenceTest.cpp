@@ -337,8 +337,8 @@ void testGpuPropagation() {
             return makeTex(120,67,GL_RGBA16F,GL_RGBA,GL_FLOAT,field.data(),GL_LINEAR);
         };
         GLuint af=anchorFlow(shiftPx*960.f/w), ar=anchorFlow(-shiftPx*960.f/w);
-        auto aligned=[&](GLuint f,GLuint r){
-            const GLuint buf=gpu.alignDepth(anchorRaw,w,h,f,r);
+        auto aligned=[&](GLuint f,GLuint r,GLuint guide=0,GLuint mask=0){
+            const GLuint buf=gpu.alignDepth(anchorRaw,w,h,f,r,guide,mask);
             glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
             return readSsbo(buf,prevD.size()*sizeof(float));
         };
@@ -348,6 +348,30 @@ void testGpuPropagation() {
             require(std::abs(moved[(h/2)*w+x]-expected)<1e-4f,"anchor depth did not follow moving bar");
         }
         require(aligned(af,af)==prevD && aligned(0,0)==prevD,"invalid anchor pair must use unwarped depth");
+        // Only the bar moves. Back-projecting the newly visible blue strip
+        // hits the previous orange bar. Its background is visible to the left.
+        auto barFlow=[&](int first,int last,int sign){
+            std::vector<float> field(120*67*4);
+            for(int k=0;k<120*67;++k){
+                float x=(8*(k%120)+4)*w/960.f;
+                if(x>=first && x<last)field[4*k]=sign*shiftPx*960.f/w;
+            }
+            return makeTex(120,67,GL_RGBA16F,GL_RGBA,GL_FLOAT,field.data(),GL_NEAREST);
+        };
+        GLuint bf=barFlow(barPrevL,barPrevR,1),br=barFlow(barCurL,barCurR,-1);
+        const auto recovered=aligned(bf,br,curGuideTex);
+        const auto wrongColor=aligned(bf,br,prevGuideTex);
+        const auto rejected=aligned(bf,bf,curGuideTex);
+        const auto masked=aligned(bf,br,curGuideTex,prevGuideTex);
+        for(int x=barPrevL;x<barCurL;++x){
+            const int i=(h/2)*w+x;
+            require(std::abs(recovered[i]-.35f)<1e-4f,"revealed strip kept old foreground depth");
+            require(wrongColor[i]==prevD[i] && rejected[i]==prevD[i] && masked[i]==prevD[i],
+                    "unverified reveal or overlay borrowed background depth");
+        }
+        require(recovered[(h/2)*w+barCurL+1]==.72f,"reveal overwrote the moving bar");
+        glDeleteTextures(1,&bf);glDeleteTextures(1,&br);
+        std::puts("[PASS] anchor reveal with motion, color and mask rejection");
         const auto preset=DisparityPreset::standard();
         require(gpu.computePreDepth(prevD.data(),curGuideTex,outDepthTex,w,h,shift,aspect,preset,af,ar),
                 "async VOD pre-depth failed");
@@ -729,6 +753,14 @@ void testGpuPresetParity() {
     require(maxAni < 5e-4f, "Anime CPU-vs-GPU maxErr=" + std::to_string(maxAni));
     require(varAni < 0.80f * varStd,
             "Anime GPU output should noticeably reduce interior face-bulge variance vs Standard");
+
+    // The S-curve lifts this band above 0.60. Both paths must measure its
+    // coverage before that curve, otherwise the fallback pops out abruptly.
+    std::fill(raw.begin(),raw.end(),.596f);
+    const auto nearThreshold=runGpu(&stdPreset);
+    const auto* reference=cpuStdExplicit.prepare(raw.data(),w,h,shift,aspect,1.f,rgba.data());
+    const auto center=(h/2)*w+w/2;
+    require(std::abs(nearThreshold[center]-reference[center])<5.e-4f,"foreground threshold mismatch");
 
     glDeleteTextures(1, &guideTex);
     glDeleteTextures(1, &outTex);

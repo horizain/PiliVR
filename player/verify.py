@@ -387,11 +387,12 @@ if __name__=="__main__":
             subprocess.run(["clang++","-std=c++17","-O2","-fno-unroll-loops","-I",XR/"prefab/modules/headers/include",
                             ROOT/"tests/PanelGeometryTest.cpp","-o",binary],check=True,cwd=ROOT)
             subprocess.run([binary,BUILD/"targets-v050.txt"],check=True,cwd=ROOT)
-            for test in ("RefreshRateTest","MotionPacerTest"):
+            for test in ("RefreshRateTest","MotionPacerTest","SpaceDepthTest","ImmersiveGeometryTest","AsyncDepthTest"):
                 binary=BUILD/test
                 subprocess.run(["clang++","-std=c++17","-O2","-I",ROOT/"native",
                                 ROOT/"tests"/(test+".cpp"),"-o",binary],check=True,cwd=ROOT)
-                subprocess.run([binary],check=True,cwd=ROOT)
+                args=["--quick"] if test=="AsyncDepthTest" else []
+                subprocess.run([binary,*args],check=True,cwd=ROOT)
         else:
             subprocess.run([ROOT/"tests"/"geometry.cmd"],check=True,cwd=ROOT)
         result["desktop"]="page state, account fixtures, source selection and native ray projection passed"

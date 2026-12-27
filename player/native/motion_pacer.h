@@ -23,6 +23,20 @@ inline uint64_t nextSurfaceSignal(uint64_t consumed,uint64_t signaled,bool order
     return ordered&&signaled>consumed?consumed+1:signaled;
 }
 
+// Keep one RGB/flow pair until its own depth is ready. Ordered decoders
+// release early. VLC owns its surface clock, so compensate its other tracks
+// by one source interval instead. Never apply both corrections.
+struct MotionTiming {
+    int leadUs=0,delayMs=0;
+    explicit operator bool() const {return leadUs>0||delayMs>0;}
+};
+inline MotionTiming motionTiming(float fps,bool ordered,bool normal,bool economy){
+    if(!normal || !(fps>=23.f && fps<=30.1f))return {};
+    if(ordered)return {int(1000000.f/fps+.5f)+20000,0};
+    if(economy)return {};
+    return {0,int(1000.f/fps+.5f)};
+}
+
 // Split the two heavy eye draws across the input interval. This is an
 // absolute offset from capture, not a delay added to processing time.
 inline int64_t sourcePassOffsetNs(int64_t delta,bool live,bool inspect){
@@ -46,6 +60,21 @@ inline MotionStep motionStep(bool adjacent,bool reset,bool boundary,bool inspect
         if(!rightDepth)return MotionStep::FadeOut;
     }
     return leftDepth&&previousFlow?MotionStep::Predict:MotionStep::None;
+}
+
+struct StereoSample { float conv,scale; };
+
+// Use the same instant for the stereo parameters and the RGB sample.
+// Cut predictions and fades have only one valid depth map.
+inline StereoSample sampleStereo(MotionStep step,float phase,StereoSample left,StereoSample right){
+    switch(step){
+        case MotionStep::Blend:
+            return {left.conv+(right.conv-left.conv)*phase,left.scale+(right.scale-left.scale)*phase};
+        case MotionStep::Predict:return left;
+        case MotionStep::FadeOut:return {left.conv,left.scale*(1.f-phase)};
+        case MotionStep::FadeIn:return {right.conv,right.scale*phase};
+        default:return {0.f,0.f};
+    }
 }
 
 // The producer finishes one midpoint and its right-hand source frame in a

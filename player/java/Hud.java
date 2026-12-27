@@ -244,12 +244,9 @@ final class Hud {
         box(40,10,1496,630,40,night!=null?night.getPanel():0xd90d141c);
         box(76,32,84,74,4,mint);
         line("瞳距与立体舒适度标定",98,64,38,ink,true,680);
-        line("双眼注视中央十字：青/橙竖线对齐且左右深浅环清晰无重影即最佳",98,98,23,dim,false,1000);
-        float deg=a.comfortDisparityDeg(a.draftTenths,a.draftConvSteps);
-        boolean comfy=deg<=0.85f;
-        box(1150,30,1460,90,28,comfy?0x2e74f4dc:0x3dffbb5d);
-        centered(String.format(Locale.ROOT,"%s %.2f° %s",comfy?"✓":"!",deg,comfy?"舒适融合区":"立体偏强"),
-            1305,67,25,comfy?mint:amber,true,294);
+        line("注视中央十字，检查双色竖线能否对齐、远近圆环是否清晰",98,98,23,dim,false,1000);
+        box(1150,30,1460,90,28,0x2e74f4dc);
+        centered("空间深度 "+a.spaceDepth+"%",1305,67,25,mint,true,294);
         box(76,112,1460,114,1,0x24ffffff);
         box(486,130,488,498,1,0x20ffffff);
         box(1044,130,1046,498,1,0x20ffffff);
@@ -266,7 +263,7 @@ final class Hud {
         line("01  物理镜片与预设",76,148,25,mint,true,376);
         line(mm(a.systemTenths),76,204,50,ink,true,376);
         line("PICO 物理镜片间距",76,234,21,dim,false,376);
-        calButton(CAL_PRESET_SOFT,"护眼柔和",76,244,376,48,activePreset==0||sel==CAL_PRESET_SOFT,false,23);
+        calButton(CAL_PRESET_SOFT,"柔和立体",76,244,376,48,activePreset==0||sel==CAL_PRESET_SOFT,false,23);
         calButton(CAL_PRESET_AUTO,"跟随系统",76,298,376,48,activePreset==1||sel==CAL_PRESET_AUTO,false,23);
         calButton(CAL_PRESET_CINEMA,"影院立体",76,352,376,48,activePreset==2||sel==CAL_PRESET_CINEMA,false,23);
         calButton(IPD_SETTINGS,"调节 PICO 电动瞳距",76,408,376,68,sel==IPD_SETTINGS,false,26);
@@ -315,9 +312,9 @@ final class Hud {
 
         String convStatus=a.draftConvSteps<0?"推远 "+a.draftConvSteps:a.draftConvSteps>0?"出屏 +"+a.draftConvSteps:"标准 0";
         int convColor=a.draftConvSteps==0?ink:(a.draftConvSteps<0?mint:amber);
-        line("会聚平面（防斗鸡眼）",1068,380,22,dim,true,250);
+        line("会聚平面",1068,380,22,dim,true,250);
         line(convStatus,1332,380,24,convColor,true,126);
-        calButton(CONV_LESS,"← 推远护眼",1068,408,188,68,a.draftConvSteps<0||sel==CONV_LESS,false,23);
+        calButton(CONV_LESS,"← 推远画面",1068,408,188,68,a.draftConvSteps<0||sel==CONV_LESS,false,23);
         calButton(CONV_MORE,"增强出屏 →",1270,408,188,68,a.draftConvSteps>0||sel==CONV_MORE,false,23);
 
         box(76,512,1460,514,1,0x24ffffff);
