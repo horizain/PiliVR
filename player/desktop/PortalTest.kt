@@ -161,10 +161,123 @@ object PortalTest {
         cinema()
         login()
         asynchronous()
+        detailSync()
+        coverCache()
         data()
         piliPlusAlignmentTests()
         // Last in this test JVM. HTTPS is replaced with an offline fixture.
         LoginFlowTest.run()
+    }
+
+    private fun coverCache() {
+        val dir = java.nio.file.Files.createTempDirectory("pilivr-covers").toFile()
+        try {
+            val original = "https://i0.hdslb.com/fixture.jpg"
+            val thumbnail = "$original@480w_270h_1c.webp"
+            val calls = mutableListOf<String>()
+            val cache = CoverCache(dir) { url ->
+                calls += url
+                if (url == original) "valid".toByteArray() else "bad".toByteArray()
+            }
+            fun load(url: String) = cache.load(url) { String(it).takeIf { value -> value == "valid" } }
+            check(load(original) == "valid" && calls == listOf(thumbnail, original))
+            val file = dir.listFiles()!!.single()
+            check(file.readText() == "valid" && load(original) == "valid" && calls.size == 2)
+            file.writeText("corrupt")
+            check(load(original) == "valid" && file.readText() == "valid" && calls.size == 4)
+            val query = "$original?token=fixture"
+            check(load(query) == null && calls.last() == query && dir.listFiles()!!.size == 1)
+            check(load("content://local/video") == null && calls.size == 5)
+            val fallback = CoverCache(dir) { url ->
+                if (url != original) throw Problem("thumbnail unavailable")
+                "valid".toByteArray()
+            }
+            file.delete()
+            check(fallback.load(original) { String(it) } == "valid")
+        } finally {
+            dir.deleteRecursively()
+        }
+        println("PASS cover cache hits, corrupt files, invalid thumbnails, original URL fallback and local exclusion")
+    }
+
+    private fun detailSync() {
+        val h = TestHost()
+        val ui = h.ui
+        val api = h.fixture
+        api.signed = true
+        val v = api.video(11)
+        api.likedAids += v.aid
+        ui.show()
+        ui.detail(v)
+        check(ui.page.liked)
+        h.async = true
+        fun runJob() = h.jobs.removeFirst()()
+        fun reloadLike(fail: Boolean, expected: Boolean, redraw: Boolean) {
+            ui.refresh()
+            runJob() // detail
+            val count = h.layouts
+            api.unreachable = fail
+            runJob() // hasLiked
+            api.unreachable = false
+            check(ui.page.liked == expected && h.layouts == count + (if (redraw) 1 else 0))
+        }
+        reloadLike(fail = true, expected = true, redraw = false)
+        reloadLike(fail = false, expected = true, redraw = false)
+        api.likedAids.clear()
+        reloadLike(fail = false, expected = false, redraw = true)
+
+        // A full shelf also exercises loss of the last entry on a failed add.
+        repeat(160) { ui.shelf.toggle(api.video(1000 + it), false) }
+        fun checkFailure() {
+            val before = ui.shelf.later.toList()
+            val persisted = h.memory.get("later")
+            ui.addCurrentToCloudLater()
+            ui.addCurrentToCloudLater()
+            check(h.jobs.size == 1) { "Duplicate cloud request" }
+            runJob()
+            check(ui.shelf.later == before && h.memory.get("later") == persisted)
+        }
+        api.failCloudLater = true
+        checkFailure() // add rejected
+        api.failCloudLater = false
+        api.unreachable = true
+        checkFailure() // timeout
+        api.unreachable = false
+        ui.addCurrentToCloudLater()
+        runJob()
+        check(ui.shelf.later.size == 160 && Shelf(h.memory).later.first().id == v.id)
+        ui.shelf.toggle(api.video(9000), false)
+        api.failCloudLater = true
+        checkFailure() // remove rejected, preserve position
+        api.failCloudLater = false
+        api.unreachable = true
+        checkFailure()
+        api.unreachable = false
+        ui.addCurrentToCloudLater()
+        runJob()
+        check(Shelf(h.memory).later.none { it.id == v.id })
+
+        ui.addCurrentToCloudLater()
+        val old = h.jobs.removeFirst()
+        ui.mark(v, false)
+        ui.mark(v, false)
+        val hint = ui.message
+        old()
+        check(ui.shelf.later.none { it.id == v.id } && ui.message == hint)
+
+        ui.addCurrentToCloudLater()
+        val late = h.jobs.removeFirst()
+        val calls = api.cloudLaterCalls.size
+        ui.confirm("logout")
+        ui.accept()
+        late()
+        check(ui.member == null && ui.shelf.later.none { it.id == v.id } && api.cloudLaterCalls.size == calls)
+        h.async = false
+        ui.detail(v)
+        ui.addCurrentToCloudLater()
+        check(ui.shelf.later.first().id == v.id && api.cloudLaterCalls.size == calls)
+        h.done()
+        println("PASS detail status, redraws, duplicate cloud updates, persistence, failures and logout")
     }
 
     private fun regressions() {
@@ -974,7 +1087,16 @@ object PortalTest {
         check(lt.isLive && lt.video == "https://primary.bilivideo.com/live/avc.m3u8?exp=123") { "HLS fmp4 avc not preferred over ts/FLV/hevc: ${lt.video}" }
         check(lt.backupVideo == "https://backup.bilivideo.com/live/avc.m3u8?exp=123") { "Live backup URL not preserved: ${lt.backupVideo}" }
         check(lt.codec == "avc" && lt.quality == 10000 && lt.width == 1920 && lt.height == 1080 && lt.audio.isEmpty())
-        println("PASS alignment (f): Bili.liveRoom & Bili.liveTracks HLS-over-FLV, backup URL, isLive")
+        val officialHost = lt.video.substringBefore("/live/")
+        val pcdnHost = officialHost.replace("primary.", "edge.mcdn.") + ":4483"
+        val hlsPcdnFirst = streamObj("http_hls", "fmp4", listOf(
+            codecObj("avc", "/live/avc.m3u8", 10000, listOf(pcdnHost, officialHost))))
+        val ltRanked = Bili.liveTracks(org.json.JSONObject().put("playurl_info", org.json.JSONObject().put("playurl",
+            org.json.JSONObject().put("stream", org.json.JSONArray().put(hlsPcdnFirst)))))
+        check(ltRanked.video.startsWith(officialHost) && ltRanked.backupVideo.startsWith(pcdnHost)) {
+            "liveTracks must demote PCDN/non-443 host below official 443 CDN: ${ltRanked.video} / ${ltRanked.backupVideo}"
+        }
+        println("PASS alignment (f): Bili.liveRoom & Bili.liveTracks HLS-over-FLV, PCDN demotion, backup URL, isLive")
     }
 
     private fun shelfCinemaNextAlignmentTests() {
@@ -985,9 +1107,15 @@ object PortalTest {
         s1.setDanmakuArea(0.75f); s1.setDanmakuFontScale(1.25f); s1.setDanmakuAlpha(0.5f); s1.setDanmakuSpeed(1.25f)
         s1.setPlaybackRate(0.33f)
         s1.setDanmakuArea(0.33f)
+        s1.record(Video("BV1PERSIST01", "历史持久化测试", "UP", duration = 300, cid = 777L, aid = 888999L), 42_000L, 300_000L, false)
+        s1.toggle(Video("live:22420000", "直播收藏测试", "主播", isLive = true, roomId = 22420000L), bookmark = true)
         val s2 = Shelf(mem)
         check(s2.playbackRate == 1.5f && !s2.autoNext && !s2.danmakuEnabled && s2.danmakuArea == 0.75f &&
             s2.danmakuFontScale == 1.25f && s2.danmakuAlpha == 0.5f && s2.danmakuSpeed == 1.25f) { "Shelf persistence failed" }
+        val restoredVod = s2.history.first { it.id == "BV1PERSIST01" }
+        val restoredLive = s2.saved.first { it.id == "live:22420000" }
+        check(restoredVod.aid == 888999L && !restoredVod.isLive) { "Shelf lost aid on restore: $restoredVod" }
+        check(restoredLive.isLive && restoredLive.roomId == 22420000L) { "Shelf lost live/roomId on restore: $restoredLive" }
 
         // Portal setters -> Shelf + host act sync + danmakuConfig().
         val h = TestHost()
@@ -1095,14 +1223,86 @@ object PortalTest {
         check(u.member != null)
         u.go(HOME)
         val target = h.fixture.video(5)
+        h.fixture.likedAids.add(target.aid)
         u.detail(target)
-        check(u.page.route == DETAIL)
+        check(u.page.route == DETAIL && u.page.liked) { "loadDetail must sync initial hasLiked state" }
         u.likeCurrentDetail()
-        check(h.fixture.likeCalls.isNotEmpty() && h.fixture.likeCalls.last() == (target.aid to true)) { "toggleLike not called: ${h.fixture.likeCalls}" }
+        check(h.fixture.likeCalls.isNotEmpty() && h.fixture.likeCalls.last() == (target.aid to false) && !u.page.liked) { "toggleLike cancel failed: ${h.fixture.likeCalls}" }
+        u.likeCurrentDetail()
+        check(h.fixture.likeCalls.last() == (target.aid to true) && u.page.liked) { "toggleLike re-like failed: ${h.fixture.likeCalls}" }
         u.addCurrentToCloudLater()
         check(target.id in h.fixture.cloudLaterCalls) { "addCloudLater not called" }
+        u.addCurrentToCloudLater()
+        check(target.aid in h.fixture.cloudLaterRemoves) { "removeCloudLater(aid) not called on toggle-off" }
+        h.fixture.failCloudLater = true
+        u.addCurrentToCloudLater()
+        check(u.shelf.later.none { it.id == target.id })
+        check(u.message == "云端稍后看同步失败") { "Cloud later failure hint missing: ${u.message}" }
+        h.fixture.failCloudLater = false
         u.reportCloudHistory(target, 45_000L)
         check(h.fixture.historyReports.contains(Triple(target.aid, target.cid, 45L))) { "reportHistory not called: ${h.fixture.historyReports}" }
+
+        // Theater play failure rolls back native dual-pane state cleanly.
+        val failTarget = h.fixture.video(6)
+        h.fixture.unreachable = true
+        u.openTheater(failTarget, listOf(failTarget), false)
+        check(!u.theater.active && h.action == Action.TOGGLE_DUAL && !h.option.dualPane) {
+            "Failed theater start did not roll back dual-pane state: active=${u.theater.active}, action=${h.action}, dualPane=${h.option.dualPane}"
+        }
+        h.fixture.unreachable = false
+
+        // Cancelling an in-flight openTheater() via back() emits TOGGLE_DUAL=0.
+        run {
+            val hc = TestHost()
+            val uc = hc.ui
+            hc.async = true
+            uc.show(false)
+            val v = hc.fixture.video(7)
+            uc.openTheater(v, listOf(v), true)
+            check(uc.theater.active && uc.resolving && hc.option.dualPane)
+            uc.back()
+            check(!uc.theater.active && !uc.resolving && hc.action == Action.TOGGLE_DUAL && !hc.option.dualPane) {
+                "back() cancel during openTheater did not emit TOGGLE_DUAL=0: active=${uc.theater.active}, dualPane=${hc.option.dualPane}"
+            }
+            hc.done()
+        }
+
+        // Async loadDetail hasLiked must not overwrite a concurrent likeCurrentDetail().
+        run {
+            val hl = TestHost()
+            val ul = hl.ui
+            hl.fixture.signed = true
+            ul.show(false)
+            ul.refreshMember()
+            val v = hl.fixture.video(8)
+            hl.fixture.likedAids.clear()
+            hl.async = true
+            ul.detail(v)
+            check(hl.jobs.size == 1) { "Expected detail job queued, got ${hl.jobs.size}" }
+            hl.jobs.removeFirst()() // completes api.detail() and queues api.hasLiked()
+            check(hl.jobs.size == 1 && !ul.page.liked) { "Expected hasLiked job queued" }
+            val staleHasLiked = hl.jobs.removeFirst()
+            ul.likeCurrentDetail() // increments likeSeq and queues toggleLike(true)
+            check(hl.jobs.size == 1)
+            hl.jobs.removeFirst()() // completes toggleLike(true) -> p.liked = true
+            check(ul.page.liked) { "toggleLike did not set liked=true" }
+            hl.fixture.likedAids.clear()
+            staleHasLiked() // late hasLiked(false) must be ignored
+            check(ul.page.liked) { "Stale hasLiked overwrote concurrent likeCurrentDetail()" }
+            hl.done()
+        }
+
+        // Shelf.progress() backfills aid and preserves non-empty video.subtitle when past.subtitle is empty.
+        run {
+            val sm = Shelf(Memory())
+            val past = Video("BV1PROGRESS1", "进度回填测试", "UP", duration = 600, cid = 555L, aid = 777888L, subtitle = "")
+            sm.record(past, 90_000L, 600_000L, false)
+            val fresh = Video("BV1PROGRESS1", "进度回填测试", "UP", duration = 600, cid = 555L, aid = 0L, subtitle = "P1 序章")
+            val merged = sm.progress(fresh)
+            check(merged.aid == 777888L && merged.subtitle == "P1 序章" && merged.position == 90L) {
+                "Shelf.progress did not backfill aid or preserve subtitle: $merged"
+            }
+        }
 
         h.done()
         println("PASS alignment (g): Shelf & Portal settings persistence, dock/side-settings IDs, playNextInTheater, like/cloud/history")

@@ -321,7 +321,11 @@ final class Hud {
             v!=null&&v.network!=null&&v.buffering<100&&!a.paused?"正在缓冲  "+v.buffering+"%":
             v==null||!v.started?"正在打开影片…":a.muted?"测试静音":"";
         if(a.failure.isEmpty()&&a.noteUntil>SystemClock.uptimeMillis())status=a.note;
-        if(a.seekPreview>=0)status="松开跳转    "+time(t);
+        if(a.seekPreview>=0){
+            if(a.stickSeekActive){
+                status=PlaybackTiming.stickSeekLabel(a.stickSeekDeltaMs)+"    ·    "+time(t);
+            }else status="松开跳转    "+time(t);
+        }
         if(status.isEmpty()&&!a.paused&&v!=null&&!v.cadence.isEmpty())
             status=v.cadence+(a.rateTenths>0?" · 屏幕 "+rate(a):"");
         boolean expanded=a.quickSettings||(a.theaterActive()&&a.browser.snapshot().getSettingsVisible());

@@ -15,14 +15,15 @@ import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 import org.json.JSONObject
 
-class LiveDanmakuClient(
+class LiveDanmakuClient @JvmOverloads constructor(
     private val host: String,
     private val port: Int,
     private val token: String,
     private val roomId: Long,
     private val uid: Long = 0L,
     private val onDanmaku: (DanmakuItem) -> Unit,
-    private val onStatus: (String) -> Unit = {}
+    private val onStatus: (String) -> Unit = {},
+    private val hosts: List<Pair<String, Int>> = listOf(host to port)
 ) {
     @Volatile private var running = false
     @Volatile private var socket: SSLSocket? = null
@@ -50,11 +51,15 @@ class LiveDanmakuClient(
     }
 
     private fun runLoop() {
+        val endpoints = hosts.filter { it.first.isNotBlank() && it.second > 0 }.ifEmpty { listOf(host to port) }
+        val maxRetries = maxOf(3, endpoints.size)
         var retries = 0
+        var hostIndex = 0
         while (running) {
+            val (targetHost, targetPort) = endpoints[hostIndex % endpoints.size]
             val startedAt = System.currentTimeMillis()
             try {
-                runSession()
+                runSession(targetHost, targetPort)
             } catch (e: Exception) {
                 if (running) onStatus("直播弹幕连接断开: ${e.message ?: "error"}")
             } finally {
@@ -63,12 +68,13 @@ class LiveDanmakuClient(
             }
             if (!running) break
             if (System.currentTimeMillis() - startedAt > 60_000L) retries = 0
-            if (retries >= 3) {
+            if (retries >= maxRetries) {
                 onStatus("直播弹幕重连失败，已停止")
                 break
             }
             retries++
-            onStatus("直播弹幕重连中 ($retries/3)...")
+            hostIndex = (hostIndex + 1) % endpoints.size
+            onStatus("直播弹幕重连中 ($retries/$maxRetries)...")
             try {
                 Thread.sleep(retries * 1500L)
             } catch (_: InterruptedException) {
@@ -78,13 +84,13 @@ class LiveDanmakuClient(
         running = false
     }
 
-    private fun runSession() {
-        onStatus("正在连接直播弹幕 $host:$port")
+    private fun runSession(targetHost: String, targetPort: Int) {
+        onStatus("正在连接直播弹幕 $targetHost:$targetPort")
         val s = (SSLSocketFactory.getDefault().createSocket() as SSLSocket).apply {
             soTimeout = 8000
         }
         socket = s
-        s.connect(InetSocketAddress(host, port), 8000)
+        s.connect(InetSocketAddress(targetHost, targetPort), 8000)
         s.startHandshake()
         val input = DataInputStream(s.getInputStream())
         val output = DataOutputStream(s.getOutputStream())
@@ -93,7 +99,7 @@ class LiveDanmakuClient(
         val wsKey = Base64.getEncoder().encodeToString(keyBytes)
         val req = buildString {
             append("GET /sub HTTP/1.1\r\n")
-            append("Host: $host:$port\r\n")
+            append("Host: $targetHost:$targetPort\r\n")
             append("Upgrade: websocket\r\n")
             append("Connection: Upgrade\r\n")
             append("Sec-WebSocket-Key: $wsKey\r\n")

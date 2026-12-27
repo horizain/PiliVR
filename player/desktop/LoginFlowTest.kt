@@ -6,6 +6,9 @@ import java.net.URL
 import java.net.URLStreamHandler
 import java.security.cert.Certificate
 import java.util.ArrayDeque
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 import java.util.zip.GZIPOutputStream
 import javax.net.ssl.HttpsURLConnection
 import org.json.JSONObject
@@ -18,10 +21,12 @@ object LoginFlowTest {
         override fun read()=data
         override fun write(value:String){data=value}
     }
-    private class Response(val path:String,val body:String,val fields:List<String>,val signedIn:Boolean)
+    private class Response(val path:String, val body:String, val fields:List<String>, val signedIn:Boolean,
+                           val device:Boolean, val beforeRead:()->Unit)
     private val pending=ArrayDeque<Response>()
-    private fun reply(path:String,body:String,fields:List<String> = emptyList(),signedIn:Boolean=false) {
-        pending.add(Response(path,body,fields,signedIn))
+    private fun reply(path:String, body:String, fields:List<String> = emptyList(), signedIn:Boolean=false,
+                      device:Boolean=false, beforeRead:()->Unit={}) {
+        pending.add(Response(path,body,fields,signedIn,device,beforeRead))
     }
     private class FixtureConnection(url:URL,val response:Response):HttpsURLConnection(url) {
         override fun connect()=error("network is disabled")
@@ -33,11 +38,13 @@ object LoginFlowTest {
         override fun getResponseCode():Int {
             check(!instanceFollowRedirects && !useCaches)
             val value=getRequestProperty("Cookie").orEmpty()
-            if(response.signedIn) check("PILI_TEST=" in value && "LOCAL_ONLY=" !in value)
+            if(response.device) check("buvid3=fixture" in value && "STALE=" !in value)
+            else if(response.signedIn) check("PILI_TEST=" in value && "LOCAL_ONLY=" !in value)
             else check(value.isEmpty())
             return 200
         }
         override fun getInputStream():ByteArrayInputStream {
+            response.beforeRead()
             val out=ByteArrayOutputStream()
             GZIPOutputStream(out).use { it.write(response.body.toByteArray()) }
             return ByteArrayInputStream(out.toByteArray())
@@ -58,13 +65,82 @@ object LoginFlowTest {
     private const val account="""{"code":0,"data":{"isLogin":true,"mid":1,"uname":"fixture"}}"""
     private const val sample="PILI_TEST=fictional; Secure; HttpOnly; Path=/; Max-Age=1200"
     private const val local="LOCAL_ONLY=fictional; Secure; Path=/; Max-Age=1200"
+    private const val spi=Web.API+"/x/frontend/finger/spi"
+    private const val probe=Web.API+"/fixture"
+    private const val ok="""{"code":0,"data":{}}"""
+    private const val device="""{"code":0,"data":{"b_3":"fixture"}}"""
+    private const val wbi="""{"code":0,"data":{"wbi_img":{"img_url":"0123456789abcdef0123456789abcdef.png","sub_url":"0123456789abcdef0123456789abcdef.png"}}}"""
+
+    private fun sessionTests() {
+        val api=Bili(BiliHttp(Memory()))
+        reply(nav,account)
+        check(api.member()!=null)
+        val likes=Web.API+"/x/web-interface/archive/has/like?aid=42"
+        reply(likes,"""{"code":0,"data":1}""")
+        check(api.hasLiked(42))
+        reply(likes,"""{"code":0,"data":0}""")
+        check(!api.hasLiked(42))
+        for (failure in listOf(ok, """{"code":-101}""")) {
+            reply(likes,failure)
+            check(runCatching { api.hasLiked(42) }.exceptionOrNull() is Problem)
+        }
+
+        // A monotonic clock may have a negative origin or wrap at Long.MAX_VALUE.
+        var nanos=Long.MAX_VALUE-1
+        val http=BiliHttp(Memory()) { nanos }
+        reply(nav,wbi)
+        http.nav()
+        reply(spi,ok)
+        reply(probe,ok)
+        http.get("/fixture",wbi=true)
+        nanos+=29_999_999_999L
+        reply(probe,ok)
+        http.get("/fixture",wbi=true)
+        nanos++
+        reply(spi,device)
+        reply(probe,ok,device=true)
+        http.get("/fixture",wbi=true)
+        nanos+=60_000_000_000L
+        reply(probe,ok,device=true)
+        http.get("/fixture",wbi=true)
+
+        // Hold an actual HTTPS fixture in flight. Neither response headers
+        // nor the device identifiers in the body may revive a cleared jar.
+        for (clear in listOf(true,false)) {
+            val h=BiliHttp(Memory()) { 0L }
+            val received=CountDownLatch(1)
+            val resume=CountDownLatch(1)
+            reply(spi,device,listOf("STALE=old; Path=/; Domain=.bilibili.com")) {
+                received.countDown()
+                check(resume.await(5,TimeUnit.SECONDS))
+            }
+            reply(nav,wbi)
+            reply(probe,ok)
+            val task=FutureTask { h.get("/fixture",wbi=true) }
+            Thread(task,"fixture-spi").start()
+            try {
+                check(received.await(5,TimeUnit.SECONDS))
+                if (clear) h.clear() else h.cancelLogin()
+            } finally {
+                resume.countDown()
+            }
+            task.get(5,TimeUnit.SECONDS)
+            reply(spi,device)
+            reply(probe,ok,device=true)
+            h.get("/fixture",wbi=true)
+        }
+        check(pending.isEmpty())
+        println("PASS like errors, monotonic buvid cooldown and clear/cancel during a device request")
+    }
 
     fun run() {
         URL.setURLStreamHandlerFactory { protocol ->
             if(protocol!="https")null else object:URLStreamHandler(){
                 override fun openConnection(url:URL):HttpsURLConnection {
                     val response=pending.removeFirst()
-                    check(url.toExternalForm()==response.path)
+                    if (response.path==probe) {
+                        check(url.toExternalForm().substringBefore('?')==probe && url.query.contains("wts="))
+                    } else check(url.toExternalForm()==response.path)
                     return FixtureConnection(url,response)
                 }
             }
@@ -114,5 +190,6 @@ object LoginFlowTest {
         }
         check(pending.isEmpty())
         println("PASS offline QR client, missing headers, rejected domain, no API scope and cancellation")
+        sessionTests()
     }
 }

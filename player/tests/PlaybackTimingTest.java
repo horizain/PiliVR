@@ -6,6 +6,17 @@ final class PlaybackTimingTest {
     }
 
     public static void main(String[] args) {
+        check(PlaybackTiming.stickSeekTarget(250, 10000, 400) == 250, "short film must not rewind on forward");
+        check(PlaybackTiming.stickSeekTarget(400, -5000, 400) == 0, "rewind from short film end");
+        check(PlaybackTiming.stickSeekTarget(9990, 10000, 10000) == 9990, "inside end guard");
+        check(PlaybackTiming.stickSeekTarget(9001, 10000, 10000) == 9500, "subsecond forward");
+        check(PlaybackTiming.stickSeekTarget(100, -5000, 0) == 0, "clamp at start");
+        check(PlaybackTiming.stickSeekTarget(100, 10000, 0) == 10100, "unknown duration");
+        check(PlaybackTiming.stickSeekLabel(0).equals("保持当前"), "no change");
+        check(PlaybackTiming.stickSeekLabel(499).equals("快进 +0.499s"), "small positive delta");
+        check(PlaybackTiming.stickSeekLabel(-1).equals("回退 -0.001s"), "small negative delta");
+        check(PlaybackTiming.stickSeekLabel(-500).equals("回退 -0.5s"), "half second");
+        check(PlaybackTiming.stickSeekLabel(10000).equals("快进 +10s"), "whole seconds");
         for (float aspect : new float[]{16f/9, 4f/3, 9f/16, 2.39f, 1f, 32f/9}) {
             int w = PlaybackTiming.overlayWidth(aspect, false);
             // Scale a logical square into the physical canvas, then through the eye viewport.
@@ -15,6 +26,21 @@ final class PlaybackTimingTest {
             check(PlaybackTiming.overlayWidth(aspect, true) == 1280, "cover crop " + aspect);
         }
         check(PlaybackTiming.overlayWidth(Float.NaN, false) == 1280, "missing dimensions");
+
+        PlaybackTiming.VodFetch fetch = new PlaybackTiming.VodFetch();
+        int[] loads = {0};
+        Runnable old = fetch.defer(100, () -> loads[0]++);
+        check(fetch.cancel() == old, "dequeued old callback");
+        Runnable current = fetch.defer(350, () -> loads[0]++);
+        old.run();
+        check(loads[0] == 0 && !fetch.ready(849) && fetch.ready(850), "stale callback cleared deadline");
+        current.run();
+        current.run();
+        check(loads[0] == 1 && fetch.cancel() == null, "only the current callback can run once");
+        Runnable seek = fetch.defer(1000, () -> loads[0]++);
+        check(fetch.cancel() == seek && fetch.ready(1100), "seek cancels delay immediately");
+        seek.run();
+        check(loads[0] == 1, "dequeued callback after seek");
 
         PlaybackTiming.VodClock clock = new PlaybackTiming.VodClock();
         check(clock.sample(98000, 0, 0, 1) == 98000, "start");

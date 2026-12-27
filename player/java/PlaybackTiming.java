@@ -2,10 +2,55 @@ package dev.pilivr.zipplayer;
 
 // Time arguments use the same monotonic uptime clock as the frame callbacks.
 final class PlaybackTiming {
+    static long stickSeekTarget(long baseMs, long deltaMs, long durationMs) {
+        if (deltaMs <= 0) return Math.max(0, baseMs + deltaMs);
+        // Once inside the end guard, pushing forward must not rewind the video.
+        long limit = durationMs > 0 ? Math.max(baseMs, durationMs - 500) : Long.MAX_VALUE;
+        return baseMs + Math.min(deltaMs, limit - baseMs);
+    }
+
+    static String stickSeekLabel(long deltaMs) {
+        if (deltaMs == 0) return "保持当前";
+        String seconds = java.math.BigDecimal.valueOf(deltaMs, 3).stripTrailingZeros().toPlainString();
+        return (deltaMs > 0 ? "快进 +" : "回退 ") + seconds + "s";
+    }
+
     static int overlayWidth(float aspect, boolean cover) {
         // Keep a 720-unit vertical coordinate system for the lane and font sizes.
         // Cover crops into the full 16:9 panel, fit uses the visible movie rectangle.
         return cover || !(aspect > .05f && aspect < 20f) ? 1280 : Math.round(720f * aspect);
+    }
+
+    // Handler.removeCallbacks cannot retract a callback that has already
+    // been dequeued. Only the currently scheduled task owns the deadline.
+    static final class VodFetch {
+        static final long DELAY_MS = 500;
+        private Runnable pending;
+        private long notBefore;
+
+        synchronized Runnable defer(long now, Runnable enqueue) {
+            notBefore = now + DELAY_MS;
+            pending = new Runnable() {
+                @Override public void run() {
+                    synchronized (VodFetch.this) {
+                        if (pending != this) return;
+                        pending = null;
+                        enqueue.run();
+                    }
+                }
+            };
+            return pending;
+        }
+
+        synchronized Runnable cancel() {
+            Runnable old = pending;
+            pending = null;
+            return old;
+        }
+
+        synchronized boolean ready(long now) {
+            return pending == null || now >= notBefore;
+        }
     }
 
     static final class VodClock {

@@ -1123,7 +1123,7 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
         line("PICO 4 Ultra     ·     OpenXR     ·     DA2", 742, 448, 27, 705, accent, true)
         c.fill(Box(100, 495, 1336, 2), 1, 0x1a202126)
         val help = listOf("扳机 / 按下摇杆" to "指向并点击。点画面显隐控制栏，按住列表拖动",
-            "拨动摇杆" to "上下滚动列表，或移动选项焦点。左右手相同",
+            "拨动摇杆" to "浏览时上下滚动列表；播放时左右拨动回退 5 秒 / 快进 10 秒",
             "A / X　·　B / Y" to "确认当前选项　·　逐级返回",
             "移动和远近" to "拖底部横条，前后移动手臂，或按住抓握键前后推摇杆",
             "调整大小" to "拖动窗口四角。播放时先点画面显示控制栏",

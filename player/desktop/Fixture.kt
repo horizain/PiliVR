@@ -19,7 +19,10 @@ class Fixture:Catalogue {
     val liveCalls=mutableListOf<Triple<Int,Int,Boolean>>()
     val liveStreamCalls=mutableListOf<Pair<Long,Int>>()
     val likeCalls=mutableListOf<Pair<Long,Boolean>>()
+    val likedAids=mutableSetOf<Long>()
     val cloudLaterCalls=mutableListOf<String>()
+    val cloudLaterRemoves=mutableListOf<Long>()
+    var failCloudLater=false
     val historyReports=mutableListOf<Triple<Long,Long,Long>>()
 
     private val titles=listOf(
@@ -145,12 +148,25 @@ class Fixture:Catalogue {
 
     override fun toggleLike(aid:Long,like:Boolean):Boolean {
         likeCalls+=aid to like
+        if (like) likedAids += aid else likedAids -= aid
         return true
+    }
+
+    override fun hasLiked(aid:Long):Boolean {
+        if (unreachable) throw java.net.SocketTimeoutException()
+        return aid in likedAids
     }
 
     override fun addCloudLater(bvid:String):Boolean {
         cloudLaterCalls+=bvid
-        return true
+        if (unreachable) throw java.net.SocketTimeoutException()
+        return !failCloudLater
+    }
+
+    override fun removeCloudLater(aid:Long):Boolean {
+        cloudLaterRemoves+=aid
+        if (unreachable) throw java.net.SocketTimeoutException()
+        return !failCloudLater
     }
 
     override fun reportHistory(aid:Long,cid:Long,progressSec:Long) {

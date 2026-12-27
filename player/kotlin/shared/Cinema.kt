@@ -500,7 +500,7 @@ private class PlayPanel(val c:Surface2D,val s:NowPlaying) {
             if(i%2==0)cx+sign*(25*cos(a)).toFloat() else cy+(25*sin(a)).toFloat()
         },white,3.8f)
         c.path(floatArrayOf(cx-9*sign,cy-35f,cx+1*sign,cy-25f,cx-9*sign,cy-15f),white,3.8f)
-        mid("10",cx,cy+2,22,white,true)
+        mid(if (forward) "10" else "5",cx,cy+2,22,white,true)
         hit(if(forward)Cinema.FORWARD else Cinema.REWIND,Box(cx-47,cy-46,94,94))
     }
     private fun transport(){

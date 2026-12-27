@@ -53,7 +53,7 @@ private class Vault(private val prefs: SharedPreferences): SessionVault {
 }
 
 class AndroidPortal(private val app:MainActivity): PortalHost {
-    private val pool=Executors.newFixedThreadPool(3)
+    private val pool=Executors.newFixedThreadPool(6)
     private val prefs=app.library.prefs
     private val covers=Covers(app)
     private val surface=AndroidSurface(covers)

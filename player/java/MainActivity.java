@@ -104,6 +104,10 @@ public final class MainActivity extends Activity {
     int systemTenths,virtualTenths,draftTenths,calIndex;
     int convBiasSteps=0,draftConvSteps=0;
     long seekPreview=-1;
+    long stickSeekDeltaMs=0;
+    long stickSeekOriginMs=-1;
+    boolean stickSeekActive=false;
+    final Runnable stickSeekCommit=()->{if(!dead&&seekPreview>=0)commitSeek();};
     int mode=Flags.STAGE_A?518:384,strength=2,savedStrength=2,spaceDepth=100,selected=0;
     int lastLookaheadDelayMs=-1;
     long until=0,noteUntil=0,saveAt=0,statsAt=0;
@@ -284,6 +288,7 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onPause(){
         if(searchInput!=null)searchInput.hide();
+        cancelStickSeek();
         resumed=false;seekPreview=-1;if(video!=null)video.save();
         if(browser!=null&&video!=null&&!video.isLive&&video.started)browser.reportCloudHistory(video.item,video.time());
         sync();Log.i(TAG,"PAUSE");super.onPause();
@@ -413,7 +418,7 @@ public final class MainActivity extends Activity {
         ui.post(()->{
             if(dead)return;
             focused=active;
-            if(!active)seekPreview=-1;
+            if(!active){cancelStickSeek();seekPreview=-1;}
             Log.i(TAG,"FOCUS "+active);sync();
             if(active)reveal(6500);
         });
@@ -504,6 +509,7 @@ public final class MainActivity extends Activity {
         if(video!=null)video.save();
         if(browser!=null&&video!=null&&!video.isLive&&video.started)browser.reportCloudHistory(video.item,video.time());
         if(danmakuOverlay!=null)danmakuOverlay.close();
+        cancelStickSeek();
         quickSettings=false;seekPreview=-1;playFocus=0;
         browser.getUi().closeTheater();
         activeVideo(false);
@@ -554,6 +560,7 @@ public final class MainActivity extends Activity {
             if(kind==THEATER_DUAL||kind==THEATER_SINGLE){
                 if(action==PLAYLIST_SCROLL){browser.scrollPlaylist(x);return;}
                 if(action==SEEK_BAR){
+                    cancelStickSeek();
                     if(phase==3){seekPreview=-1;reveal(3000);return;}
                     if(video==null||video.duration()<=0)return;
                     seekPreview=Math.round(video.duration()*Hud.seekRatio(x,true));
@@ -562,10 +569,17 @@ public final class MainActivity extends Activity {
                 }
                 if(phase!=0)return;
                 if(action==Cinema.REWIND||action==Cinema.FORWARD){
-                    if(video!=null){video.seek(action==Cinema.FORWARD?10000:-10000);}
+                    cancelStickSeek();
+                    if(video!=null){video.seek(action==Cinema.FORWARD?10000:-5000);}
                     reveal(4500);return;
                 }
-                if(action>=5000){browser.selectTheaterItem(action-5000,strength>0);return;}
+                if(action>=5000){
+                    if(video!=null&&!video.isLive&&video.started){
+                        video.save();
+                        browser.reportCloudHistory(video.item,video.time());
+                    }
+                    browser.selectTheaterItem(action-5000,strength>0);return;
+                }
                 if(action==Cinema.DOCK_HOME){exitTheaterToHome();return;}
                 if(action==Cinema.DOCK_TOGGLE_LIST){browser.getUi().togglePlaylist();syncTheaterNative();reveal(6500);return;}
                 if(action==Cinema.DOCK_EDGE_GLASS){browser.getUi().setEdgeMode(EdgeMode.GLASS);syncEdgeNative();message("全局玻璃框模式");return;}
@@ -770,7 +784,8 @@ public final class MainActivity extends Activity {
                     applyConfig();syncAudioSync();repaint();return;
                 }
                 if(action==Cinema.FORWARD || action==Cinema.REWIND){
-                    if(video!=null)video.seek(action==Cinema.FORWARD?10000:-10000);
+                    cancelStickSeek();
+                    if(video!=null)video.seek(action==Cinema.FORWARD?10000:-5000);
                     reveal(4500);return;
                 }
             }
@@ -803,6 +818,7 @@ public final class MainActivity extends Activity {
                 return;
             }
             if(action==SEEK_BAR&&kind==BAR){
+                cancelStickSeek();
                 if(phase==3){seekPreview=-1;reveal(3000);return;}
                 if(video==null||video.duration()<=0)return;
                 float scale=(float)Math.sqrt((display.width/52f)*(31f/display.distance));
@@ -832,9 +848,38 @@ public final class MainActivity extends Activity {
         int row=selected<nf?selected:Math.max(0,libraryEntryIndex(playingKey));
         return Math.max(0,Math.min(row/5*5,Math.max(0,(nf-1)/5*5)));
     }
+    private void cancelStickSeek(){
+        ui.removeCallbacks(stickSeekCommit);
+        seekPreview=-1;
+        stickSeekDeltaMs=0;
+        stickSeekOriginMs=-1;
+        stickSeekActive=false;
+    }
+    private void stickSeek(long deltaMs){
+        if(video==null||(!video.started&&!ended))return;
+        if(video.isLive){message("直播不支持快进/回退");return;}
+        long dur=video.duration();
+        if((ended||video.ended)&&dur<=0)return;
+        if(!stickSeekActive||seekPreview<0){
+            stickSeekOriginMs=(ended||video.ended)?dur:video.time();
+        }
+        long base=(stickSeekActive&&seekPreview>=0)?seekPreview:stickSeekOriginMs;
+        long target=PlaybackTiming.stickSeekTarget(base,deltaMs,dur);
+        seekPreview=target;
+        stickSeekDeltaMs=target-stickSeekOriginMs;
+        stickSeekActive=true;
+        playFocus=0;
+        ui.removeCallbacks(stickSeekCommit);
+        ui.postDelayed(stickSeekCommit,280);
+        reveal(3500);
+    }
     private void commitSeek(){
-        if(video==null){seekPreview=-1;return;}
-        long target=seekPreview;seekPreview=-1;
+        long target=seekPreview;
+        long origin=stickSeekOriginMs;
+        boolean fromStick=stickSeekActive;
+        cancelStickSeek();
+        if(video==null||video.isLive||target<0)return;
+        if(fromStick&&target==origin)return;
         if(ended||video.ended){
             ended=false;
             video.open(video.key,false,video.item,video.network,target);
@@ -914,6 +959,7 @@ public final class MainActivity extends Activity {
     }
     private void startScreen(){
         returnToList=menu;
+        cancelStickSeek();
         menu=true;beforeScreen=display.copy();screenIndex=0;
         seekPreview=-1;note="";noteUntil=0;
         sync();reveal(5000);
@@ -953,6 +999,7 @@ public final class MainActivity extends Activity {
         else if(key==QUALITY)setQuality(Cinema.nextDepth(mode));
     }
     private void startCalibration(){
+        cancelStickSeek();
         returnToList=menu;
         menu=calibration=true;seekPreview=-1;draftTenths=virtualTenths;draftConvSteps=convBiasSteps;calIndex=0;
         note="";noteUntil=0;
@@ -1042,6 +1089,7 @@ public final class MainActivity extends Activity {
         if(danmakuOverlay!=null)danmakuOverlay.setPlaying(run&&!paused&&!ended);
     }
     void open(String key,boolean resume){
+        cancelStickSeek();
         if(video!=null&&video.network!=null&&key.equals(video.key)&&video.item!=null){
             menu=true;sync();browser.restart(video.item,strength!=0);reveal(4500);return;
         }
@@ -1056,6 +1104,7 @@ public final class MainActivity extends Activity {
         if(item.getLocal()&&!Library.DEMO.equals(item.getId())&&!library.containsFile(item.getId())){
             browser.getUi().hint("请从本地片库重新选择该文件");return;
         }
+        cancelStickSeek();
         if(!muted){
             boolean keepList=browser.theaterActive()&&browser.getUi().getTheater().getPlaylistOpen();
             browser.getUi().ensureTheater(item,keepList);
@@ -1498,6 +1547,7 @@ public final class MainActivity extends Activity {
         if(beforeScreen!=null){endScreen(false);return;}
         if(calibration){endCalibration(false);return;}
         if(quickSettings){playFocus=0;quickSettings=false;reveal(4500);return;}
+        cancelStickSeek();
         seekPreview=-1;
         if(browsing()){browser.getUi().back();return;}
         if(theaterActive()){
@@ -1640,6 +1690,11 @@ public final class MainActivity extends Activity {
             strength=strength==0?savedStrength:0;applyConfig();syncAudioSync();
             message(strength==0?"2D 原画":"实时 3D 已开启");
         }else if(key>=LEFT&&key<=DOWN){
+            boolean settingsOpen=quickSettings||(theaterActive()&&browser.snapshot().getSettingsVisible());
+            if(!settingsOpen&&(key==LEFT||key==RIGHT)&&video!=null&&(video.started||ended)){
+                stickSeek(key==RIGHT?10000L:-5000L);
+                return;
+            }
             if(theaterActive())playFocus=Cinema.navigate(browser.snapshot().getSettingsVisible(),hidden?0:playFocus,key,strength,true,video.localDecoderAvailable());
             else playFocus=Cinema.navigate(quickSettings,hidden?0:playFocus,key,strength);
             reveal(6500);

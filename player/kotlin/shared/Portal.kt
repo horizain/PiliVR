@@ -2,6 +2,7 @@ package dev.pilivr.zipplayer
 
 import dev.pilivr.zipplayer.Route.*
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 data class Options(val depth: Int = 518, val level: Int = 2, val eye: Int = 2400, val width: Int = 52,
                    val distance: Int = 31, val hz: Int = 0, val baseline: Int = 0, val current: String = "",
@@ -91,6 +92,7 @@ class Page(val route: Route, var query: String = "", var seed: Video? = null) {
     var liveTab: Int = 0
     var liveAreaId: Int = 0
     var liked: Boolean = false
+    var likeSeq: Int = 0
     var refreshSeq: Int = 0
     var suggestions = emptyList<String>()
     var replies = listOf<Reply>()
@@ -121,8 +123,12 @@ class Portal(val host: PortalHost, val api: Catalogue, val shelf: Shelf) {
     private val stack = mutableListOf(Page(HOME))
     val page: Page get() = stack.last()
     val canGoBack get() = stack.size > 1
-    var member: Member? = null
-        private set
+    private val pendingLater = ConcurrentHashMap<String, Any>()
+    @Volatile var member: Member? = null
+        private set(value) {
+            if (field?.id != value?.id) pendingLater.clear()
+            field = value
+        }
     var active = false
         private set
     private var destroyed = false
@@ -225,7 +231,10 @@ class Portal(val host: PortalHost, val api: Catalogue, val shelf: Shelf) {
         message = ""
         if (theaterPendingRollback) {
             theaterPendingRollback = false
-            if (theater.active) theater = theater.copy(active = false, focusMode = false, settingsOpen = false)
+            if (theater.active) {
+                theater = theater.copy(active = false, focusMode = false, settingsOpen = false)
+                if (!destroyed) host.act(Action.TOGGLE_DUAL, 0)
+            }
         }
     }
     private fun replace(p: Page) {
@@ -557,12 +566,24 @@ class Portal(val host: PortalHost, val api: Catalogue, val shelf: Shelf) {
         }
         val n=++p.request
         p.waiting=true
+        val viewer = member?.id
+        val likeSeq = p.likeSeq
         async({ api.detail(v.id) }) { r ->
             if (!useful(p,n)) return@async
             p.waiting=false
             r.onSuccess { info ->
                 p.meta=info
                 p.part=info.parts.indexOfFirst { it.cid==v.cid }.coerceAtLeast(0)
+                if (viewer != null && viewer == member?.id && info.aid > 0 && p.likeSeq == likeSeq) {
+                    async({ api.hasLiked(info.aid) }) { lr ->
+                        lr.onSuccess { liked ->
+                            if (useful(p, n) && viewer == member?.id && p.likeSeq == likeSeq && p.liked != liked) {
+                                p.liked = liked
+                                if (page === p) render()
+                            }
+                        }
+                    }
+                }
             }.onFailure { p.error=problem(it) }
             render()
         }
@@ -588,6 +609,7 @@ class Portal(val host: PortalHost, val api: Catalogue, val shelf: Shelf) {
         push(p)
     }
     fun mark(v: Video, bookmark: Boolean) {
+        if (!bookmark) pendingLater.remove(v.id)
         val added=shelf.toggle(v,bookmark)
         val text=if (bookmark) "本机收藏" else "本机稍后看"
         updateLocal(page)
@@ -803,19 +825,20 @@ class Portal(val host: PortalHost, val api: Catalogue, val shelf: Shelf) {
         return false
     }
     fun likeCurrentDetail() {
-        if (member == null) { hint("请先登录 B 站"); return }
+        val viewer = member?.id ?: return hint("请先登录 B 站")
         val p = page
         val v = p.selected() ?: return
         val aid = if (v.aid > 0) v.aid else (p.meta?.aid ?: 0L)
         if (aid <= 0L) return
         val next = !p.liked
+        val ls = ++p.likeSeq
         async({ api.toggleLike(aid, next) }) { r ->
+            if (member?.id != viewer || !stack.contains(p) || p.likeSeq != ls) return@async
             r.onSuccess { ok ->
                 if (ok) {
                     p.liked = next
                     hint(if (p.liked) "已点赞" else "已取消点赞")
                 } else hint("点赞失败，请稍后重试")
-                render()
             }.onFailure {
                 hint(problem(it))
             }
@@ -823,15 +846,32 @@ class Portal(val host: PortalHost, val api: Catalogue, val shelf: Shelf) {
     }
     fun addCurrentToCloudLater() {
         val v = page.selected() ?: page.seed ?: return
-        val added = shelf.toggle(v, false)
-        updateLocal(page)
-        if (member != null && !v.local && !v.isLive) {
-            async({ api.addCloudLater(v.id) }) { r ->
-                r.onFailure { hint(problem(it)) }
+        val viewer = member?.id
+        if (viewer == null || v.local || v.isLive) return mark(v, false)
+        if (pendingLater.containsKey(v.id)) return
+        val previous = shelf.later.firstOrNull { it.id == v.id }
+        val added = previous == null
+        val aid = v.aid.takeIf { it > 0 } ?: page.meta?.aid?.takeIf { it > 0 } ?: previous?.aid ?: 0L
+        if (!added && aid <= 0) return hint("云端稍后看同步失败")
+        // Commit locally only after acknowledgement. A failed add must not
+        // evict the last item of a full shelf, or undo a newer local edit.
+        val request = Any()
+        pendingLater[v.id] = request
+        hint("正在同步稍后看")
+        async({
+            if (pendingLater[v.id] !== request || member?.id != viewer) false
+            else if (added) api.addCloudLater(v.id) else api.removeCloudLater(aid)
+        }) { r ->
+            if (pendingLater[v.id] !== request) return@async
+            pendingLater.remove(v.id)
+            if (r.getOrNull() == true) {
+                if (shelf.later.none { it.id == v.id } == added) shelf.toggle(v, false)
+                updateLocal(page)
+                hint(if (added) "已加入稍后看" else "已从稍后看移除")
+            } else {
+                hint(r.exceptionOrNull()?.let(::problem) ?: "云端稍后看同步失败")
             }
         }
-        hint(if (added) "已加入稍后看" else "已从稍后看移除")
-        render()
     }
     fun reportCloudHistory(item: Video?, elapsedMs: Long) {
         if (member != null && item != null && !item.local && !item.isLive &&
@@ -890,6 +930,7 @@ class Portal(val host: PortalHost, val api: Catalogue, val shelf: Shelf) {
                     if (theaterPendingRollback) {
                         theaterPendingRollback = false
                         theater = theater.copy(active = false, focusMode = false, settingsOpen = false)
+                        host.act(Action.TOGGLE_DUAL, 0)
                     }
                     hint(problem(it))
                 }
@@ -921,6 +962,7 @@ class Portal(val host: PortalHost, val api: Catalogue, val shelf: Shelf) {
                 if (theaterPendingRollback) {
                     theaterPendingRollback = false
                     theater = theater.copy(active = false, focusMode = false, settingsOpen = false)
+                    host.act(Action.TOGGLE_DUAL, 0)
                 }
                 hint(problem(it))
             }

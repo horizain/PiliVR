@@ -145,11 +145,13 @@ class Bili(private val http: BiliHttp = BiliHttp()) : Catalogue {
         val d = http.getLive("/xlive/web-room/v1/index/getDanmuInfo",
             mapOf("id" to roomId, "type" to 0), true).optJSONObject("data") ?: return null
         val token = d.str("token")
-        val first = d.optJSONArray("host_list").objects().firstOrNull() ?: return null
-        val host = first.str("host")
-        if (token.isBlank() || host.isBlank()) return null
-        val port = first.optInt("wss_port", 443).takeIf { it > 0 } ?: 443
-        return LiveDanmuInfo(token, host, port, memberId)
+        val hosts = d.optJSONArray("host_list").objects().mapNotNull { item ->
+            val h = item.str("host")
+            if (h.isBlank()) null else h to (item.optInt("wss_port", 443).takeIf { it > 0 } ?: 443)
+        }.distinct()
+        val first = hosts.firstOrNull() ?: return null
+        if (token.isBlank()) return null
+        return LiveDanmuInfo(token, first.first, first.second, memberId, hosts)
     }
 
     override fun danmakuSegment(cid: Long, segmentIndex: Int): ByteArray {
@@ -179,10 +181,27 @@ class Bili(private val http: BiliHttp = BiliHttp()) : Catalogue {
         }.getOrDefault(false)
     }
 
+    override fun hasLiked(aid: Long): Boolean {
+        if (memberId <= 0 || aid <= 0) throw Problem("无法查询点赞状态")
+        return when (http.get("/x/web-interface/archive/has/like", mapOf("aid" to aid)).optInt("data", -1)) {
+            0 -> false
+            1 -> true
+            else -> throw Problem("无法查询点赞状态")
+        }
+    }
+
     override fun addCloudLater(bvid: String): Boolean {
         if (memberId <= 0 || !idPattern.matches(bvid)) return false
         return runCatching {
             http.post("/x/v2/history/toview/add", mapOf("bvid" to bvid))
+            true
+        }.getOrDefault(false)
+    }
+
+    override fun removeCloudLater(aid: Long): Boolean {
+        if (memberId <= 0 || aid <= 0) return false
+        return runCatching {
+            http.post("/x/v2/history/toview/del", mapOf("aid" to aid))
             true
         }.getOrDefault(false)
     }
@@ -428,7 +447,7 @@ class Bili(private val http: BiliHttp = BiliHttp()) : Catalogue {
                         val urls = codec.optJSONArray("url_info").objects().mapNotNull { info ->
                             Web.media(info.str("host") + base + info.str("extra"))
                                 .takeIf { it.isNotEmpty() }
-                        }.distinct()
+                        }.distinct().sortedBy(::mediaRank)
                         val primary = urls.firstOrNull().orEmpty()
                         if (primary.isEmpty()) continue
                         candidates.add(Candidate(protocolRank, formatRank, codecRank,

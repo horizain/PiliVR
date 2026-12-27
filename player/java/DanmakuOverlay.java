@@ -50,6 +50,9 @@ public final class DanmakuOverlay {
     private volatile long displayDelayMs = 0L;
     private volatile long activeCid;
     private Catalogue api;
+    // Serializes media changes, deferred dispatch and segment bookkeeping.
+    // Network I/O and surface operations always run outside this monitor.
+    private final PlaybackTiming.VodFetch vodFetch = new PlaybackTiming.VodFetch();
 
     private final Runnable drawTick = new Runnable() {
         @Override public void run() {
@@ -153,45 +156,58 @@ public final class DanmakuOverlay {
                 lastFrameUptimeMs, playbackRate);
     }
 
-    public void openVod(Video item, Catalogue api, long initialTimeMs) {
-        stopLiveClient();
+    private void cancelPendingVodFetch() {
+        Runnable r = vodFetch.cancel();
+        if (r != null) handler.removeCallbacks(r);
+    }
+
+    private int resetMediaLocked() {
+        cancelPendingVodFetch();
         int gen = generation.incrementAndGet();
-        engine.reset();
-        positionMs = Math.max(0, initialTimeMs);
-        clock.reset();
-        loggedFirstDraw = false;
-        synchronized (loadingSegments) {
-            loadingSegments.clear();
-            segmentRetryAt.clear();
-        }
-        activeCid = item != null ? item.getCid() : 0L;
+        activeMedia = false;
+        activeCid = 0L;
+        api = null;
         isLive = false;
-        this.api = api;
-        activeMedia = item != null && activeCid > 0L && api != null;
+        clock.reset();
+        engine.reset();
+        loadingSegments.clear();
+        segmentRetryAt.clear();
+        return gen;
+    }
+
+    public void openVod(Video item, Catalogue api, long initialTimeMs) {
         long startMs = Math.max(0L, initialTimeMs);
-        if (activeMedia && startMs > 0L) engine.seek(startMs);
+        synchronized (vodFetch) {
+            final int gen = resetMediaLocked();
+            positionMs = startMs;
+            loggedFirstDraw = false;
+            activeCid = item != null ? item.getCid() : 0L;
+            this.api = api;
+            activeMedia = activeCid > 0L && api != null;
+            if (activeMedia) {
+                if (startMs > 0L) engine.seek(startMs);
+                final int seg = (int) (startMs / DanmakuEngine.SEGMENT_MS) + 1;
+                Runnable fetch = vodFetch.defer(SystemClock.uptimeMillis(), () -> {
+                    if (gen == generation.get()) ensureSegmentLocked(seg);
+                });
+                handler.postDelayed(fetch, PlaybackTiming.VodFetch.DELAY_MS);
+            }
+        }
+        stopLiveClient();
         Log.i(TAG, "openVod cid=" + activeCid + " startMs=" + startMs + " active=" + activeMedia
             + " playing=" + playing + " enabled=" + config.getEnabled() + " surface=" + hasSurface());
         postClear();
-        if (!activeMedia || gen != generation.get()) return;
-        int seg = (int) (startMs / DanmakuEngine.SEGMENT_MS) + 1;
-        ensureSegment(seg);
-        if (seg != 1) ensureSegment(1);
-        kick();
+        if (activeMedia) kick();
     }
 
     public void openLive(Video item, Catalogue api) {
-        stopLiveClient();
-        final int gen = generation.incrementAndGet();
-        engine.reset();
-        synchronized (loadingSegments) {
-            loadingSegments.clear();
-            segmentRetryAt.clear();
+        final int gen;
+        synchronized (vodFetch) {
+            gen = resetMediaLocked();
+            isLive = true;
+            activeMedia = item != null && api != null && item.getRoomId() > 0L;
         }
-        activeCid = 0L;
-        isLive = true;
-        this.api = api;
-        activeMedia = item != null && api != null && item.getRoomId() > 0L;
+        stopLiveClient();
         postClear();
         if (!activeMedia) return;
         final long roomId = item.getRoomId();
@@ -203,10 +219,12 @@ public final class DanmakuOverlay {
                     if (info == null || shutdown || gen != generation.get() || !activeMedia) return;
                     client = new LiveDanmakuClient(info.getHost(), info.getPort(), info.getToken(), roomId,
                         info.getUid(), dm -> {
-                            if (activeMedia && gen == generation.get() && !shutdown)
-                                engine.pushLive(dm, SystemClock.uptimeMillis());
+                            synchronized (vodFetch) {
+                                if (activeMedia && gen == generation.get() && !shutdown)
+                                    engine.pushLive(dm, SystemClock.uptimeMillis());
+                            }
                             return Unit.INSTANCE;
-                        }, status -> Unit.INSTANCE);
+                        }, status -> Unit.INSTANCE, info.getHosts());
                     synchronized (liveLock) {
                         if (shutdown || gen != generation.get() || !activeMedia) {
                             client.stop();
@@ -214,8 +232,8 @@ public final class DanmakuOverlay {
                         }
                         if (liveClient != null) liveClient.stop();
                         liveClient = client;
+                        client.start();
                     }
-                    client.start();
                 } catch (Exception ex) {
                     if (client != null) client.stop();
                 }
@@ -225,30 +243,24 @@ public final class DanmakuOverlay {
     }
 
     public void onSeek(long timeMs) {
-        positionMs = Math.max(0, timeMs);
-        clock.reset();
-        engine.seek(Math.max(0L, timeMs));
-        if (!isLive && activeMedia) {
-            int seg = (int) (Math.max(0L, timeMs) / DanmakuEngine.SEGMENT_MS) + 1;
-            ensureSegment(seg);
-            ensureSegment(seg + 1);
+        final long target = Math.max(0L, timeMs);
+        synchronized (vodFetch) {
+            cancelPendingVodFetch();
+            positionMs = target;
+            clock.reset();
+            engine.seek(target);
+            if (!isLive && activeMedia) {
+                int seg = (int) (target / DanmakuEngine.SEGMENT_MS) + 1;
+                ensureSegmentLocked(seg);
+                ensureSegmentLocked(seg + 1);
+            }
         }
         kick();
     }
 
     public void close() {
+        synchronized (vodFetch) { resetMediaLocked(); }
         stopLiveClient();
-        generation.incrementAndGet();
-        activeMedia = false;
-        isLive = false;
-        activeCid = 0L;
-        api = null;
-        clock.reset();
-        engine.reset();
-        synchronized (loadingSegments) {
-            loadingSegments.clear();
-            segmentRetryAt.clear();
-        }
         postClear();
     }
 
@@ -275,22 +287,21 @@ public final class DanmakuOverlay {
         }
     }
 
-    private void ensureSegment(int seg) {
+    private void ensureSegmentLocked(int seg) {
         if (seg < 1 || shutdown || isLive || !activeMedia) return;
         final long cid = activeCid;
         final Catalogue catalog = api;
         if (cid <= 0L || catalog == null) return;
         final int gen = generation.get();
-        synchronized (loadingSegments) {
-            if (loadingSegments.contains(seg) || engine.hasSegment(seg)) return;
-            Long retry = segmentRetryAt.get(seg);
-            if (retry != null && retry > SystemClock.uptimeMillis()) return;
-            loadingSegments.add(seg);
-        }
+        if (loadingSegments.contains(seg) || engine.hasSegment(seg)) return;
+        Long retry = segmentRetryAt.get(seg);
+        if (retry != null && retry > SystemClock.uptimeMillis()) return;
+        loadingSegments.add(seg);
         try {
             networkExecutor.execute(() -> {
                 boolean ok = false;
                 try {
+                    if (gen != generation.get()) return;
                     List<DanmakuItem> items = null;
                     try {
                         byte[] bytes = catalog.danmakuSegment(cid, seg);
@@ -299,7 +310,7 @@ public final class DanmakuOverlay {
                     } catch (Exception ex) {
                         Log.w(TAG, "seg.so failed cid=" + cid + " seg=" + seg + ": " + ex.getMessage());
                     }
-                    if ((items == null || items.isEmpty()) && seg == 1) {
+                    if ((items == null || items.isEmpty()) && seg == 1 && gen == generation.get()) {
                         try {
                             byte[] xml = catalog.danmakuListXml(cid);
                             if (xml != null && xml.length > 0)
@@ -308,27 +319,28 @@ public final class DanmakuOverlay {
                             Log.w(TAG, "list.so failed cid=" + cid + ": " + ex.getMessage());
                         }
                     }
-                    if (gen == generation.get() && activeMedia && !isLive) {
+                    synchronized (vodFetch) {
+                        if (gen != generation.get()) return;
                         if (items != null) {
-                            Log.i(TAG, "loaded cid=" + cid + " seg=" + seg + " items=" + items.size());
                             engine.loadSegment(seg, items);
                             ok = true;
-                            kick();
-                        } else {
-                            Log.w(TAG, "empty/failed cid=" + cid + " seg=" + seg);
                         }
-                    } else ok = true;
+                    }
+                    if (ok) kick();
+                    else Log.w(TAG, "empty/failed cid=" + cid + " seg=" + seg);
                 } catch (Exception ex) {
                     Log.w(TAG, "ensureSegment unexpected cid=" + cid + " seg=" + seg, ex);
                 } finally {
-                    synchronized (loadingSegments) {
-                        loadingSegments.remove(seg);
-                        if (!ok) segmentRetryAt.put(seg, SystemClock.uptimeMillis() + 15000L);
+                    synchronized (vodFetch) {
+                        if (gen == generation.get()) {
+                            loadingSegments.remove(seg);
+                            if (!ok) segmentRetryAt.put(seg, SystemClock.uptimeMillis() + 15000L);
+                        }
                     }
                 }
             });
         } catch (RuntimeException ex) {
-            synchronized (loadingSegments) { loadingSegments.remove(seg); }
+            loadingSegments.remove(seg);
         }
     }
 
@@ -341,9 +353,17 @@ public final class DanmakuOverlay {
             int width = logicalWidth;
             List<ActiveDanmaku> items = null;
             if (!clearOnly) {
-                long now = isLive ? SystemClock.uptimeMillis() : smoothVodTimeMs();
-                int seg = (int) (Math.max(0L, now) / DanmakuEngine.SEGMENT_MS) + 1;
-                if (!isLive) ensureSegment(seg);
+                final long now;
+                synchronized (vodFetch) {
+                    now = isLive ? SystemClock.uptimeMillis() : smoothVodTimeMs();
+                    if (!isLive && vodFetch.ready(SystemClock.uptimeMillis())) {
+                        int seg = (int) (now / DanmakuEngine.SEGMENT_MS) + 1;
+                        ensureSegmentLocked(seg);
+                        if (now % DanmakuEngine.SEGMENT_MS >= DanmakuEngine.SEGMENT_MS - 60_000L) {
+                            ensureSegmentLocked(seg + 1);
+                        }
+                    }
+                }
                 items = engine.step(now, width, HEIGHT, cfg, (text, px) -> {
                     fillPaint.setTextSize(px);
                     return fillPaint.measureText(text);

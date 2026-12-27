@@ -95,10 +95,13 @@ object Web {
         val safe = poster(raw)
         if (safe.isEmpty()) throw Problem("封面不可用")
         val c = connect(safe)
+        var ok = false
         return try {
             if (c.responseCode != 200 || c.contentLength > 6_000_000) throw Problem("无法加载封面")
-            read(c.inputStream, 6_000_000)
-        } finally { c.disconnect() }
+            val data = read(c.inputStream, 6_000_000)
+            ok = true
+            data
+        } finally { if (!ok) c.disconnect() }
     }
     fun encode(s: String): String = URLEncoder.encode(s,"UTF-8").replace("+","%20")
         .replace("*","%2A").replace("%7E","~")
@@ -149,15 +152,27 @@ internal object FirstParty {
     }
 }
 
-class BiliHttp(private val vault: SessionVault? = null) {
+class BiliHttp @JvmOverloads constructor(
+    private val vault: SessionVault? = null,
+    private val nanoTime: () -> Long = System::nanoTime
+) {
     private val mix = intArrayOf(46,47,18,2,53,8,23,32,15,50,10,31,58,3,45,35,
         27,43,5,49,33,9,42,19,29,28,14,39,12,38,41,13)
     private val filtered = Regex("[!'()*]")
     private val configurationLock=Any()
-    private val cookieLock=Any()
     @Volatile private var wbiState: Pair<Long, String> = -1L to ""
+    private var buvidAttemptAt: Long? = null
     private var generation = 0
-    @Volatile private var cookies = FirstParty.jar()
+    private var cookies = FirstParty.jar()
+
+    // Login can replace the jar without changing the QR generation. Capture
+    // both under the same short lock as clear(), never across network I/O.
+    private class Session(val generation: Int, val jar: CookieManager)
+    @Synchronized private fun session() = Session(generation, cookies)
+    @Synchronized private fun receive(request: Session, uri: URI, headers: List<String>) {
+        if (request.generation == generation && request.jar === cookies)
+            FirstParty.receive(cookies, uri, headers)
+    }
 
     init {
         // Only restore response headers issued directly to this installation by passport.
@@ -175,14 +190,19 @@ class BiliHttp(private val vault: SessionVault? = null) {
         generation++
         cookies = FirstParty.jar()
         wbiState = -1L to ""
+        buvidAttemptAt = null
         vault?.write("")
     }
-    @Synchronized fun cancelLogin() { generation++ }
+    @Synchronized fun cancelLogin() {
+        generation++
+        buvidAttemptAt = null
+    }
     @Synchronized fun loginGeneration() = generation
     @Synchronized private fun accept(headers: List<String>, attempt: Int) {
         if (attempt != generation) throw InterruptedException()
         val next = FirstParty.passport(headers)
         cookies = next
+        buvidAttemptAt = null
         val now = System.currentTimeMillis()
         val max = next.cookieStore.cookies.filter { it.maxAge > 0 }.minOfOrNull { it.maxAge } ?: 0L
         if (max > 0) {
@@ -191,14 +211,14 @@ class BiliHttp(private val vault: SessionVault? = null) {
         } else vault?.write("")
     }
 
-    private fun call(url: String, login: Int = -1, form: Map<String, Any>? = null): JSONObject {
+    private fun call(url: String, login: Int = -1, form: Map<String, Any>? = null,
+                     request: Session = session()): JSONObject {
         require(url.startsWith(Web.API + "/") || url.startsWith(Web.LIVE_API + "/") || url.startsWith(Web.PASSPORT))
         val c = Web.connect(url)
         val uri = URI(url)
-        val session = cookies
         val firstPartyApi = url.startsWith(Web.API + "/") || url.startsWith(Web.LIVE_API + "/")
         if (firstPartyApi) {
-            val requestCookies=synchronized(cookieLock){session.get(uri, emptyMap())}
+            val requestCookies=synchronized(this){request.jar.get(uri, emptyMap())}
             for ((k, values) in requestCookies) {
                 if (values.isNotEmpty()) c.setRequestProperty(k, values.joinToString("; "))
             }
@@ -212,6 +232,7 @@ class BiliHttp(private val vault: SessionVault? = null) {
             c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
             c.setFixedLengthStreamingMode(formBody.size)
         }
+        var ok = false
         try {
             if (formBody != null) {
                 c.outputStream.use { it.write(formBody) }
@@ -220,16 +241,57 @@ class BiliHttp(private val vault: SessionVault? = null) {
             if (status != 200) throw Problem("服务暂时不可用  ·  HTTP $status", status)
             val input = if (c.contentEncoding.equals("gzip",true)) GZIPInputStream(c.inputStream) else c.inputStream
             val result = JSONObject(String(Web.read(input, 6_000_000), Charsets.UTF_8))
+            ok = true
             val h = c.headerFields.entries.filter { it.key.equals("Set-Cookie", true) }.flatMap { it.value }
             if (login >= 0 && result.optInt("code",-1) == 0 && result.optJSONObject("data")?.optInt("code",-1) == 0) {
                 accept(h, login)
             } else if (firstPartyApi && h.isNotEmpty()) {
-                synchronized(cookieLock){FirstParty.receive(session,uri,h)}
+                receive(request, uri, h)
             }
             return result
-        } finally { c.disconnect() }
+        } finally { if (!ok) c.disconnect() }
     }
-    fun nav() = call(Web.API + "/x/web-interface/nav")
+    private fun cacheWbi(result: JSONObject, now: Long = System.currentTimeMillis() / 1000): String {
+        val img = result.optJSONObject("data")?.optJSONObject("wbi_img") ?: return ""
+        fun file(k: String) = img.optString(k).substringAfterLast('/').substringBefore('.')
+        val src = file("img_url") + file("sub_url")
+        if (src.length < 64) return ""
+        val mixKey = mix.map { src[it] }.joinToString("")
+        val day = (now + 28800) / 86400
+        wbiState = day to mixKey
+        return mixKey
+    }
+    @Synchronized private fun hasBuvid(): Boolean =
+        cookies.cookieStore.cookies.any { it.name.equals("buvid3", true) && !it.value.isNullOrBlank() }
+
+    private fun ensureBuvid(force: Boolean = false) {
+        if (vault == null || hasBuvid()) return
+        synchronized(configurationLock) {
+            val request = synchronized(this) {
+                val now = nanoTime()
+                val last = buvidAttemptAt
+                if (hasBuvid() || (!force && last != null && now - last < 30_000_000_000L)) return
+                buvidAttemptAt = now
+                session()
+            }
+            runCatching {
+                val data = call(Web.API + "/x/frontend/finger/spi", request = request)
+                    .optJSONObject("data") ?: return@runCatching
+                val b3 = data.str("b_3")
+                val b4 = data.str("b_4")
+                val headers = mutableListOf<String>()
+                if (b3.isNotBlank()) headers.add("buvid3=$b3; Domain=.bilibili.com; Path=/")
+                if (b4.isNotBlank()) headers.add("buvid4=$b4; Domain=.bilibili.com; Path=/")
+                if (headers.isNotEmpty()) receive(request, FirstParty.profile, headers)
+            }
+        }
+    }
+    fun nav(): JSONObject {
+        val result = call(Web.API + "/x/web-interface/nav")
+        val code = result.optInt("code", -1)
+        if (code == 0 || code == -101) cacheWbi(result)
+        return result
+    }
     fun passport(op: String, params: Map<String,Any>, login: Int = -1): JSONObject =
         checked(call(Web.PASSPORT + op + (if (params.isEmpty()) "" else "?" + Web.query(params)),login))
             .getJSONObject("data")
@@ -243,12 +305,13 @@ class BiliHttp(private val vault: SessionVault? = null) {
         return synchronized(configurationLock) {
             val current = wbiState
             if (current.first == day && current.second.isNotEmpty()) return@synchronized current.second
-            val img = nav().optJSONObject("data")?.optJSONObject("wbi_img") ?: throw Problem("无法取得视频服务配置")
-            fun file(k: String) = img.optString(k).substringAfterLast('/').substringBefore('.')
-            val src = file("img_url") + file("sub_url")
-            if (src.length < 64) throw Problem("请稍后刷新视频服务")
-            val mixKey = mix.map { src[it] }.joinToString("")
-            wbiState = day to mixKey
+            val res = nav()
+            val mixKey = cacheWbi(res, now)
+            if (mixKey.isEmpty()) {
+                val img = res.optJSONObject("data")?.optJSONObject("wbi_img")
+                if (img == null) throw Problem("无法取得视频服务配置")
+                throw Problem("请稍后刷新视频服务")
+            }
             mixKey
         }
     }
@@ -273,6 +336,7 @@ class BiliHttp(private val vault: SessionVault? = null) {
         throw Problem("$text  ·  $code", code)
     }
     fun get(path: String, params: Map<String,Any> = emptyMap(), wbi: Boolean = false): JSONObject {
+        if (wbi) ensureBuvid()
         fun raw(): JSONObject {
             val query = if (wbi) signed(params) else Web.query(params)
             return call(Web.API + path + (if (query.isEmpty()) "" else "?$query"))
@@ -280,12 +344,14 @@ class BiliHttp(private val vault: SessionVault? = null) {
         val first = raw()
         val code = first.optInt("code", -1)
         if (wbi && (code == -403 || code == -352)) {
+            if (code == -352 && !hasBuvid()) ensureBuvid(force = true)
             wbiState = -1L to ""
             return checked(raw())
         }
         return checked(first)
     }
     fun getLive(path: String, params: Map<String,Any>, signed: Boolean = false): JSONObject {
+        if (signed) ensureBuvid()
         fun raw(): JSONObject {
             val query = if (signed) signed(params) else Web.query(params)
             return call(Web.LIVE_API + path + (if (query.isEmpty()) "" else "?$query"))
@@ -293,6 +359,7 @@ class BiliHttp(private val vault: SessionVault? = null) {
         val first = raw()
         val code = first.optInt("code", -1)
         if (signed && (code == -403 || code == -352)) {
+            if (code == -352 && !hasBuvid()) ensureBuvid(force = true)
             wbiState = -1L to ""
             return checked(raw())
         }
@@ -304,18 +371,20 @@ class BiliHttp(private val vault: SessionVault? = null) {
         val url = Web.API + path + (if (query.isEmpty()) "" else "?$query")
         val c = Web.connect(url)
         val uri = URI(url)
-        val session = cookies
+        val request = session()
+        var ok = false
         try {
-            val requestCookies = synchronized(cookieLock) { session.get(uri, emptyMap()) }
+            val requestCookies = synchronized(this) { request.jar.get(uri, emptyMap()) }
             for ((k, values) in requestCookies) {
                 if (values.isNotEmpty()) c.setRequestProperty(k, values.joinToString("; "))
             }
             c.setRequestProperty("Accept-Encoding", "gzip, deflate")
             val status = c.responseCode
             val h = c.headerFields.entries.filter { it.key.equals("Set-Cookie", true) }.flatMap { it.value }
-            if (h.isNotEmpty()) synchronized(cookieLock) { FirstParty.receive(session, uri, h) }
+            if (h.isNotEmpty()) receive(request, uri, h)
             if (status != 200) throw Problem("弹幕服务暂时不可用  ·  HTTP $status", status)
             val rawBody = Web.read(c.inputStream, maxBytes)
+            ok = true
             val encoding = c.contentEncoding.orEmpty()
             val body = when {
                 encoding.equals("gzip", true) || (rawBody.size > 2 &&
@@ -331,13 +400,12 @@ class BiliHttp(private val vault: SessionVault? = null) {
                 if (json != null && json.has("code")) checked(json)
             }
             return body
-        } finally { c.disconnect() }
+        } finally { if (!ok) c.disconnect() }
     }
-    fun csrf(): String = synchronized(cookieLock) {
+    @Synchronized fun csrf(): String =
         cookies.cookieStore.cookies.firstOrNull {
             it.name.equals("bili_jct", true) && !it.value.isNullOrBlank()
         }?.value.orEmpty()
-    }
     fun post(path: String, form: Map<String,Any>): JSONObject {
         val token = csrf()
         if (token.isEmpty()) throw Problem("请先登录 B 站", -101)

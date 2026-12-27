@@ -63,7 +63,7 @@ final class Playback implements Av1Video.Listener {
         ArrayList<String> options=new ArrayList<>();
         Collections.addAll(options,"--no-video-title-show","--no-osd","--no-sub-autodetect-file",
                 "--quiet","--http-user-agent="+Web.USER_AGENT,"--http-referrer="+Web.REFERRER,
-                "--network-caching=1500",
+                "--network-caching=750",
                 "--file-caching=350","--aout=android_audiotrack","--vout=android-opaque,android-display,any",
                 "--android-display-chroma=RV32");
         engine=new LibVLC(app,options);
@@ -216,7 +216,12 @@ final class Playback implements Av1Video.Listener {
                 film=new Media(engine,Uri.parse(network.getVideo()));
                 film.addOption(":http-referrer="+Web.REFERRER);
                 film.addOption(":http-user-agent="+Web.USER_AGENT);
-                film.addOption(":network-caching=1500");
+                if(isLive){
+                    film.addOption(":network-caching=500");
+                    film.addOption(":live-caching=500");
+                }else{
+                    film.addOption(":network-caching=750");
+                }
                 if(!network.getAudio().isEmpty()){
                     film.addSlave(new IMedia.Slave(IMedia.Slave.Type.Audio,4,network.getAudio()));
                 }

@@ -23,10 +23,11 @@ import com.google.zxing.qrcode.QRCodeWriter
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 
-/** Decode visible and prefetched covers off main; all cache mutations and repaint callbacks run on main. */
+/** Decode and cache files off main. Only the bitmap LRU and repaints run on main. */
 internal class Covers(val app: MainActivity) {
     private val pool=Executors.newFixedThreadPool(6)
     private val localPool=Executors.newSingleThreadExecutor()
+    private val disk=CoverCache(app.cacheDir.resolve("covers"))
     private val cache=object: LruCache<String,Bitmap>(48*1024*1024) {
         override fun sizeOf(key:String,value:Bitmap)=value.allocationByteCount
     }
@@ -61,7 +62,7 @@ internal class Covers(val app: MainActivity) {
             (if (file) localPool else pool).execute {
                 if(closed) return@execute
                 val image=try {
-                    if(file) local(ref) else CoverDecoder.decode(Web.image(ref))
+                    if(file) local(ref) else disk.load(ref) { CoverDecoder.decode(it) }
                 } catch (e:Exception) {
                     // Do not log URLs, file paths, titles or response contents.
                     Log.i("PiliPlayer","COVER retry local=$file type=${e.javaClass.simpleName}")

@@ -13,16 +13,20 @@ class Shelf(private val prefs: Preferences) {
     private fun array(key: String): JSONArray = runCatching { JSONArray(prefs.get(key)) }.getOrElse { JSONArray() }
     private fun restore(key: String): MutableList<Video> = array(key).objects().mapNotNull {
         val id = it.str("id")
-        if (id != "demo" && !id.startsWith("content://") && !Bili.idPattern.matches(id)) null
+        val live = it.optBoolean("live", false) || id.startsWith("live:")
+        val roomId = it.num("roomId")
+        if (id != "demo" && !id.startsWith("content://") && !Bili.idPattern.matches(id) && !(live && roomId > 0)) null
         else Video(id,it.str("title"),it.str("by"),Web.poster(it.str("image")),it.num("seconds"),
-            it.num("views"),it.num("cid"),it.optInt("part",1),it.num("time"),it.str("sub"))
+            it.num("views"),it.num("cid"),it.optInt("part",1),it.num("time"),it.str("sub"),
+            isLive = live, roomId = roomId, aid = it.num("aid"))
     }.toMutableList()
     private fun store(key: String, items: List<Video>) {
         val out = JSONArray()
         items.forEach {
             out.put(JSONObject().put("id",it.id).put("title",it.title).put("by",it.creator)
                 .put("image",Web.poster(it.poster)).put("seconds",it.duration).put("views",it.views)
-                .put("cid",it.cid).put("part",it.part).put("time",it.position).put("sub",it.subtitle))
+                .put("cid",it.cid).put("part",it.part).put("time",it.position).put("sub",it.subtitle)
+                .put("aid",it.aid).put("live",it.isLive).put("roomId",it.roomId))
         }
         prefs.put(key,out.toString())
     }
@@ -143,7 +147,9 @@ class Shelf(private val prefs: Preferences) {
     fun progress(video: Video): Video {
         val past = history.firstOrNull { it.id == video.id } ?: return video
         return if (video.cid != 0L && past.cid != video.cid && video.part > 1) video else
-            video.copy(cid=if (past.cid > 0) past.cid else video.cid,part=past.part,position=past.position,
-                duration=if (past.duration > 0) past.duration else video.duration,subtitle=past.subtitle)
+            video.copy(aid=if (video.aid > 0) video.aid else past.aid,
+                cid=if (past.cid > 0) past.cid else video.cid,part=past.part,position=past.position,
+                duration=if (past.duration > 0) past.duration else video.duration,
+                subtitle=if (past.subtitle.isNotEmpty()) past.subtitle else video.subtitle)
     }
 }

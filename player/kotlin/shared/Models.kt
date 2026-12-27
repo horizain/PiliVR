@@ -47,7 +47,8 @@ data class Feed(val videos: List<Video>, val more: Boolean = false, val cursor: 
 
 data class Region(val rid: Int, val name: String)
 data class LiveArea(val id: Int, val name: String)
-data class LiveDanmuInfo(val token: String, val host: String, val port: Int, val uid: Long)
+data class LiveDanmuInfo(val token: String, val host: String, val port: Int, val uid: Long,
+                         val hosts: List<Pair<String, Int>> = listOf(host to port))
 
 object BiliCatalog {
     val regions = listOf(
@@ -100,7 +101,9 @@ interface Catalogue {
     fun danmakuListXml(cid: Long): ByteArray = ByteArray(0)
     fun reportHistory(aid: Long, cid: Long, progressSec: Long) {}
     fun toggleLike(aid: Long, like: Boolean): Boolean = false
+    fun hasLiked(aid: Long): Boolean = false
     fun addCloudLater(bvid: String): Boolean = false
+    fun removeCloudLater(aid: Long): Boolean = false
 }
 
 fun duration(seconds: Long): String {
