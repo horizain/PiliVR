@@ -13,6 +13,249 @@ static void check(bool ok,const char* message){
     if(!ok){std::fprintf(stderr,"FAIL %s\n",message);std::exit(1);}
 }
 
+// Exercise the XR transaction with a clock in place of the GLES fence handle.
+struct TestRing {
+    static constexpr int64_t ms=1000000,start=1000*ms,tick=13888889; // 72 Hz
+    struct Frame {
+        uint64_t id=0;
+        int stream=0,epoch=0;
+        MovieFrame kind=MovieFrame::Direct;
+        int64_t readyAt=0;
+        int64_t* fence=nullptr;
+    };
+    std::array<Frame,10> frames{};
+    int stream=1,epoch=1,latest=-1,reading=-1;
+    bool frameRingClosing=false,consumerFencePending=false;
+    uint64_t produced=0,consumed=0;
+    MovieLatch movie;
+    MotionDelivery delivery;
+    int polls=0;
+
+    Frame& publish(MovieFrame kind,int64_t readyAt){
+        latest=int(produced%frames.size());
+        auto& f=frames[latest];
+        check(latest!=reading&&(!f.id||f.id<=consumed||f.stream!=stream||f.epoch!=epoch),
+              "producer overwrote a reader or pending output");
+        f={++produced,stream,epoch,kind,readyAt,&f.readyAt};
+        return f;
+    }
+
+    bool present(int64_t when,bool playing=true,bool buffered=false){
+        if(!movie.canLatch(*this))return false;
+        const bool direct=latest<0||frames[latest].kind==MovieFrame::Direct;
+        const MovieTick timing{when,tick,(direct?40:20)*ms,!direct&&playing,buffered,direct};
+        const auto old=movie;
+        const auto before=consumed;
+        const auto deferred=delivery.fenceDeferredTicks;
+        const Frame* probed=nullptr;
+        int64_t* taken=nullptr;
+        MovieFence result=MovieFence::Ready;
+        const bool selected=movie.latch(*this,timing,delivery,taken,[&](const Frame& f){
+            check(!probed,"more than one fence poll per XR tick");
+            ++polls;
+            probed=&f;
+            if(!f.fence||*f.fence<0)return result=MovieFence::Failed;
+            return result=when<*f.fence?MovieFence::Pending:MovieFence::Ready;
+        });
+        check(reading==movie.slot,"reader and XR slot disagree");
+        check(delivery.fenceDeferredTicks==deferred+(result==MovieFence::Pending),"deferred tick count");
+        if(result==MovieFence::Pending){
+            check(!selected&&!taken&&probed->fence==&probed->readyAt,"timeout stole the producer fence");
+            const auto prior=(stream==old.stream&&epoch==old.epoch)?old:MovieLatch{};
+            check(reading==prior.slot&&movie.displayedId==prior.displayedId&&consumed==before,
+                  "timeout moved the reader or consumed an output");
+            check(movie.base==prior.base&&movie.baseProduced==prior.baseProduced&&movie.basePeriod==prior.basePeriod,
+                  "timeout changed the direct clock");
+            check(movie.motionClock.deadline()==prior.motionClock.deadline(),"timeout advanced motion deadline");
+        }else if(selected){
+            const auto& f=frames[reading];
+            check(f.id==movie.displayedId&&consumed==std::max(before,f.id)&&f.readyAt<=when,
+                  "selected an unfinished or incorrect output");
+            check(!f.fence&&(!probed||(probed==&f&&taken==&f.readyAt)),"incorrect fence transfer");
+        }
+        return selected;
+    }
+};
+
+static void testConsumerFences(){
+    using Tracker=ConsumerFenceTracker;
+    using Status=Tracker::Status;
+    constexpr auto t=TestRing::start,p=TestRing::tick;
+    TestRing ring;
+    Tracker tracker;
+    check(!tracker.pending(),"reader started with a pending fence");
+    ring.publish(MovieFrame::Direct,t);
+    check(ring.present(t),"initial consumer reader");
+    const int pinned=ring.reading;
+    ++ring.epoch;
+    auto& next=ring.publish(MovieFrame::Direct,t+p);
+    for(unsigned i=1;i<Tracker::kMaxFailures;++i){
+        check(tracker.failure()==Status::Retry&&tracker.pending(),"transient consumer fence failure");
+        ring.consumerFencePending=tracker.pending();
+        check(!ring.present(t+i*p)&&ring.reading==pinned&&ring.movie.slot==pinned,
+              "seek released an unfenced reader");
+        check(ring.polls==1&&ring.consumed==1&&next.fence,"pending reader consumed a new frame");
+    }
+    tracker.success();
+    ring.consumerFencePending=tracker.pending();
+    check(!tracker.pending()&&ring.present(t+Tracker::kMaxFailures*p)&&ring.reading==ring.latest&&
+          ring.consumed==2,"consumer fence recovery failed to release the old reader");
+
+    // Success must restore the full retry budget, even after a long failure run.
+    const int recovered=ring.reading;
+    const auto later=t+(Tracker::kMaxFailures+4)*p;
+    ring.publish(MovieFrame::Direct,later);
+    for(unsigned i=1;i<=Tracker::kMaxFailures;++i){
+        const auto expected=i==Tracker::kMaxFailures?Status::Exhausted:Status::Retry;
+        check(tracker.failure()==expected&&tracker.pending(),"incorrect consumer fence retry bound");
+        ring.consumerFencePending=tracker.pending();
+        check(!ring.present(later+i*p)&&ring.reading==recovered&&ring.movie.slot==recovered&&ring.polls==2,
+              "persistent failure unpinned the reader before shutdown");
+    }
+    check(tracker.failure()==Status::Exhausted,"exhausted reader resumed without a fence");
+}
+
+static void testClosingRing(){
+    constexpr auto t=TestRing::start,p=TestRing::tick;
+    TestRing ring;
+    ring.publish(MovieFrame::Direct,t);
+    check(ring.present(t),"initial reader before close");
+    auto& next=ring.publish(MovieFrame::Direct,t+p);
+    ring.frameRingClosing=true;
+    check(!ring.present(t+4*p)&&ring.movie.slot==-1&&ring.reading==-1,"closing ring kept a reader");
+    check(!ring.present(t+5*p)&&ring.polls==1&&ring.consumed==1&&next.fence,
+          "closing ring polled or consumed a new frame");
+}
+
+static void testFenceDelay(bool motion,int delayMs){
+    using Kind=MovieFrame;
+    constexpr auto start=TestRing::start,tick=TestRing::tick,ms=TestRing::ms;
+    const int64_t delay=delayMs*ms;
+    TestRing ring;
+    // Align publication with a due XR tick. Each retry must select the very
+    // first eligible tick, including when the first frame has no predecessor.
+    int64_t now=start;
+    for(auto kind:{motion?Kind::Unpaired:Kind::Direct,motion?Kind::Midpoint:Kind::Direct,
+                   motion?Kind::Source:Kind::Direct}){
+        auto& f=ring.publish(kind,now+delay);
+        const auto polls=ring.polls;
+        const int holds=int((delay+tick-1)/tick);
+        for(int i=0;i<holds;++i){
+            check(!ring.present(now),"early latch during simulated GPU delay");
+            now+=tick;
+        }
+        check(ring.present(now)&&ring.movie.displayedId==f.id,"ready output missed its next eligible tick");
+        check(ring.polls==polls+holds+1,"fence not retried once per tick");
+        now+=(motion?2:3)*tick;
+    }
+    ring.delivery.nextWindow();
+    check(!ring.delivery.fenceDeferredTicks,"deferred ticks leaked into next reporting window");
+
+    // Continuous 25/50 fps publication, independent of the XR phase. Include
+    // overlapping in-flight renders and several complete turns of the ring.
+    TestRing stream;
+    const int64_t period=(motion?20:40)*ms;
+    const uint64_t count=motion?251:126;
+    for(int i=0;i<72*6;++i){
+        const auto when=start+i*tick;
+        while(stream.produced<count&&start+stream.produced*period<=uint64_t(when)){
+            const auto kind=!motion?Kind::Direct:stream.produced%2?Kind::Midpoint:Kind::Source;
+            stream.publish(kind,start+int64_t(stream.produced)*period+delay);
+        }
+        const auto last=stream.consumed;
+        if(stream.present(when)){
+            check(stream.consumed==last+1,"skipped an output during steady playback");
+            const auto& f=stream.frames[stream.reading];
+            stream.delivery.record(f.id,f.stream,f.epoch,f.kind,when,tick);
+        }
+    }
+    check(stream.consumed==count&&!stream.delivery.omitted,"delayed stream did not drain");
+    if(motion)check(stream.delivery.pairs==125,"midpoint/source pairing lost under delay");
+}
+
+static void testFenceTransitions(){
+    using Kind=MovieFrame;
+    constexpr auto t=TestRing::start,p=TestRing::tick;
+    TestRing ring;
+    ring.publish(Kind::Source,t);
+    check(ring.present(t),"prime motion deadline");
+    ring.publish(Kind::Midpoint,t+4*p);
+    ring.publish(Kind::Source,t+2*p);
+    check(!ring.present(t+p)&&ring.polls==1,"polled a frame before its deadline");
+    check(!ring.present(t+2*p)&&!ring.present(t+3*p),"source bypassed an unfinished midpoint");
+    check(ring.present(t+4*p)&&ring.consumed==2,"late midpoint lost");
+    check(ring.present(t+5*p)&&ring.consumed==3,"source did not follow late midpoint");
+    ring.publish(Kind::Cut,t+8*p);
+    check(!ring.present(t+7*p)&&ring.movie.motionClock.deadline(),"pending cut reset the phase");
+    check(ring.present(t+8*p)&&!ring.movie.motionClock.deadline(),"completed cut did not reset phase");
+
+    ring.publish(Kind::Source,t+9*p);
+    check(ring.present(t+9*p),"post-cut frame");
+    ring.publish(Kind::Source,t+11*p);
+    check(!ring.present(t+10*p,false)&&ring.movie.motionClock.deadline(),"pause committed unfinished output");
+    check(ring.present(t+11*p,false)&&!ring.movie.motionClock.deadline(),"pause did not commit ready output");
+    check(!ring.present(t+12*p,false),"pause consumed an output twice");
+    FilmPicture picture{ring.consumed,7};
+    ring.publish(Kind::Midpoint,t+20*p);
+    check(!ring.present(t+13*p),"resume bypassed pending output");
+    ++ring.epoch;
+    ring.publish(Kind::Unpaired,t+15*p);
+    check(!ring.present(t+14*p)&&ring.reading<0&&!ring.movie.displayedId,"seek retained old slot");
+    picture.retain(7);
+    check(picture.id&&ring.present(t+15*p)&&ring.consumed==ring.produced,"seek lost held copy or first new frame");
+    ++ring.stream;
+    check(!ring.present(t+16*p)&&ring.reading<0,"stream replacement without a publication");
+    picture.retain(8);
+    ring.publish(Kind::Direct,t+18*p);
+    check(!picture.id&&!ring.present(t+17*p)&&ring.reading<0,"previous film leaked into new stream");
+    check(ring.present(t+18*p),"new stream failed to start");
+    picture={ring.consumed,8};
+    picture.retain(0);
+    ring.movie.slot=ring.reading=-1; // The menu releases the slot and both film layers.
+    const auto polls=ring.polls;
+    check(!picture.id&&ring.present(t+19*p)&&ring.polls==polls,"menu re-entry polled a consumed fence");
+
+    TestRing buffered;
+    buffered.publish(Kind::Unpaired,t);
+    check(buffered.present(t,true,true),"first ordered frame");
+    buffered.publish(Kind::Midpoint,t);
+    check(!buffered.present(t+p,true,true)&&buffered.movie.motionClock.deadline(),"lost idle buffering tick");
+    check(buffered.present(t+3*p,true,true),"idle tick failed to preserve ordered deadline");
+}
+
+static void testFullRingAndFailedFences(){
+    using Kind=MovieFrame;
+    constexpr auto t=TestRing::start,p=TestRing::tick;
+    for(bool motion:{false,true}){
+        TestRing ring;
+        ring.publish(motion?Kind::Source:Kind::Direct,t);
+        check(ring.present(t),"initial full-ring reader");
+        for(int id=2;id<=10;++id)
+            ring.publish(!motion?Kind::Direct:id%2?Kind::Source:Kind::Midpoint,t+4*p);
+        for(int i=1;i<=3;++i)check(!ring.present(t+i*p),"saturated ring accepted unfinished output");
+        check(ring.present(t+4*p)&&ring.consumed==(motion?2u:7u),"wrong recovery from full ring");
+        if(!motion){
+            check(ring.movie.base==t+4*p&&ring.movie.baseProduced==7,"direct catch-up anchored to a timeout");
+            continue;
+        }
+        ring.publish(Kind::Source,t+8*p);
+        check(ring.present(t+5*p)&&ring.consumed==3,"short backlog lost source");
+        ring.publish(Kind::Midpoint,t+8*p);
+        check(ring.present(t+6*p)&&ring.consumed==4,"short backlog lost midpoint");
+        ring.publish(Kind::Source,t+8*p);
+        check(!ring.present(t+7*p),"pair shedding bypassed fence");
+        check(ring.present(t+8*p)&&ring.consumed==11,"sustained overload failed to shed whole pairs");
+    }
+    for(bool missing:{false,true}){
+        TestRing ring;
+        auto& bad=ring.publish(Kind::Direct,-1);
+        if(missing)bad.fence=nullptr;
+        check(!ring.present(t)&&!bad.id&&!bad.fence&&!ring.consumed&&ring.reading<0,"bad producer fence accepted");
+        ring.publish(Kind::Direct,t+p);
+        check(ring.present(t+p)&&ring.consumed==2,"bad fence wedged next publication");
+    }
+}
+
 // Model both back-to-back draws (a busy worker) and the split source pass.
 // Repeated XR ticks do not count as new video.
 static void simulate(double fps,int hz,int lostPerThousand,int jitterUs,bool split,bool buffered=false){
@@ -132,7 +375,57 @@ static void economyDisplay(int hz){
     check(hz==72?std::abs(singles-int(last/5))<4:singles==0,"incorrect fraction of single-tick holds");
 }
 
+static void testSurfaceClock(){
+    constexpr int64_t ms=1000000,period=33333333;
+    // Timed releases interspersed with media timestamps from the same
+    // 30 fps stream. A one-frame excursion must not cause two hard cuts.
+    constexpr int64_t anchor=48216560515000LL-2*period;
+    auto prime=[&](){
+        SurfaceClock c;
+        for(int i=-6;i<=0;++i){
+            const int64_t t=anchor+i*period;
+            check(c.push(t,t+4*ms,period,true)==t && !c.bridged,"timed source changed");
+        }
+        return c;
+    };
+    auto c=prime();
+    check(c.push(27200001000LL,anchor+period+4*ms,period,true)==anchor+period && c.bridged,
+          "media PTS excursion");
+    check(c.push(48216560515000LL,anchor+2*period+4*ms,period,true)==48216560515000LL && c.bridged,
+          "timed PTS return");
+    for(int i=3;i<=305;++i){
+        const int64_t t=anchor+i*period;
+        const int64_t raw=i%5<2?t:27200001000LL+(i-1)*period;
+        check(c.push(raw,t+5*ms,period,true)==t,"switches must not accumulate drift");
+    }
+    check(c.push(31000001000LL,anchor+306*period,period,true)==31000001000LL && !c.bridged,
+          "a known alternate clock cannot hide a seek");
+    for(int delta:{-1000,-34,67,800}){
+        c=prime();
+        const int64_t t=anchor+delta*ms;
+        check(c.push(t,anchor+period,period,true)==t && !c.bridged,"real gap or backwards seek");
+    }
+    c=prime();
+    check(c.push(27200001000LL,anchor+period,period,false)==27200001000LL,"coalesced callback");
+    c=prime();
+    check(c.push(27200001000LL,anchor+300*ms,period,true)==27200001000LL,"decoder stall");
+    c={};
+    check(c.push(27200001000LL,anchor+period,period,true)==27200001000LL,"fresh seek epoch");
+    for(int i=0;i<8;++i){
+        int64_t t=2000000000LL+i*period;
+        check(c.push(t,anchor+i*period,period,true)==t,"media clock");
+    }
+    check(c.push(40000000000LL,anchor+8*period,period,true)==40000000000LL,"ordinary long seek");
+}
+
 int main(){
+    for(bool motion:{false,true})
+        for(int delayMs:{0,5,10,14,25,40})testFenceDelay(motion,delayMs);
+    testFenceTransitions();
+    testFullRingAndFailedFences();
+    testConsumerFences();
+    testClosingRing();
+    testSurfaceClock();
     for(float fps:{23.976f,24.f,25.f,29.97f,30.f}){
         const auto ordered=motionTiming(fps,true,true,false);
         const auto vlc=motionTiming(fps,false,true,false);

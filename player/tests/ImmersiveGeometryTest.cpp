@@ -127,12 +127,12 @@ void testHeadParallax() {
     assert(right.x > 0.f);
     assert(near(right.x, -left.x, 1e-6f));
 
-    const float bound = std::min(0.45f * base, 0.044f - base);
+    const float bound = std::min(0.45f * base, 0.058f - base);
     HeadParallaxState ext{};
     for (int i = 0; i < 200; ++i) {
         ext = updateHeadParallax(5.0f, -5.0f, 3.1f, base, 0.25f, true, ext);
         assert(std::fabs(ext.x) <= bound + 1e-6f);
-        assert(base + std::fabs(ext.x) <= 0.044f + 1e-6f);
+        assert(base + std::fabs(ext.x) <= 0.058f + 1e-6f);
     }
     assert(std::fabs(ext.x) <= 0.45f * base + 1e-6f);
 

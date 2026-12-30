@@ -137,7 +137,7 @@ static void warp(){
         auto d=filter.prepare(z.data(),w,4,shift,16.f/9,space);
         // Enhanced depth is intentionally capped to a safe physical cone.
         // The monotone foreground/background polarity remains the contract.
-        const float halfLimit=std::min(.5f,.045f/std::max(shift,1.e-6f));
+        const float halfLimit=std::min(.5f,.068f/std::max(shift,1.e-6f));
         assert(d[w/2]>.5f&&d[w/2]<=.5f+halfLimit+1.e-4f);
         assert(d[w/5]<=.5f&&d[w/5]>=.5f-halfLimit-1.e-4f);
         for(int y=0;y<4;y++)for(int i=1;i<w;i++){

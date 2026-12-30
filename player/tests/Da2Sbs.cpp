@@ -1,5 +1,7 @@
 // Linux host-only capture of the player's regular (non-interpolated) video path.
 #include "Da2GlesReplay.cpp"
+#include "stereo_projector.h"
+#include "projected_bg_cache.h"
 #include <GLES2/gl2ext.h>
 #include <stdexcept>
 #include <string>
@@ -50,6 +52,9 @@ struct OfflineZip : pilivr::DepthNormalization {
 struct Replay {
     OfflineZip zip;
     DisparityGpu gpu;
+    pilivr::StereoProjector projector;
+    pilivr::ProjectedBgCache bgCache{true};
+    int64_t nextPts=0;
     ContourProbe contour;
     Source source;
     CaptionLayers layers;
@@ -59,7 +64,9 @@ struct Replay {
     Replay(int w,int h,int width,bool audit):zip(w,h),W(width),H(width*9/16){
         require(gpu.init(),"DisparityGpu init failed");
         zip.small=makeTexture(w,h);
-        zip.depth=makeTexture(w,h,GL_R16F);
+        // The ordinary player projects source layers from G/B. A
+        // scalar texture here silently benchmarks the fallback instead.
+        zip.depth=makeTexture(w,h,GL_RGBA16F);
         output=makeTexture(2*W,H);
         mainProgram=program(stereo2dSrc);
         attach(source.fbo,output);
@@ -71,11 +78,34 @@ struct Replay {
         glDeleteProgram(mainProgram);glDeleteProgram(diagnostic);glDeleteTextures(1,&soft);
     }
     void pass(GLuint stereo,float shift,float conv,uint8_t* pixels){
+        GLuint surface=contour.texture?contour.texture:zip.depth;
+        GLuint reach=0;
+        if(!contour.texture && shift>0.f){
+            surface=projector.resolve(zip.depth,shift,conv,0,0,0.f,1.f,source.rgb);
+            require(surface!=0,"source projection failed");
+            reach=projector.reachTexture();
+        }
         glBindFramebuffer(GL_FRAMEBUFFER,source.fbo);
         glUseProgram(stereo);
         glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,source.rgb);
         glActiveTexture(GL_TEXTURE1);
-        glBindTexture(GL_TEXTURE_2D,contour.texture ? contour.texture : zip.depth);
+        glBindTexture(GL_TEXTURE_2D,surface);
+        glActiveTexture(GL_TEXTURE5);glBindTexture(GL_TEXTURE_2D,reach);
+        glUniform1i(glGetUniformLocation(stereo,"reachMap"),5);
+        glUniform1i(glGetUniformLocation(stereo,"hasReachMap"),reach?1:0);
+        const GLuint left=reach?projector.donorTexture(0):0;
+        const GLuint right=reach?projector.donorTexture(1):0;
+        glActiveTexture(GL_TEXTURE7);glBindTexture(GL_TEXTURE_2D,left);
+        glActiveTexture(GL_TEXTURE8);glBindTexture(GL_TEXTURE_2D,right);
+        glUniform1i(glGetUniformLocation(stereo,"donorL"),7);
+        glUniform1i(glGetUniformLocation(stereo,"donorR"),8);
+        glUniform1i(glGetUniformLocation(stereo,"hasDonorMap"),left && right);
+        const bool hasBgCache=reach && bgCache.valid();
+        glActiveTexture(GL_TEXTURE2);glBindTexture(GL_TEXTURE_2D,hasBgCache?bgCache.colorTex():0);
+        glActiveTexture(GL_TEXTURE3);glBindTexture(GL_TEXTURE_2D,hasBgCache?bgCache.geomTex():0);
+        glUniform1i(glGetUniformLocation(stereo,"bgCacheCol"),2);
+        glUniform1i(glGetUniformLocation(stereo,"bgCacheGeom"),3);
+        glUniform1i(glGetUniformLocation(stereo,"hasBgCache"),hasBgCache);
         glUniform1i(glGetUniformLocation(stereo,"movie"),0);
         glUniform1i(glGetUniformLocation(stereo,"depthMap"),1);
         glUniform1f(glGetUniformLocation(stereo,"convBase"),conv);
@@ -90,6 +120,11 @@ struct Replay {
         }
         glReadBuffer(GL_COLOR_ATTACHMENT0);
         glReadPixels(0,0,2*W,H,GL_RGBA,GL_UNSIGNED_BYTE,pixels);
+        for(int unit:{8,7,5,3,2}){
+            glActiveTexture(GL_TEXTURE0+unit);
+            glBindTexture(GL_TEXTURE_2D,0);
+        }
+        glActiveTexture(GL_TEXTURE0);
         glcheck("stereo2d");
     }
     void draw(float shift,float conv,uint8_t* pixels,uint8_t* audit){
@@ -167,7 +202,20 @@ extern "C" int renderFrame(const uint8_t* rgb,const uint8_t* input,const float* 
     auto* params=z.lastTempParams.enabled?&z.lastTempParams:nullptr;
     if(!params)r.gpu.resetTemporal();
     if(z.history)
-        require(r.gpu.run(z.smooth.data(),z.small,z.depth,z.w,z.h,shift,16.f/9,params,0,0,false,preset),"DisparityGpu failed");
+        require(r.gpu.run(z.smooth.data(),z.small,z.depth,z.w,z.h,shift,16.f/9,params,0,0,true,preset),"DisparityGpu failed");
+    if(z.history && shift>0.f && r.contour.mode<0){
+        pilivr::ProjectedBgInputs bg;
+        bg.rgb=r.source.rgb;bg.layeredDepth=z.depth;
+        bg.rgbW=1920;bg.rgbH=1080;bg.depthW=z.w;bg.depthH=z.h;
+        // The replay API supplies ordered frames without media timestamps.
+        bg.pts=r.nextPts;
+        r.nextPts+=33333333;
+        bg.cut=cut;
+        const auto& active=z.lastActiveRect;
+        if(active.valid())bg.active={float(active.x0)/z.w,float(active.y0)/z.h,
+                                     float(active.x1)/z.w,float(active.y1)/z.h};
+        require(r.bgCache.update(bg),"ProjectedBgCache update failed");
+    }else r.bgCache.reset();
     if(!z.history && r.contour.mode>=0){
         r.contour.valid=false;
         std::fill_n(r.contour.capture,r.contour.mode?ContourProbe::W*ContourProbe::H:z.n,.5f);
@@ -202,8 +250,9 @@ extern "C" int checkEyes() try {
     }
     r.source.upload(rgb.data());
     glBindTexture(GL_TEXTURE_2D,r.zip.depth);
-    std::vector<float> dep(448*252,0.8f);
-    glTexSubImage2D(GL_TEXTURE_2D,0,0,0,448,252,GL_RED,GL_FLOAT,dep.data());
+    std::vector<float> dep(448*252*4,0.f);
+    for(size_t i=0;i<dep.size();i+=4){dep[i]=.8f;dep[i+3]=1.f;}
+    glTexSubImage2D(GL_TEXTURE_2D,0,0,0,448,252,GL_RGBA,GL_FLOAT,dep.data());
     for(float shift:{0.f,.03f}){
         r.draw(shift,.1f,out.data(),nullptr);
         for(int j=0;j<2;j++){

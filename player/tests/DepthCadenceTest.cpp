@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -213,6 +214,7 @@ GLuint makeTex(int w, int h, GLint internalFmt, GLenum format, GLenum type, cons
 }
 
 std::vector<float> readTexRgba(GLuint tex, int w, int h) {
+    glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
     GLuint fbo = 0;
     glGenFramebuffers(1, &fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
@@ -421,7 +423,6 @@ void testGpuPropagation() {
 
         const int savedTempSlot = gpu.tempSlot;
         const int savedRawSlot = gpu.rawSlot;
-        const float savedFgScale = gpu.fgScaleState;
         const size_t stateBytes = size_t(w) * size_t(h) * 4 * sizeof(float);
         const auto snapT0 = readSsbo(gpu.bTempState[0], stateBytes);
         const auto snapT1 = readSsbo(gpu.bTempState[1], stateBytes);
@@ -431,8 +432,8 @@ void testGpuPropagation() {
                                    fwdTex, revTex, w, h, shift, aspect, true),
                 "propagateDepth after run() failed");
         require(gpu.tempSlot == savedTempSlot && gpu.tempHasHistory
-                && gpu.rawSlot == savedRawSlot && gpu.fgScaleState == savedFgScale,
-                "propagateDepth mutated temporal/fgScale scalar state");
+                && gpu.rawSlot == savedRawSlot,
+                "propagateDepth mutated temporal scalar state");
         require(readSsbo(gpu.bTempState[0], stateBytes) == snapT0
                 && readSsbo(gpu.bTempState[1], stateBytes) == snapT1
                 && readSsbo(gpu.bTempPersist, size_t(w) * h * sizeof(float)) == snapPersist,
@@ -591,7 +592,6 @@ void testGpuTrailingDisocclusion() {
 
         const int savedTempSlot = gpu.tempSlot;
         const int savedRawSlot = gpu.rawSlot;
-        const float savedFgScale = gpu.fgScaleState;
         const size_t stateBytes = size_t(w) * size_t(h) * 4 * sizeof(float);
         const auto snapT0 = readSsbo(gpu.bTempState[0], stateBytes);
         const auto snapT1 = readSsbo(gpu.bTempState[1], stateBytes);
@@ -620,7 +620,7 @@ void testGpuTrailingDisocclusion() {
         require(recMax < 0.50, "revealed strip still retains stale foreground depth peaks");
 
         require(gpu.tempSlot == savedTempSlot && gpu.tempHasHistory
-                && gpu.rawSlot == savedRawSlot && gpu.fgScaleState == savedFgScale,
+                && gpu.rawSlot == savedRawSlot,
                 "disocclusion propagateDepth mutated temporal scalar state");
         require(readSsbo(gpu.bTempState[0], stateBytes) == snapT0
                 && readSsbo(gpu.bTempState[1], stateBytes) == snapT1
@@ -638,7 +638,7 @@ void testGpuTrailingDisocclusion() {
     std::printf("[PASS] GPU trailing-edge disocclusion recovery test\n");
 }
 
-float interiorVariance(const std::vector<float>& s, int w, const std::vector<uint8_t>& mask) {
+float interiorVariance(const std::vector<float>& s, const std::vector<uint8_t>& mask) {
     double sum = 0.0, sq = 0.0;
     int n = 0;
     for (size_t i = 0; i < s.size(); ++i) {
@@ -649,6 +649,23 @@ float interiorVariance(const std::vector<float>& s, int w, const std::vector<uin
     }
     const double mean = sum / std::max(1, n);
     return float(sq / std::max(1, n) - mean * mean);
+}
+
+// Round to binary16 and widen back to float without relying on a compiler
+// half type or the host rounding mode. Subnormals share the 2^-24 spacing.
+float toHalfFloat(float value) {
+    if (!std::isfinite(value) || value == 0.f) return value;
+    const float magnitude = std::fabs(value);
+    if (magnitude >= 65520.f)
+        return std::copysign(std::numeric_limits<float>::infinity(), value);
+    int exponent;
+    std::frexp(magnitude, &exponent);
+    const int step = std::max(-24, exponent - 11);
+    const float scaled = std::ldexp(magnitude, -step);
+    int units = int(scaled);
+    const float fraction = scaled - units;
+    if (fraction > .5f || (fraction == .5f && (units & 1))) ++units;
+    return std::copysign(std::ldexp(float(units), step), value);
 }
 
 void testGpuPresetParity() {
@@ -742,8 +759,8 @@ void testGpuPresetParity() {
         maxStd = std::max(maxStd, std::fabs(gpuStd[i] - cpuStd[i]));
         maxAni = std::max(maxAni, std::fabs(gpuAni[i] - cpuAni[i]));
     }
-    const float varStd = interiorVariance(gpuStd, w, faceMask);
-    const float varAni = interiorVariance(gpuAni, w, faceMask);
+    const float varStd = interiorVariance(gpuStd, faceMask);
+    const float varAni = interiorVariance(gpuAni, faceMask);
     std::printf("[INFO] Preset parity: standard default-vs-explicit=%.9g, std maxErr=%.9g, anime maxErr=%.9g; "
                 "GPU face interior variance std=%.9g anime=%.9g\n",
                 defVsExplicit, maxStd, maxAni, varStd, varAni);
@@ -753,6 +770,57 @@ void testGpuPresetParity() {
     require(maxAni < 5e-4f, "Anime CPU-vs-GPU maxErr=" + std::to_string(maxAni));
     require(varAni < 0.80f * varStd,
             "Anime GPU output should noticeably reduce interior face-bulge variance vs Standard");
+
+    auto checkRgba = [&](const char* name, const DisparityPreset& preset, const std::vector<float>& cpu) {
+        const std::string label = std::string(name) + " RGBA16F";
+        DisparityGpu gpu;
+        require(gpu.init() && gpu.hasImgStore, label + " image store unavailable");
+        const GLuint tex = makeTex(w, h, GL_RGBA16F, GL_RGBA, GL_FLOAT, nullptr, GL_NEAREST);
+        require(gpu.run(raw.data(), guideTex, tex, w, h, shift, aspect, nullptr, 0, 0, true, preset, false),
+                label + " disparity dispatch failed");
+        std::vector<float> out;
+        require(gpu.readback(out, w, h), label + " readback failed");
+        const auto texRgba = readTexRgba(tex, w, h);
+        glDeleteTextures(1, &tex);
+
+        float maxCpuErr = 0.f, maxPackErr = 0.f;
+        for (size_t i = 0; i < nPix; ++i) {
+            const float cpuErr = std::fabs(out[i] - cpu[i]);
+            const float packed = texRgba[i * 4], expected = toHalfFloat(out[i]);
+            const float packErr = std::fabs(packed - out[i]);
+            const float g = texRgba[i * 4 + 1], b = texRgba[i * 4 + 2];
+            if (!std::isfinite(cpuErr) || !std::isfinite(packErr) || texRgba[i * 4 + 3] != 2.f ||
+                !std::isfinite(g) || g < 0.f || g > 1.f || !std::isfinite(b) || b < 0.f || b > 1.f)
+                throw std::runtime_error(label + " invalid camera pixel " + std::to_string(i));
+            if (packed != expected)
+                throw std::runtime_error(label + " packed R at " + std::to_string(i) + " expected " +
+                                         std::to_string(expected) + ", got " + std::to_string(packed));
+            maxCpuErr = std::max(maxCpuErr, cpuErr);
+            maxPackErr = std::max(maxPackErr, packErr);
+        }
+        std::printf("[INFO] %s max CPU error %.9g, max packed R error %.9g\n",
+                    label.c_str(), maxCpuErr, maxPackErr);
+        require(maxCpuErr < 5e-4f, label + " CPU-vs-GPU maxErr=" + std::to_string(maxCpuErr));
+        const float dx = std::min(Disparity::kLipDx, Disparity::kLipDxShift * shift) / (shift * w);
+        const float halfLimit = std::min(.5f, .068f / shift);
+        for (int x : {0, 1, 20, 470, 517}) {
+            const size_t i = 4 * (240 * w + x);
+            const float v = x < 48 ? .38f : .44f;
+            const float c = v - .5f;
+            const float r = std::clamp(v + preset.sCurveGain * c * (.25f - c*c), 0.f, 1.f);
+            const float depth = std::clamp(.5f + .5f * preset.depthScale * std::pow(r, 1.08f),
+                                           .5f - halfLimit, .5f + halfLimit);
+            const float bounded = std::min(depth, .5f + dx * std::min(x, w - 1 - x));
+            const float g = texRgba[i + 1], b = texRgba[i + 2];
+            const auto where = label + " at (" + std::to_string(x) + ",240)";
+            require(std::abs(b - depth) <= .0005f, where + " wrong physical B");
+            require(std::abs(g - bounded) <= .0005f, where + " wrong bounded G");
+            if (x == 0 || x == w - 1)
+                require(g == .5f && b - g > .10f, where + " missing edge separation");
+        }
+    };
+    checkRgba("Standard", stdPreset, cpuStd);
+    checkRgba("Anime", aniPreset, cpuAni);
 
     // The S-curve lifts this band above 0.60. Both paths must measure its
     // coverage before that curve, otherwise the fallback pops out abruptly.

@@ -17,9 +17,9 @@ static void testProjection(){
             assert(p.referenceShift==text.shift);
             const float near=p.leftOffset(1.f),far=p.leftOffset(.5f);
             assert(near>=0.f && far<=0.f && near>=lastNear && far>=lastFar);
-            assert(-2.f*far*w<=.052001f && -2.f*far*w/d<=.015711f);
+            assert(-2.f*far*w<=.056001f && -2.f*far*w/d<=.019551f);
             const float shift=computeFovSafeShift(eyeShift(level,baseline)*pct*.01f,w,d)*scale;
-            assert(std::abs(p.shift-(tracked?std::min(.034f,shift):shift))<1.e-6f);
+            assert(std::abs(p.shift-(tracked?std::min(.048f,shift):shift))<1.e-6f);
             if(p.shift==0.f)assert(near==0.f && far==0.f);
             else if(step>0)assert(near>lastNear);
             lastNear=near;lastFar=far;++cases;
@@ -27,9 +27,9 @@ static void testProjection(){
     }
     const auto p=stereoProjection(3,10000,135,1.f,.16f,0,5.2f,3.1f,true);
     auto head=updateHeadParallax(.08f,0.f,3.1f,p.shift,0.f,true,{});
-    float hp=std::min(head.x,std::min(p.shift*.32f,.036f-p.shift));
+    float hp=std::min(head.x,std::min(p.shift*.32f,.054f-p.shift));
     const float delta=1920.f*hp*(p.leftOffset(1.f)-p.leftOffset(.5f))/p.shift;
-    assert(delta>1.f && p.shift+hp<=.036f);
+    assert(delta>1.f && p.shift+hp<=.054f);
     std::cout<<"PASS "<<cases<<" projection cases, tracked 135% relative travel "<<delta<<"px\n";
 }
 
@@ -87,19 +87,52 @@ static void testFramingAndSmallSubject(){
         const float dy=std::max(0.f,(float(y)/H-0.5f)*2.f);
         corridor[y*W+x]=0.15f+0.65f*std::max(dx,dy);
     }
-    const float fgFull=Disparity::computeFgScale(fullBody.data(),W,H);
-    const float fgDist=Disparity::computeFgScale(distant.data(),W,H);
-    const float fgClose=Disparity::computeFgScale(closeup.data(),W,H);
-    const float fgCorr=Disparity::computeFgScale(corridor.data(),W,H);
-    assert(fgFull>=0.58f && fgFull<=0.78f);
-    assert(fgDist>=0.42f && fgDist<=0.55f);
-    assert(fgClose>=0.99f);
-    assert(fgCorr>=0.98f);
-    assert(Disparity::fgScaleForShift(fgClose,0.034f)==fgClose);
-    assert(Disparity::fgScaleForShift(fgFull,0.021f)==fgFull);
-    assert(Disparity::fgScaleForShift(fgFull,0.028f)<fgFull*0.80f);
-    std::cout<<"PASS framing, pan damping, cut reset and indoor small-subject fgScale ("
-             <<fgFull<<", "<<fgDist<<", close="<<fgClose<<", corr="<<fgCorr<<")\n";
+    Disparity disp;
+    auto depth=[&](const std::vector<float>& img,float shift,int x=W/2){
+        return disp.prepare(img.data(),W,H,shift)[H/2*W+x];
+    };
+    const float wide=depth(fullBody,.027f),small=depth(distant,.027f);
+    const float closeUp=depth(closeup,.027f),gradual=depth(corridor,.027f,W/4);
+    assert(small>.64f && small<wide-.05f);
+    assert(std::abs(wide-closeUp)<.025f && closeUp>.90f);
+    assert(std::abs(gradual-Disparity::remap(corridor[H/2*W+W/4]))<.025f);
+    // Below Standard shift, projectedSupportShift scales inversely with shift;
+    // above Standard shift, it holds the Standard width budget so Enhanced is not canceled out.
+    assert(depth(distant,.014f)>depth(distant,.023f));
+    const float smallEnh=depth(distant,.036f);
+    assert(smallEnh>.80f && smallEnh<=depth(distant,.023f)+1e-5f);
+    // On the LDI path (skipWidthCap=true), even a narrow 5% subject preserves strong depth.
+    const float distantLdi=disp.prepare(distant.data(),W,H,eyeShift(3,10000),16.f/9,1.f,nullptr,
+                                        DisparityPreset::standard(),true)[H/2*W+W/2];
+    assert(distantLdi>.88f && distantLdi>smallEnh+.05f);
+    // A small isolated subject can be width-limited on the single-layer fallback.
+    // Measure projected separation, not the unscaled value in the map.
+    auto separation=[&](float shift){
+        float row[64]={},marker[64],dst[64];
+        std::fill_n(row+20,10,.5f);
+        Disparity::seedRow(row,marker,64,Disparity::kWidthFraction/(518*Disparity::projectedSupportShift(shift)));
+        Disparity::reconstructRow(row,marker,dst,64);
+        return shift*(dst[24]-dst[10])*2*518;
+    };
+    const float standard=eyeShift(2,10000),enhanced=eyeShift(3,10000);
+    assert(std::abs(separation(standard)-10*Disparity::kWidthFraction)<1.e-4f);
+    assert(std::abs(separation(enhanced)/separation(standard)-enhanced/standard)<1.e-4f);
+    assert(separation(enhanced)>separation(standard)*1.50f);
+    float previous=0.f;
+    for(int k=1;k<=60;k++){
+        const float sh=.001f*k;
+        const float current=separation(sh);
+        assert(current+1.e-5f>=previous);
+        assert(current<=10*Disparity::kWidthFraction*std::max(1.f,sh/standard)+1.e-5f);
+        previous=current;
+    }
+    // A distant change in a different foreground component must not
+    // re-scale the subject, even when that component is much larger.
+    auto sideWall=distant;
+    for(int y=0;y<H;++y)std::fill_n(sideWall.begin()+y*W,W/3,.96f);
+    assert(std::abs(depth(sideWall,.027f)-small)<1.e-5f);
+    std::cout<<"PASS framing, pan damping, cut reset and local indoor depth ("
+             <<wide<<", "<<small<<", close="<<closeUp<<", corridor="<<gradual<<")\n";
 }
 
 static void testNormalization(){

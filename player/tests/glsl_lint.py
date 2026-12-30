@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Extract and compile-validate all inline GLSL ES 3.00 / 3.10 shaders in player/native/."""
+"""Compile-validate the player's inline GLSL ES shaders and the sparse background benchmark."""
 
 import os
 import re
@@ -11,6 +11,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 NATIVE_DIR = ROOT / "native"
+sys.path.insert(0, str(ROOT.parent / "bench"))
+from da2_background_draw import sparse_fragment
 
 SHADER_RE = re.compile(r'R"glsl\((.*?)\)glsl"', re.S)
 
@@ -80,7 +82,7 @@ int main(int argc, char** argv) {
         return 99;
     }
 
-    fprintf(stderr, "Mesa GL_VERSION: %s\n", glGetString(GL_VERSION));
+    fprintf(stderr, "GL_VERSION: %s\n", glGetString(GL_VERSION));
 
     int failures = 0;
     int idx = 0;
@@ -135,29 +137,72 @@ def infer_stage(source: str) -> str:
     return "frag"
 
 
+def shader_literal(file_name: str, name: str) -> str:
+    source = (NATIVE_DIR / file_name).read_text(encoding="utf-8")
+    marker = re.search(rf'\b{name}(?:\[\])?\s*=\s*(?:program\()?R"glsl\(', source)
+    return source[marker.end():source.index(')glsl"', marker.end())]
+
+
 def collect_variants():
     files = sorted(NATIVE_DIR.glob("*.h")) + sorted(NATIVE_DIR.glob("*.cpp"))
+    layers = shader_literal("projected_layers.h", "kProjectedLayers")
+    replacements = {
+        "// PILI_PROJECTED_LAYERS": layers,
+        "// PILI_HORIZONTAL_CLIFF": layers[layers.index("bool horizontalCliff("):
+                                            layers.index("// END HORIZONTAL CLIFF")],
+        "// PILI_GUIDE_TRACK": shader_literal("motion_surface.h", "kGuideTrack"),
+        "// PILI PROJECTION MATH": shader_literal("stereo_projector.h", "projectionMath"),
+    }
     jobs = []
     for path in files:
         text = path.read_text(encoding="utf-8", errors="replace")
-        matches = list(SHADER_RE.finditer(text))
-        for idx, m in enumerate(matches):
+        for idx, m in enumerate(SHADER_RE.finditer(text)):
             src = m.group(1)
+            if path.name == "projected_bg_cache.h":
+                if "#version" in src:
+                    continue
+                src = shader_literal(path.name, "kHeader") + src
             if "#version" not in src:
                 continue
+            projected = "// PILI_PROJECTED_LAYERS" in src
+            for marker, code in replacements.items():
+                src = src.replace(marker, code)
             variants = [("", src)]
+            def define(name, source=src):
+                version, body = source.split("\n", 1)
+                return f"{version}\n#define {name} 1\n{body}"
             if "#ifdef DA2_FLOW" in src:
-                variants.append(("_flow", src.replace("#version 310 es", "#version 310 es\n#define DA2_FLOW 1", 1)))
-            if "#ifdef PILI_GUIDED_EYES" in src:
-                variants.append(("_guided", src.replace("#version 300 es", "#version 300 es\n#define PILI_GUIDED_EYES 1", 1)))
+                variants.append(("_flow", define("DA2_FLOW")))
+            if "PILI_GUIDED_EYES" in src:
+                variants.append(("_guided", define("PILI_GUIDED_EYES")))
             if "#ifdef STORE_IMG" in src:
-                variants.append(("_store_img", src.replace("#version 310 es", "#version 310 es\n#define STORE_IMG 1", 1)))
+                variants.append(("_store_img", define("STORE_IMG")))
+            if "#ifdef PILI_INTERVAL_64" in src:
+                variants.append(("_interval_64", define("PILI_INTERVAL_64")))
+            if "#ifdef PILI_DONOR_CLASSIFY" in src:
+                variants.append(("_donor_classify", define("PILI_DONOR_CLASSIFY")))
+                variants.append(("_donor_search", define("PILI_DONOR_SEARCH")))
+            if projected:
+                start = src.index("float eyeReachAt(")
+                end = src.index("// BEGIN HORIZONTAL CLIFF", start)
+                lean = src[:start] + src[end:]
+                variants.append(("_eyes", define("PILI_PROJECTED_EYES", lean)))
+                sharp = define("PILI_SHARPENED_BASE", lean)
+                variants.append(("_eyes_sharpened", define("PILI_PROJECTED_EYES", sharp)))
+                reveal = define("PILI_PROJECTED_REVEAL")
+                variants.append(("_reveal", reveal))
+                donor = define("PILI_DONOR_ONLY_REVEAL", reveal).replace("#version 300 es", "#version 310 es", 1)
+                variants.append(("_reveal_donor", donor))
             line_no = text.count("\n", 0, m.start()) + 1
             for variant, vsrc in variants:
                 stage = infer_stage(vsrc)
                 label = f"{path.name}:L{line_no}{variant} ({stage}, {len(vsrc)} bytes)"
                 filename = f"{path.stem}_{idx}_L{line_no}{variant}.{stage}"
                 jobs.append((label, stage, filename, vsrc))
+    stereo = shader_literal("video.h", "stereo2d").replace("// PILI_PROJECTED_LAYERS", layers, 1)
+    sparse = sparse_fragment(stereo)
+    jobs.append((f"da2_background_draw.py (frag, {len(sparse)} bytes)", "frag",
+                 "da2_background_draw.frag", sparse))
     return jobs
 
 
@@ -179,7 +224,7 @@ def run_glslang(validator: str, jobs, tmpdir: Path):
     return len(jobs), failed
 
 
-def run_mesa(jobs, tmpdir: Path):
+def run_egl(jobs, tmpdir: Path, angle: Path = None):
     cpp_path = tmpdir / "mesa_shader_check.cpp"
     exe_path = tmpdir / "mesa_shader_check"
     cpp_path.write_text(MESA_HELPER_CPP, encoding="utf-8")
@@ -189,13 +234,21 @@ def run_mesa(jobs, tmpdir: Path):
         print("ERROR: neither glslangValidator nor g++ found on PATH", file=sys.stderr)
         return None
 
+    flags = []
+    if angle:
+        headers = ROOT / ".tools/android-ndk-r29/toolchains/llvm/prebuilt/darwin-x86_64/sysroot/usr/include"
+        include_dir = tmpdir / "egl-headers"
+        include_dir.mkdir()
+        for name in ("EGL", "GLES2", "GLES3", "KHR"):
+            (include_dir / name).symlink_to(headers / name, target_is_directory=True)
+        flags = ["-DEGL_NO_PLATFORM_SPECIFIC_TYPES", "-I", str(include_dir), "-L", str(angle), f"-Wl,-rpath,{angle}"]
     build = subprocess.run(
-        [gxx, "-O2", "-std=c++17", str(cpp_path), "-o", str(exe_path), "-lEGL", "-lGLESv2"],
+        [gxx, "-O2", "-std=c++17", str(cpp_path), "-o", str(exe_path), *flags, "-lEGL", "-lGLESv2"],
         capture_output=True,
         text=True,
     )
     if build.returncode != 0:
-        print("ERROR: failed to build Mesa EGL shader helper:", file=sys.stderr)
+        print("ERROR: failed to build EGL shader helper:", file=sys.stderr)
         if build.stderr.strip():
             print(build.stderr.strip(), file=sys.stderr)
         return None
@@ -203,6 +256,9 @@ def run_mesa(jobs, tmpdir: Path):
     env = os.environ.copy()
     env["LIBGL_ALWAYS_SOFTWARE"] = "1"
     env["EGL_PLATFORM"] = "surfaceless"
+    if angle:
+        env["ANGLE_DEFAULT_PLATFORM"] = "swiftshader"
+        env["VK_ICD_FILENAMES"] = str(angle / "vk_swiftshader_icd.json")
 
     results = []
     chunk_size = 100
@@ -216,9 +272,9 @@ def run_mesa(jobs, tmpdir: Path):
             paths.append(fpath)
             args.extend([stage, str(fpath)])
 
-        proc = subprocess.run(args, capture_output=True, text=True, env=env)
+        proc = subprocess.run(args, capture_output=True, text=True, env=env, cwd=angle)
         if proc.returncode == 99:
-            print("ERROR: Mesa EGL/GLES 3.1 context unavailable:", file=sys.stderr)
+            print("ERROR: EGL/GLES 3.1 context unavailable:", file=sys.stderr)
             if proc.stderr.strip():
                 print(proc.stderr.strip(), file=sys.stderr)
             return None
@@ -251,8 +307,14 @@ def main() -> int:
             backend = "glslangValidator"
             total, failed = run_glslang(validator, jobs, tmpdir)
         else:
-            backend = "Mesa GLES 3.1"
-            res = run_mesa(jobs, tmpdir)
+            angle = None
+            if sys.platform == "darwin":
+                vscode_angle = Path("/Applications/Visual Studio Code.app/Contents/Frameworks/"
+                                    "Electron Framework.framework/Versions/A/Libraries")
+                if (vscode_angle / "libEGL.dylib").is_file():
+                    angle = vscode_angle
+            backend = "ANGLE GLES 3.1" if angle else "Mesa GLES 3.1"
+            res = run_egl(jobs, tmpdir, angle)
             if res is None:
                 return 2
             total, failed = res

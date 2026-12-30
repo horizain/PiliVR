@@ -132,30 +132,39 @@ void main(){
     gl_Position=vec4(uv*2.-1.,0.,1.);
 }
 )glsl") {
-    auto compile=[](GLenum type,const char* src){
-        GLuint sh=glCreateShader(type);
+    struct Build {
+        GLuint v=0,f=0,p=0;
+        ~Build(){
+            if(p)glDeleteProgram(p);
+            if(f)glDeleteShader(f);
+            if(v)glDeleteShader(v);
+        }
+    } build;
+    auto compile=[](GLuint& sh,GLenum type,const char* src){
+        sh=glCreateShader(type);
+        if(!sh)throw std::runtime_error("glCreateShader failed");
         glShaderSource(sh,1,&src,nullptr);
         glCompileShader(sh);
-        GLint ok;
+        GLint ok=0;
         glGetShaderiv(sh,GL_COMPILE_STATUS,&ok);
         if(!ok){
             char info[2048]{};
             glGetShaderInfoLog(sh,sizeof(info),nullptr,info);
-            glDeleteShader(sh);
             throw std::runtime_error(info);
         }
-        return sh;
     };
-    GLuint p=glCreateProgram(),v=compile(GL_VERTEX_SHADER,vs),f=compile(GL_FRAGMENT_SHADER,fs);
-    glAttachShader(p,v);glAttachShader(p,f);glLinkProgram(p);
-    glDeleteShader(v);glDeleteShader(f);
-    GLint ok; glGetProgramiv(p,GL_LINK_STATUS,&ok);
+    compile(build.v,GL_VERTEX_SHADER,vs);
+    compile(build.f,GL_FRAGMENT_SHADER,fs);
+    const GLuint p=build.p=glCreateProgram();
+    if(!p)throw std::runtime_error("glCreateProgram failed");
+    glAttachShader(p,build.v);glAttachShader(p,build.f);glLinkProgram(p);
+    GLint ok=0; glGetProgramiv(p,GL_LINK_STATUS,&ok);
     if(!ok){
         char info[2048]{};
         glGetProgramInfoLog(p,sizeof(info),nullptr,info);
-        glDeleteProgram(p);
         throw std::runtime_error(std::string("GL link error: ")+info);
     }
+    build.p=0;
     return p;
 }
 inline GLuint makeTexture(int w,int h,GLenum fmt=GL_RGBA8,bool external=false) {
@@ -169,7 +178,12 @@ inline GLuint makeTexture(int w,int h,GLenum fmt=GL_RGBA8,bool external=false) {
     glTexParameteri(target,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
     glTexParameteri(target,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
     if(!external) glTexStorage2D(target,1,fmt,w,h);
-    glcheck("texture");
+    try{
+        glcheck("texture");
+    }catch(...){
+        if(tex)glDeleteTextures(1,&tex);
+        throw;
+    }
     return tex;
 }
 inline void attach(GLuint fbo,GLuint tex,GLenum target=GL_FRAMEBUFFER) {
@@ -200,7 +214,7 @@ struct App {
     std::atomic<int> captionMode{0};
     std::atomic<int> contentPreset{0}; // 0=Standard, 1=Anime
     std::atomic<bool> hudMaskEnabled{false}; // default false -> bit-exact unchanged baseline
-    std::atomic<int> ldiMode{0}; // 0=OFF (bit-exact baseline), 1=Source-Space Local Two-Layer LDI
+    std::atomic<int> ldiMode{0}; // 0=Clean Z-buffer StereoProjector (default), 1=Legacy Local Two-Layer LDI
     std::atomic<bool> isLiveStream{false};
     std::atomic<int> ldiLookaheadDelayMs{0};
     std::atomic<uint64_t> subtitleSerial{0},subtitleResetSerial{0};
@@ -248,6 +262,12 @@ struct App {
     std::condition_variable cv;
     std::array<Frame,10> frames{};
     int latest=-1,reading=-1;
+    // frameMutex protects the ring, reader pin and teardown handshake.
+    std::condition_variable frameCv;
+    bool frameRingClosing=false;
+    bool frameCopyInFlight=false;
+    bool consumerFencePending=false;
+    bool xrActive=false;
     std::vector<uint8_t> ui,uiStaging;
     int uiWidth=0;
     Screen screen;

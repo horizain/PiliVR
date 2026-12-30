@@ -6,19 +6,8 @@ from pathlib import Path
 import sys
 import tempfile
 
-import cv2 as cv
-import numpy as np
-
-import da2_background
-import da2_history
-import da2_layers
-import da2_sbs as sbs
-from da2_background import Anchor
-from da2_contour_eval import load
-
-sys.path.insert(0, str(sbs.PLAYER / "tests"))
-from da2_halo_test import inspect
-
+# Keep replay dependencies local so the GLSL lint can generate the same
+# fragment shader on hosts without OpenCV or NumPy.
 W, H = 1920, 1080
 VARIANTS = ("spatial", "temporal")
 STRAIN_FIELDS = ("strain_over_10pct", "peak_strain", "crop")
@@ -49,6 +38,9 @@ extern "C" int renderSparse(const uint8_t* rgb,const float* coords,int n,const c
     glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,source.rgb);
     glActiveTexture(GL_TEXTURE1);glBindTexture(GL_TEXTURE_2D,samples);
     glUniform1i(glGetUniformLocation(prog,"movie"),0);
+    // Sparse draws have no sharpened prepass. Use the player's inline RCAS.
+    glUniform1i(glGetUniformLocation(prog,"sharpMovie"),0);
+    glUniform1i(glGetUniformLocation(prog,"uSharpenedSource"),0);
     glUniform1i(glGetUniformLocation(prog,"samples"),1);
     glViewport(0,0,w,h);
     glDrawArrays(GL_TRIANGLES,0,3);
@@ -61,17 +53,27 @@ extern "C" int renderSparse(const uint8_t* rgb,const float* coords,int n,const c
 
 
 def shaders():
+    import da2_sbs as sbs
+
     video = (sbs.NATIVE / "video.h").read_text()
     stereo = sbs.shader(video, "stereo2d")
-    start = "vec3 sampleAdaptive("
-    end = "void main(){"
-    if stereo.count(start) != 1 or stereo.count(end) != 1:
+    return stereo, sparse_fragment(stereo)
+
+
+def sparse_fragment(stereo):
+    # Reuse the player preamble through the RCAS function and source uniforms,
+    # then just the colour filter and dither, without the eye/depth helpers.
+    source = "uniform int uSharpenedSource;"
+    start, end = "vec3 sampleAdaptive(", "float edgeFadeAlpha("
+    if any(stereo.count(marker) != 1 for marker in (source, start, end)):
         raise ValueError("Unexpected stereo2d shader layout")
-    i = stereo.index(start)
+    header = stereo.index(source) + len(source)
+    i = stereo.index(start, header)
     j = stereo.index(end, i)
-    frag = (
-        "#version 300 es\nprecision highp float;\n"
-        "uniform highp sampler2D movie,samples;\nout vec4 color;\n"
+    return (
+        stereo[:header] + "\n"
+        "uniform highp sampler2D samples;\nout vec4 color;\n"
+        "const vec2 invMovieSize=vec2(1./1920.,1./1080.);\n"
         + stereo[i:j] +
         "void main(){\n"
         "    ivec2 p=ivec2(gl_FragCoord.xy);\n"
@@ -85,10 +87,11 @@ def shaders():
         "    color=vec4(clamp(fg+d,0.0,1.0),1.0);\n"
         "}\n"
     )
-    return stereo, frag
 
 
 def build_gl(tmp):
+    import da2_sbs as sbs
+
     tmp = Path(tmp)
     tests = sbs.PLAYER / "tests"
     original = sbs.PLAYER
@@ -109,6 +112,8 @@ def build_gl(tmp):
 
 
 def sparse(gl, frag, rgb, coords):
+    import numpy as np
+
     n = len(coords)
     if not n:
         return np.empty((0, 3), "u1")
@@ -126,6 +131,8 @@ def sparse(gl, frag, rgb, coords):
 
 
 def edge_alpha(code):
+    import numpy as np
+
     c = code.astype("f4") / np.float32(65535.0) - np.float32(0.5)
     off = c * np.float32(0.1)
     local = np.tile(np.arange(W, dtype="f4"), 2)
@@ -142,6 +149,8 @@ def edge_alpha(code):
 
 
 def code_metrics(code, alpha):
+    import numpy as np
+
     c = code.reshape(H, 2, W)
     dx = np.diff(c.astype("f8"), axis=2) * (W / 655350.0) + 1.0
     a = alpha.reshape(H, 2, W)
@@ -159,6 +168,13 @@ def code_metrics(code, alpha):
 
 
 def validate_output(rgb, pixels, code):
+    import numpy as np
+
+    tests = str(SCRIPT.resolve().parents[1] / "player" / "tests")
+    if tests not in sys.path:
+        sys.path.insert(0, tests)
+    from da2_halo_test import inspect
+
     alpha = edge_alpha(code)
     metrics = code_metrics(code, alpha)
     if metrics["fold_pairs"] or metrics["extreme_pairs"]:
@@ -178,6 +194,8 @@ def validate_output(rgb, pixels, code):
 
 
 def render_candidate(gl, frag, rgb, pixels, base_code, cand_code):
+    import numpy as np
+
     changed = cand_code != base_code
     ys, qs = np.nonzero(changed)
     n = len(ys)
@@ -206,6 +224,8 @@ def render_candidate(gl, frag, rgb, pixels, base_code, cand_code):
 
 
 def check_parity(gl, frag, rgb, pixels, code):
+    import numpy as np
+
     ys = np.arange(0, H, 32)
     xs = np.arange(96, 1824, 32)
     yy, xx = np.meshgrid(ys, xs, indexing="ij")
@@ -227,6 +247,8 @@ def check_parity(gl, frag, rgb, pixels, code):
 
 
 def check_code(cand, name, key, i):
+    import numpy as np
+
     if (not isinstance(cand, np.ndarray) or cand.shape != (H, 2 * W)
             or cand.dtype != np.uint16):
         raise ValueError(f"{name} map invalid at {key} frame {i}")
@@ -234,6 +256,8 @@ def check_code(cand, name, key, i):
 
 
 def normalize_stats(stats, spatial_changes, temporal_changes):
+    import numpy as np
+
     if not isinstance(stats, dict):
         raise ValueError("Anchor stats must be a dict")
     out = {}
@@ -255,6 +279,10 @@ def normalize_stats(stats, spatial_changes, temporal_changes):
 
 
 def provenance(base_bytes, stereo, motion_sha=None, continuity_sha=None):
+    import da2_background
+    import da2_history
+    import da2_sbs as sbs
+
     tests = sbs.PLAYER / "tests"
     prov = {
         "method": ("continuity" if continuity_sha
@@ -280,6 +308,13 @@ def provenance(base_bytes, stereo, motion_sha=None, continuity_sha=None):
 
 
 def process_key(gl, frag, stereo, base_root, out_root, key, motion=False, continuity=False):
+    import numpy as np
+    import da2_history
+    import da2_layers
+    import da2_sbs as sbs
+    from da2_background import Anchor
+    from da2_contour_eval import load
+
     base_dir = base_root / key / "518"
     base_bytes = (base_dir / "replay.json").read_bytes()
     ref = json.loads(base_bytes)
@@ -386,6 +421,8 @@ def process_key(gl, frag, stereo, base_root, out_root, key, motion=False, contin
 
 
 def main():
+    import cv2 as cv
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base", type=Path)
     parser.add_argument("out", type=Path)

@@ -30,12 +30,9 @@ struct Theater {
     std::vector<Target> targets,playlistTargets,settingsTargets;
     bool playlistVisible=false,settingsVisible=false,dockVisible=true;
     int testX=-1,testY=-1,testClick=0;
-    int slot=-1,displayedStream=0,displayedMode=0,displayedStrength=-1;
-    XrTime base=0;
-    uint64_t baseProduced=0,displayedId=0;
-    int baseStream=-1,baseEpoch=-1;
-    pilivr::MotionPacer motionClock;
-    int64_t basePeriod=0;
+    int displayedStream=0,displayedMode=0,displayedStrength=-1;
+    pilivr::MovieLatch movie;
+    pilivr::ConsumerFenceTracker consumerFence;
     std::unique_ptr<Controls> controls;
     Refresh refresh;
     int maxEye=0;
@@ -463,8 +460,8 @@ void main(){
         if(!v){controls->clear();pointing.cancelDrag();}
         if(v){
             app.center++;refresh.resume(session);stats=Clock::now();submitted=changes=0;
-            deliveryMs.clear();delivery={};motionClock.reset();
-            base=0;baseProduced=0;baseStream=-1;basePeriod=0;
+            deliveryMs.clear();delivery={};
+            movie.stream=-1; // Reset under frameMutex after protecting any pending eye copies.
         }
         env->CallVoidMethod(app.activity,app.focus,jboolean(v));
         app.checkJNI(env);
@@ -496,29 +493,34 @@ void main(){
             buf={XR_TYPE_EVENT_DATA_BUFFER};
         }
     }
-    // Ordinary/LDI playback retains its bounded presentation queue.
-    uint64_t directFrame(XrTime when,uint64_t total,int64_t period){
-        const bool periodChanged=period>0 && (basePeriod<=0 || std::llabs(period-basePeriod)>basePeriod/20);
-        if(base==0||period<=0||periodChanged){
-            base=when;baseProduced=total;basePeriod=period;
-        }
-        uint64_t wanted=total;
-        if(basePeriod>0&&when>=base){
-            wanted=std::min(total,baseProduced+uint64_t(when-base)/uint64_t(basePeriod));
-            if(displayedId>0&&wanted>displayedId+1&&total-displayedId<=4){
-                wanted=displayedId+1;
-                base=when;baseProduced=wanted;
-            }
-            if(total>wanted+3){
-                wanted=total-3;
-                base=when;baseProduced=wanted;
+#if PILI_TEST
+    std::array<std::array<unsigned,4>,4> fenceReadiness{};
+    XrTime fenceReportAt=0;
+    void recordFence(pilivr::MovieFrame fenceKind,GLenum status,XrTime when){
+        using Kind=pilivr::MovieFrame;
+        constexpr Kind kinds[]={Kind::Direct,Kind::Source,Kind::Midpoint,Kind::Predicted};
+        constexpr const char* names[]={"Direct","Source","Midpoint","Predicted"};
+        for(size_t i=0;i<std::size(kinds);++i){
+            if(fenceKind!=kinds[i])continue;
+            switch(status){
+                case GL_ALREADY_SIGNALED: ++fenceReadiness[i][0]; break;
+                case GL_CONDITION_SATISFIED: ++fenceReadiness[i][1]; break;
+                case GL_TIMEOUT_EXPIRED: ++fenceReadiness[i][2]; break;
+                case GL_WAIT_FAILED: ++fenceReadiness[i][3]; break;
             }
         }
-        if(!app.interpolate&&!app.ldiMode&&!app.isLiveStream&&app.strength>0&&
-           basePeriod>=25000000&&total-displayedId<=3)
-            wanted=std::min(total,displayedId+1);
-        return std::max(displayedId,wanted);
+        if(!fenceReportAt)fenceReportAt=when;
+        if(when-fenceReportAt>=5000000000LL){
+            for(size_t i=0;i<std::size(kinds);++i){
+                auto& count=fenceReadiness[i];
+                LOGI("PRESENT fence %s already=%u satisfied=%u timeout=%u failed=%u",
+                     names[i],count[0],count[1],count[2],count[3]);
+                count={};
+            }
+            fenceReportAt=when;
+        }
     }
+#endif
     void latch(XrTime when,XrDuration displayPeriod) {
         {
             std::lock_guard lock(app.uiMutex);
@@ -553,68 +555,68 @@ void main(){
                 settingsTargets.clear();
             }
         }
-        const int stream=app.stream;
+        // A failed reader fence pins app.reading, even across a seek or menu.
+        // A later fence on this context covers both of the original eye copies.
+        if(consumerFence.pending()&&!fenceFilmRead())return;
         GLsync waitFence=nullptr;
+        GLenum status=0;
+        uint64_t failedId=0;
+#if PILI_TEST
+        auto fenceKind=pilivr::MovieFrame::Direct;
+#endif
         bool shouldLog=false;
         Frame logFrame{};
         {
-        std::lock_guard lock(app.frameMutex);
-        const uint64_t total=app.produced.load();
-        const int epoch=app.epoch.load();
-        if(baseStream!=stream||baseEpoch!=epoch||total<displayedId){
-            displayedId=0;base=0;baseStream=stream;baseEpoch=epoch;
-            motionClock.reset();
-        }
-        if(!total||app.latest<0||app.frames[app.latest].stream!=stream||
-           app.frames[app.latest].epoch!=epoch){
-            // Release the worker's old slot. The two XR swapchains have
-            // independent copies and can bridge a gap in the decoder.
-            slot=-1;app.reading=-1;
-            return;
-        }
-        int64_t period=app.outputPeriodNs.load();
-        uint64_t wanted;
-        if(app.frames[app.latest].kind!=pilivr::MovieFrame::Direct&&app.playing){
-            // Keep the phase of the 2x clock through late ticks. Decode times
-            // are the fallback until the first measured source interval.
-            base=0;
+            std::lock_guard lock(app.frameMutex);
+            if(!movie.canLatch(app))return;
+            const bool motion=app.latest>=0&&app.frames[app.latest].kind!=pilivr::MovieFrame::Direct&&app.playing;
+            int64_t period=app.outputPeriodNs.load();
             const float fps=app.trackFps.load();
-            if(period<=0&&fps>1.f)period=std::llround(5.e8/fps);
-            const auto last=displayedId?displayedId:std::min(total-1,app.consumed.load());
-            delivery.maxReady=std::max(delivery.maxReady,total-last);
-            const bool buffered=app.orderedSurface.load()&&app.normalRate.load()&&
+            if(motion&&period<=0&&fps>1.f)period=std::llround(5.e8/fps);
+            const bool buffered=motion&&app.orderedSurface&&app.normalRate&&
                 !app.isLiveStream&&!app.inspection&&fps>=23.f&&fps<=30.1f;
-            wanted=motionClock.select(last,total,when,period,displayPeriod,app.frames.size(),buffered);
-        }else{
-            motionClock.reset();
-            wanted=directFrame(when,total,period);
-        }
-        const int wantedSlot=pilivr::movieSlot(app.frames,wanted,stream,epoch);
-        if(wantedSlot<0)return;
-        if(slot==wantedSlot&&displayedId==app.frames[wantedSlot].id)return;
-        slot=wantedSlot;
-        app.reading=slot;
-        if(slot>=0){
-            auto& cur=app.frames[slot];
-            if(cur.fence){
-                waitFence=cur.fence;
-                cur.fence=nullptr;
+            const bool fastDirect=!motion&&!app.interpolate&&!app.ldiMode&&!app.isLiveStream&&app.strength>0;
+            const pilivr::MovieTick tick{when,displayPeriod,period,motion,buffered,fastDirect};
+            const bool selected=movie.latch(app,tick,delivery,waitFence,[&](const Frame& next){
+#if PILI_TEST
+                fenceKind=next.kind;
+#endif
+                if(next.fence){
+                    status=glClientWaitSync(next.fence,0,0);
+                    if(status==GL_TIMEOUT_EXPIRED)return pilivr::MovieFence::Pending;
+                    if(status==GL_ALREADY_SIGNALED||status==GL_CONDITION_SATISFIED)
+                        return pilivr::MovieFence::Ready;
+                }
+                failedId=next.id;
+                return pilivr::MovieFence::Failed;
+            });
+            if(selected){
+                const auto& cur=app.frames[movie.slot];
+                if(cur.mode!=displayedMode||cur.stream!=displayedStream||cur.strength!=displayedStrength||cur.width!=displayedWidth){
+                    shouldLog=true;
+                    logFrame.stream=cur.stream;logFrame.id=cur.id;logFrame.mode=cur.mode;
+                    logFrame.strength=cur.strength;logFrame.timestamp=cur.timestamp;logFrame.width=cur.width;
+                    displayedWidth=cur.width;
+                    displayedMode=cur.mode;displayedStream=cur.stream;displayedStrength=cur.strength;
+                }
             }
-            if(cur.id>app.consumed.load())app.consumed=cur.id;
-            displayedId=cur.id;
-            motionClock.selected(cur.kind);
-            if(cur.mode!=displayedMode||cur.stream!=displayedStream||cur.strength!=displayedStrength||cur.width!=displayedWidth){
-                shouldLog=true;
-                logFrame.stream=cur.stream;logFrame.id=cur.id;logFrame.mode=cur.mode;
-                logFrame.strength=cur.strength;logFrame.timestamp=cur.timestamp;logFrame.width=cur.width;
-                displayedWidth=cur.width;
-                displayedMode=cur.mode;displayedStream=cur.stream;displayedStrength=cur.strength;
-            }
         }
-        }
-        if(waitFence){
+#if PILI_TEST
+        if(status)recordFence(fenceKind,status,when);
+#endif
+        if(status==GL_TIMEOUT_EXPIRED)return;
+        if(status==GL_ALREADY_SIGNALED||status==GL_CONDITION_SATISFIED){
+            // GLES 3.0 D.3.1 / 3.2 5.3.1 specify FenceSync + WaitSync for
+            // shared objects. The producer has already completed. Rebind at copy.
             glWaitSync(waitFence,0,GL_TIMEOUT_IGNORED);
             glDeleteSync(waitFence);
+        }else if(failedId){
+            // Consume the poll error here so the next unrelated glcheck won't throw.
+            const GLenum error=waitFence?glGetError():GL_NO_ERROR;
+            LOGE("PRESENT discarded id=%llu producerFence=%s status=%u GL=%u",
+                (unsigned long long)failedId,waitFence?"failed":"missing",status,error);
+            if(waitFence&&glIsSync(waitFence))glDeleteSync(waitFence);
+            return;
         }
         if(shouldLog){
             LOGI("PRESENT left+right stream=%d id=%llu mode=%d level=%d pts=%lld eye=%dx%d",
@@ -634,6 +636,30 @@ void main(){
         }
     }
 #endif
+    bool fenceFilmRead(){
+        GLsync newFence=glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);
+        glFlush();
+        if(!newFence){
+            const GLenum error=glGetError();
+            if(!consumerFence.pending())LOGE("FILM consumer fence GL=%u, retaining slot %d",error,movie.slot);
+            std::lock_guard lock(app.frameMutex);
+            app.consumerFencePending=true;
+            if(consumerFence.failure()==pilivr::ConsumerFenceTracker::Status::Exhausted||app.frameRingClosing)
+                throw std::runtime_error("FILM consumer fence failed");
+            return false;
+        }
+        {
+            std::lock_guard lock(app.frameMutex);
+            if(movie.slot>=0&&(!app.frameRingClosing||app.frameCopyInFlight||app.consumerFencePending))
+                std::swap(newFence,app.frames[movie.slot].consumerFence);
+            consumerFence.success();
+            app.consumerFencePending=false;
+            app.frameCv.notify_all();
+        }
+        // Delete the superseded fence, or the new one if the ring has retired.
+        if(newFence)glDeleteSync(newFence);
+        return true;
+    }
     void updateFilm(const Frame& cur,int i,GLuint dest,int eMode,const std::string& sample){
         auto& sw=renderSet->film[i];
         bool copied=false;
@@ -648,7 +674,6 @@ void main(){
         if(!copied){
             sw.bind(dest);
             glUseProgram(scene);
-            glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,cur.tex);
             glUniform1i(scenePanelKind,0);
             glUniform1i(sceneEye,i);
             glUniform2f(scenePanelSize,float(sw.w),float(sw.h));
@@ -771,11 +796,12 @@ void main(){
             }
         }
         latch(when,displayPeriod);
+        const int slot=consumerFence.pending()?-1:movie.slot;
         std::string sample;
 #if PILI_TEST
         {
             std::lock_guard lock(app.uiMutex);
-            if(slot>=0&&app.frames[slot].stream==app.sampleStream&&!app.sampleDirectory.empty()){
+            if(slot>=0&&movie.stream==app.sampleStream&&!app.sampleDirectory.empty()){
                 const char* name=panelKind==CALIBRATION?"calibration":panelKind==DISPLAY?"display":menu?"menu":"video";
                 sample=app.sampleDirectory+"/"+name;
                 app.sampleDirectory.clear();
@@ -789,10 +815,9 @@ void main(){
         // Home, browse and playlist pages own the frame: never leave a stale movie quad
         // behind them, even across transient frames before menuActive settles.
         const bool filmAllowed=!latchedMenuActive&&windowSpec(panelKind).filmVisible;
-        if(!filmAllowed&&(isBrowseKind(panelKind)||panelKind==LIST||latchedMenuActive)){
-            slot=-1;
+        if(slot>=0&&!filmAllowed&&(isBrowseKind(panelKind)||panelKind==LIST||latchedMenuActive)){
             std::lock_guard lock(app.frameMutex);
-            app.reading=-1;
+            movie.slot=app.reading=-1;
         }
         if(filmAllowed)requestedFilm=app.presentation.load();
         r.picture.retain(requestedFilm);
@@ -858,44 +883,54 @@ void main(){
                 else layers.quad(local,r.film[eyeIdx],pose,pointing.film.width,visibility(eyeIdx),filmAlpha);
             };
             if(slot>=0){
-                Frame& cur=app.frames[slot];
                 Frame snap{};
-                bool validSnap=false;
+                bool submitSnap=false,copy=false;
                 {
                     std::lock_guard lock(app.frameMutex);
-                    snap.id=cur.id;
-                    snap.tex=cur.tex;
-                    snap.width=cur.width;
-                    snap.stream=cur.stream;
-                    snap.epoch=cur.epoch;
-                    snap.timestamp=cur.timestamp;
-                    snap.kind=cur.kind;
-                    snap.latchedAt=cur.latchedAt;
-                    validSnap=(snap.id!=0&&snap.tex!=0&&snap.width>0&&snap.stream==app.stream.load()&&
-                               snap.epoch==app.epoch.load()&&requestedFilm==app.presentation.load());
-                    if(!validSnap)app.reading=-1;
+                    if(!app.frameRingClosing){
+                        const auto& cur=app.frames[slot];
+                        snap.id=cur.id;
+                        snap.tex=cur.tex;
+                        snap.width=cur.width;
+                        snap.stream=cur.stream;
+                        snap.epoch=cur.epoch;
+                        snap.timestamp=cur.timestamp;
+                        snap.kind=cur.kind;
+                        snap.latchedAt=cur.latchedAt;
+                    }
+                    const bool validSnap=!app.frameRingClosing&&snap.id&&snap.tex&&snap.width>0&&
+                        snap.stream==app.stream.load()&&snap.epoch==app.epoch.load()&&requestedFilm==app.presentation.load();
+                    if(!validSnap)movie.slot=app.reading=-1;
+                    submitSnap=validSnap&&room(2);
+                    copy=submitSnap&&(r.picture.id!=snap.id||edgeChanged||!sample.empty());
+                    if(copy)app.frameCopyInFlight=true;
                 }
-                if(!validSnap){
-                    slot=-1;
-                }else if(room(2)){
-                    if(r.picture.id!=snap.id||edgeChanged||!sample.empty()){
+                if(submitSnap){
+                    if(copy){
+                        struct CopyGuard {
+                            App& app;
+                            pilivr::MovieLatch& movie;
+                            ~CopyGuard(){
+                                std::lock_guard lock(app.frameMutex);
+                                app.frameCopyInFlight=false;
+                                if(app.frameRingClosing)movie.slot=app.reading=-1;
+                                app.frameCv.notify_all();
+                            }
+                        } guard{app,movie};
                         // Queue both eyes before releasing either swapchain.
                         // One flush covers both copies and the reader fence.
                         const GLuint dst[]={r.film[0].acquire(),r.film[1].acquire()};
+                        // GLES 3.2 5.3.3 rule 4 also applies to the by-name copy path.
+                        glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,snap.tex);
                         for(int i=0;i<2;i++)updateFilm(snap,i,dst[i],curEdge,sample);
                         glBindFramebuffer(GL_FRAMEBUFFER,0);
-                        GLsync newFence=glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);
-                        glFlush();
+                        fenceFilmRead();
                         for(auto& sw:r.film)sw.release();
                         r.picture={snap.id,requestedFilm};
-                        GLsync oldFence=nullptr;
-                        {
-                            std::lock_guard lock(app.frameMutex);
-                            oldFence=cur.consumerFence;
-                            cur.consumerFence=newFence;
-                        }
-                        if(oldFence)glDeleteSync(oldFence);
                     }
+                    // Closing may have raced a failed fence during swapchain release.
+                    if(consumerFence.pending()&&movie.slot<0)
+                        throw std::runtime_error("FILM consumer fence failed");
                     submittedFilm=snap;
                 }
             }
@@ -1008,8 +1043,8 @@ void main(){
         if(!app.playing)delivery.lastKind=pilivr::MovieFrame::Direct;
         if(millis(stats)>=3000){
             const double window=millis(stats);
-            LOGI("XR focused=%d display=%.1f newVideo=%.1f stereoViews=2 HUD=%d menu=%d rate=%.1f eye=%d",
-                focused,1000.*submitted/window,1000.*changes/window,show,menu,refresh.actual,screen.eye);
+            LOGI("XR focused=%d display=%.1f newVideo=%.1f stereoViews=2 HUD=%d menu=%d rate=%.1f eye=%d fenceDeferredTicks=%u",
+                focused,1000.*submitted/window,1000.*changes/window,show,menu,refresh.actual,screen.eye,delivery.fenceDeferredTicks);
             if(!deliveryMs.empty()){
                 // Counts worker publications missed by the XR loop. The timing ends
                 // at xrEndFrame, before compositor scan-out and optical display.
@@ -1033,8 +1068,33 @@ void main(){
         }
     }
     void pump(){
+        struct PumpGuard {
+            App& app;
+            pilivr::MovieLatch& movie;
+            PumpGuard(App& a,pilivr::MovieLatch& m):app(a),movie(m){
+                std::lock_guard lock(app.frameMutex);
+                app.xrActive=true;
+            }
+            ~PumpGuard(){
+                // Stop the producer before dropping a potentially unfenced pin.
+                if(!app.quit)app.requestStop();
+                std::lock_guard lock(app.frameMutex);
+                app.xrActive=false;
+                app.frameCopyInFlight=false;
+                movie.slot=app.reading=-1;
+                app.frameCv.notify_all();
+            }
+        } guard{app,movie};
         while(!app.quit){
             events();
+            if(consumerFence.pending()){
+                bool closing;
+                {
+                    std::lock_guard lock(app.frameMutex);
+                    closing=app.consumerFencePending&&app.frameRingClosing;
+                }
+                if(closing)fenceFilmRead();
+            }
             if(!running||app.quit){std::this_thread::sleep_for(10ms);continue;}
             configure();
             XrFrameWaitInfo wi{XR_TYPE_FRAME_WAIT_INFO}; XrFrameState state{XR_TYPE_FRAME_STATE};

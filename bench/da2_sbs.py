@@ -31,7 +31,13 @@ def section(text, start, end):
 
 
 def shader(text, name):
-    return section(text, name+'=program(R"glsl(', ')glsl"').split('R"glsl(', 1)[1]
+    src = section(text, name+'=program(R"glsl(', ')glsl"').split('R"glsl(', 1)[1]
+    token = "// PILI_PROJECTED_LAYERS"
+    if token in src:
+        shared = (NATIVE / "projected_layers.h").read_text()
+        layers = section(shared, 'kProjectedLayers[]=R"glsl(', ')glsl"').split('R"glsl(', 1)[1]
+        src = src.replace(token, layers, 1)
+    return src
 
 
 def build(tmp, *, layers=False):
@@ -41,6 +47,9 @@ def build(tmp, *, layers=False):
     video = (NATIVE / "video.h").read_text()
     gpu = (NATIVE / "disparity_gpu.h").read_text()
     (tmp / "disparity_gpu.h").write_text(gpu.replace('#include "common.h"', ''))
+    # Keep the projector beside the host-adapted GPU header. Otherwise its
+    # quoted include loads the Android header again from the native tree.
+    (tmp / "stereo_projector.h").write_text((NATIVE / "stereo_projector.h").read_text())
     # Use exactly the app's full-screen triangle, sampler state and shaders.
     code = section(common, "inline void glcheck(", "struct Env {")
     code += section(common, "inline GLuint program(", '#include "panel_geometry.h"')

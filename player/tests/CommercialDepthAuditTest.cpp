@@ -160,14 +160,14 @@ int main(){
                         const float conv=computeSafeConv(0.11f,shift,sw,dist);
                         const float totalBgMeters=2.f*shift*conv*sw;
                         const float totalBgDeg=(2.f*std::atan((totalBgMeters*0.5f)/dist))*180.f/3.14159265f;
-                        assert(totalBgMeters<=0.0525f);
-                        assert(totalBgDeg<=0.91f);
+                        assert(totalBgMeters<=0.0565f);
+                        assert(totalBgDeg<=1.13f);
                     }
                 }
             }
         }
     }
-    std::cout<<"PASS [2] physical IPD cap: <=5.2cm and <=0.90deg across 108 configs\n";
+    std::cout<<"PASS [2] physical IPD cap: <=5.6cm and <=1.12deg across 108 configs\n";
 
     // 3. Thread safety: two Disparity instances running concurrently
     std::vector<float> zTest(W*H,0.2f);
@@ -280,20 +280,24 @@ int main(){
                  <<" edges=("<<nEdgeL<<","<<nEdgeR<<") eyeW=("<<wL<<","<<wR<<")\n";
     }
 
-    // 9. smoothFgScale EMA contract + monotonic-deque narrow protection parity & speed.
+    // 9. A foreground plateau inherits a common width budget up to its
+    // silhouette. A higher neighbour separated by a valley cannot lift it.
     {
-        const float nan=std::numeric_limits<float>::quiet_NaN();
-        const float inf=std::numeric_limits<float>::infinity();
-        assert(std::abs(Disparity::smoothFgScale(0.80f,0.55f,false,false)-0.80f)<1e-6f);
-        assert(std::abs(Disparity::smoothFgScale(0.62f,0.98f,true,true)-0.62f)<1e-6f);
-        assert(std::abs(Disparity::smoothFgScale(0.77f,nan,true,false)-0.77f)<1e-6f);
-        assert(std::abs(Disparity::smoothFgScale(0.77f,inf,true,false)-0.77f)<1e-6f);
-        assert(std::abs(Disparity::smoothFgScale(0.35f,0.55f,false,false)-0.35f)<1e-6f);
-        assert(std::abs(Disparity::smoothFgScale(0.20f,0.55f,false,false)-0.35f)<1e-6f);
-        assert(Disparity::smoothFgScale(1.4f,0.9f,true,false,1.0f)<=1.0f);
-        const float ema=Disparity::smoothFgScale(1.0f,0.8f,true,false,0.10f);
-        assert(std::abs(ema-0.82f)<1e-6f);
-
+        constexpr int width=120;
+        float src[width], marker[width], dst[width];
+        for(int n:{1,2,7,18,25,26,40}){
+            std::fill_n(src,width,.5f);
+            std::fill_n(src+10,n,1.f);
+            std::fill_n(src+11+n,50,.93f);
+            Disparity::seedRow(src,marker,width,.02f);
+            Disparity::reconstructRow(src,marker,dst,width);
+            const float cap=.5f+float((n+1)/2)*.02f;
+            for(int x=0;x<width;++x){
+                assert(dst[x]<=src[x] && dst[x]>=marker[x]);
+                if(x>=10 && x<10+n) assert(std::abs(dst[x]-cap)<1e-6f);
+            }
+            assert(dst[10+n]==.5f && std::abs(dst[36+n]-.93f)<1e-6f);
+        }
         struct Case{int w,h;float shift;};
         for(const auto& c : std::vector<Case>{{518,294,0.032f},{448,252,0.024f},{12,40,0.05f},{3,3,0.01f}}){
             const size_t n=size_t(c.w)*size_t(c.h);
@@ -361,7 +365,7 @@ int main(){
             assert(bench.narrowRowTmp.capacity()==capRow && bench.narrowDq.capacity()==capDq
                    && bench.narrowPos.capacity()==capPos && bench.protBuf.capacity()==capProt);
             assert(optMs<refMs);
-            std::cout<<"PASS [9] smoothFgScale & monotonic-deque narrowProtect (guide="<<(g?"rgba":"null")
+            std::cout<<"PASS [9] local reconstruction & monotonic-deque narrowProtect (guide="<<(g?"rgba":"null")
                      <<"): bit-exact (err="<<maxErr<<"), deque="<<optMs<<" ms vs naive="<<refMs
                      <<" ms ("<<refMs/optMs<<"x speedup), zero realloc\n";
         }
@@ -696,7 +700,7 @@ int main(){
                  <<", Lipschitz (dx,dy) & cone OK\n";
     }
 
-    // 13. Binocular-fusion recalibration, FOV-safe shift, and floor-immune fgScale.
+    // 13. Binocular-fusion recalibration, FOV-safe shift, and floor-independent depth.
     {
         // (a) computeFovSafeShift identity at reference & smaller ratios, scales down on wider/zoomed screens.
         for(int s=1;s<=3;s++){
@@ -716,7 +720,7 @@ int main(){
         assert(computeFovSafeShift(std::numeric_limits<float>::quiet_NaN())==0.f);
         std::cout<<"PASS [13a] computeFovSafeShift: identity at reference/smaller FOV, bounded on 7.0m/3.0m\n";
 
-        // (b) Floor-immune computeFgScale with bright bottom 28% stage floor.
+        // (b) Local width protection with bright bottom 28% stage floor.
         {
             constexpr int FW=384, FH=224;
             auto makeScene=[&](std::initializer_list<int> centers,int dw,int dy0,int dy1){
@@ -735,36 +739,42 @@ int main(){
             auto s1=makeScene({FW/2},int(FW*0.06f),yTop,yBot);
             auto s3=makeScene({FW/4,FW/2,3*FW/4},int(FW*0.05f),yTop,yBot);
             auto big=makeScene({FW/2},int(FW*0.55f),(FH-FH*80/100)/2,(FH-FH*80/100)/2+(FH*80)/100);
-            const float f1=Disparity::computeFgScale(s1.data(),FW,FH);
-            const float f3=Disparity::computeFgScale(s3.data(),FW,FH);
-            const float fBig=Disparity::computeFgScale(big.data(),FW,FH);
-            assert(f1<=0.55f);
-            assert(f3<=0.55f);
-            assert(fBig>=0.99f);
-            assert(Disparity::computeFgScale(nullptr,FW,FH)==1.f);
-            std::cout<<"PASS [13b] floor-immune computeFgScale: 1-dancer="<<f1
+            Disparity d;
+            auto peak=[&](const std::vector<float>& img){
+                return d.prepare(img.data(),FW,FH,.034f)[FH/2*FW+FW/2];
+            };
+            const float f1=peak(s1),f3=peak(s3),fBig=peak(big);
+            assert(f3>.64f && f1>f3 && f1<fBig-.01f && fBig>.88f);
+            // On the LDI path (skipWidthCap=true), narrow dancers preserve full un-flattened depth.
+            const float f3Ldi=d.prepare(s3.data(),FW,FH,.034f,16.f/9,1.f,nullptr,
+                                        DisparityPreset::standard(),true)[FH/2*FW+FW/2];
+            assert(f3Ldi>fBig-.02f && f3Ldi>f3+.05f);
+            std::fill(s1.begin()+(FH*72)/100*FW,s1.end(),.20f);
+            assert(peak(s1)==f1);
+            std::cout<<"PASS [13b] floor-independent depth: 1-dancer="<<f1
                      <<" 3-dancer="<<f3<<" close-up="<<fBig<<"\n";
         }
 
         // (c) Near crossed & far divergence angles at 5.2m @ 3.1m with balanced convergence.
         {
+            float nearDegs[4]={};
             for(int s=1;s<=3;s++){
                 const float sh=eyeShift(s,10000);
                 const float c=computeSafeConv(0.20f,sh,5.2f,3.1f);
                 const float nearFrac=2.f*sh*comfortableDisparityOffset(1.f-0.5f-c,sh);
                 const float nearDeg=2.f*std::atan((nearFrac*5.2f*0.5f)/3.1f)*180.f/3.14159265f;
                 const float farFrac=2.f*sh*c;
-                const float farDeg=2.f*std::atan((farFrac*0.5f)/3.1f)*180.f/3.14159265f;
-                constexpr float kNearMax[4]={0.f,0.9f,1.35f,1.75f};
+                const float farDeg=2.f*std::atan((farFrac*5.2f*0.5f)/3.1f)*180.f/3.14159265f;
+                constexpr float kNearMax[4]={0.f,1.0f,1.65f,2.55f};
                 assert(nearDeg>0.f && nearDeg<=kNearMax[s]);
-                assert(farDeg<=0.90f);
+                assert(farDeg<=1.13f);
+                nearDegs[s]=nearDeg;
                 std::cout<<"PASS [13c] S"<<s<<" near crossed="<<nearDeg<<" deg (limit "<<kNearMax[s]
                          <<"), far divergence="<<farDeg<<" deg\n";
             }
-            assert(std::abs(Disparity::narrowLiftGainForFg(1.f)-0.68f)<1e-6f);
-            assert(Disparity::narrowLiftGainForFg(0.42f)<Disparity::narrowLiftGainForFg(1.f));
+            assert(nearDegs[3]>=nearDegs[2]*1.45f);
             assert(stepConvergence(0.20f,0.30f,false,false)>0.20f);
-            assert(stepConvergence(0.20f,0.30f,false,false)<=0.26f);
+            assert(stepConvergence(0.20f,0.30f,false,false)<=0.28f);
         }
     }
 

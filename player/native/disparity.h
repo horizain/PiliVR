@@ -8,9 +8,10 @@
 // Calibrated against Pico official spatial photos (p95 binocular disparity ~3.1-3.3%
 // of eye width) while keeping uncrossed background divergence below human IPD.
 inline float eyeShift(int strength,int baseline){
-    // 80-deg cinema screen Panum fusion calibration (~1.2 / 1.8 / 2.3 deg total span
-    // with balanced convergence) so both eyes fuse solidly without diplopia.
-    constexpr float ranges[]={0.f,.014f,.021f,.027f};
+    // 80-deg cinema screen Panum fusion calibration: calibrated cinema screen spans
+    // ~1.1 / 2.0 / 3.2 deg total span. Enhanced matches Pico official spatial photos
+    // (p95 ~3.1-3.3% eye width), with a nominal Enhanced/Standard ratio of 1.565 (0.036 / 0.023).
+    constexpr float ranges[]={0.f,.014f,.023f,.036f};
     return ranges[std::clamp(strength,0,3)]*(std::clamp(baseline,8000,12500)*.0001f);
 }
 
@@ -28,39 +29,39 @@ inline float computeFovSafeShift(float shift,float screenWidthM=5.2f,float viewD
 }
 
 // Bound far-background binocular separation (2 * shift * convBase)
-// by the smaller of the angular (~0.90 deg) and physical (5.2 cm) limits.
+// by the smaller of the angular (~1.12 degrees, 0.01955 rad) and physical (5.6 cm, 0.028 m per eye) limits.
 inline float computeSafeConv(float convBase,float shift,float screenWidthM=5.2f,float viewDistM=kDefaultViewDistM){
     if(!std::isfinite(convBase)||!std::isfinite(shift)||!std::isfinite(screenWidthM)||!std::isfinite(viewDistM)||shift<=1.e-5f) return 0.f;
     const float w=std::max(screenWidthM,0.5f);
     const float d=std::max(viewDistM,0.5f);
-    const float ipdCap=0.026f/w;
-    const float angCap=(0.01571f*d*0.5f)/w;
+    const float ipdCap=0.028f/w;
+    const float angCap=(0.01955f*d*0.5f)/w;
     const float maxPerEyeShift=std::min(ipdCap,angCap);
-    return std::clamp(std::min(convBase,maxPerEyeShift/shift),0.f,0.26f);
+    return std::clamp(std::min(convBase,maxPerEyeShift/shift),0.f,0.28f);
 }
 
 inline float baseStereoShift(int strength,int baseline,int spaceDepth){
     return eyeShift(strength,baseline)*float(std::clamp(spaceDepth,75,135))*.01f;
 }
 
-// Both eye shaders bound the combined horizontal lookup at 0.036. Reserve
-// room *after* scene/confidence scaling so weak scenes keep their contrast.
+// Cap tracked scene shift at 0.048 after scene/confidence scaling.
+// The eye shaders separately bound horizontal head displacement.
 inline float sceneShift(float base,float scale,bool tracked){
     const float shift=base*scale;
-    return tracked?std::min(shift,.034f):shift;
+    return tracked?std::min(shift,.048f):shift;
 }
 
 // Comfortable nonlinear disparity offset compression (C1-continuous at both knees,
 // strictly monotonic with derivative in (0, 1] so the inverse warp stays contractive).
-// Preserves 100% linear 3D pop in midground/normal foreground [-0.12, +0.22] while
+// Preserves 100% linear 3D pop in midground/normal foreground [-0.20, +0.28] while
 // softly compressing extreme near protrusion and far divergence into Panum's fusion zone.
 inline float comfortableDisparityOffset(float rawOffset,float absShift){
-    constexpr float kFarKnee=0.12f;
-    constexpr float kFarHeadroom=0.12f;
-    constexpr float kNearKnee=0.22f;
-    const float t=std::clamp((absShift-0.025f)/0.030f,0.f,1.f);
+    constexpr float kFarKnee=0.20f;
+    constexpr float kFarHeadroom=0.14f;
+    constexpr float kNearKnee=0.28f;
+    const float t=std::clamp((absShift-0.032f)/0.030f,0.f,1.f);
     const float s=t*t*(3.f-2.f*t);
-    const float nearHeadroom=0.20f-0.06f*s;
+    const float nearHeadroom=0.22f-0.06f*s;
     if(rawOffset<-kFarKnee){
         const float excess=-rawOffset-kFarKnee;
         return -kFarKnee-kFarHeadroom*excess/(kFarHeadroom+excess);
@@ -78,15 +79,19 @@ struct StereoProjection {
     }
 };
 
-inline StereoProjection stereoProjection(int strength,int baseline,int spaceDepth,float sceneScale,
-                                         float autoConv,int biasMilli,float width,float distance,bool tracked){
-    const float base=computeFovSafeShift(baseStereoShift(strength,baseline,spaceDepth),width,distance);
-    const float shift=sceneShift(base,sceneScale,tracked);
+inline float projectionConvergence(float autoConv,int biasMilli,float shift,float width,float distance){
     // The shader subtracts conv. Positive UI steps move the foreground out.
     // Start at the actual automatic plane, even when the far cap is active.
     const float origin=computeSafeConv(autoConv,shift,width,distance);
     const float adjusted=origin-std::clamp(biasMilli,-30,30)*.001f;
-    return {shift,computeSafeConv(adjusted,shift,width,distance),sceneShift(base,1.f,tracked)};
+    return computeSafeConv(adjusted,shift,width,distance);
+}
+
+inline StereoProjection stereoProjection(int strength,int baseline,int spaceDepth,float sceneScale,
+                                         float autoConv,int biasMilli,float width,float distance,bool tracked){
+    const float base=computeFovSafeShift(baseStereoShift(strength,baseline,spaceDepth),width,distance);
+    const float shift=sceneShift(base,sceneScale,tracked);
+    return {shift,projectionConvergence(autoConv,biasMilli,shift,width,distance),sceneShift(base,1.f,tracked)};
 }
 
 // Dynamic Cinema Floating Stereo Window excess (0 when background or well inside frame).
@@ -102,13 +107,13 @@ inline float floatingWindowExcess(float uvX,int eye,float absShift,float effDisp
 // on dark/static scenes while still snapping immediately on scene cuts.
 inline float stepConvergence(float current,float target,bool hasHistory,bool sceneCut,
                              float alpha=0.08f,float deadband=0.002f,float maxStep=0.0045f){
-    if(!std::isfinite(target)) return std::isfinite(current)?std::clamp(current,0.04f,0.26f):0.08f;
-    target=std::clamp(target,0.04f,0.26f);
+    if(!std::isfinite(target)) return std::isfinite(current)?std::clamp(current,0.04f,0.28f):0.08f;
+    target=std::clamp(target,0.04f,0.28f);
     if(!hasHistory||sceneCut||!std::isfinite(current)) return target;
     const float diff=target-current;
     if(std::abs(diff)<=deadband) return current;
     const float step=std::clamp(alpha*diff,-maxStep,maxStep);
-    return std::clamp(current+step,0.04f,0.26f);
+    return std::clamp(current+step,0.04f,0.28f);
 }
 
 // Active (non-letterbox / non-pillarbox) frame bounds in depth-map pixel coordinates.
@@ -452,7 +457,7 @@ struct Disparity {
 
     // Shared with the depth-map preview shader, which undoes remap() so the
     // 3D preview keeps the same 0=far,1=near scale as the 2D one.
-    static constexpr float Exponent=1.30f;
+    static constexpr float Exponent=1.08f;
     static float remap(float depth,float /*space*/=1.f){
         static constexpr int kLutN=1024;
         static const struct PowLut {
@@ -489,7 +494,7 @@ struct Disparity {
     // reject wide torsos while confirming narrow limb plateaus without vertical
     // shear or halo wobble.
     static constexpr float kNarrowLiftGain = 0.68f;
-    static float narrowLiftGainForFg(float fgScale) { return kNarrowLiftGain * (0.45f + 0.55f * std::clamp(fgScale, 0.35f, 1.0f)); }
+    static constexpr float kNarrowLiftGainLdi = 0.96f;
     static void narrowProtectRadii(float dx,int w,int outR[4]){
         const float rLip=0.25f/std::max(dx,1.e-6f);
         constexpr float kMults[4]={1.00f,1.32f,1.65f,1.98f};
@@ -504,12 +509,6 @@ struct Disparity {
     }
     static float smoothTopHat(float th){
         return smoothGate(0.055f,0.13f,th);
-    }
-    static float smoothFgScale(float target,float prev,bool hasHistory,bool sceneCut,float alpha=0.10f){
-        target=std::isfinite(target)?std::clamp(target,0.35f,1.0f):1.0f;
-        if(!hasHistory||sceneCut||!std::isfinite(prev)) return target;
-        alpha=std::isfinite(alpha)?std::clamp(alpha,0.f,1.f):0.10f;
-        return std::clamp(prev+alpha*(target-prev),0.35f,1.0f);
     }
     // O(W) sliding-window minimum and argmin over [x-r, x] (reverse=false) or
     // [x, x+r] (reverse=true) via one forward monotonic deque on the mapped index.
@@ -554,7 +553,7 @@ struct Disparity {
     // vertical pass and pointwise max(surf, protBuf) + border cone clamp preserve
     // strict (dx, dy) Lipschitz bounds everywhere. Zero heap realloc after warmup.
     void narrowProtectStage(const float* remCopy,float* surf,int width,int height,float dx,float dy,
-                            const unsigned char* guide=nullptr,float fgScale=1.f){
+                            const unsigned char* guide=nullptr,float liftGain=kNarrowLiftGain){
         if(!remCopy||!surf||width<=0||height<=0) return;
         const size_t nPix=size_t(width)*size_t(height);
         int rads[4];
@@ -568,7 +567,6 @@ struct Disparity {
         float* wAcc=minR+width;
         int* posL=narrowPos.data();
         int* posR=posL+width;
-        const float liftGain=narrowLiftGainForFg(fgScale);
         for(int y=0;y<height;y++){
             const size_t row=size_t(y)*size_t(width);
             const float* __restrict srcRow=remCopy+row;
@@ -637,123 +635,46 @@ struct Disparity {
             }
         }
     }
-    static float fgScaleForShift(float fgScale,float shift){
-        fgScale=std::clamp(fgScale,0.35f,1.0f);
-        if(!std::isfinite(shift)||shift<=0.021f||fgScale>=0.95f) return fgScale;
-        const float smallness=smoothGate(0.95f,0.70f,fgScale);
-        const float budget=fgScale*(0.021f/shift);
-        return std::clamp(fgScale+smallness*(budget-fgScale),0.35f,1.0f);
+    // Grayscale reconstruction by dilation along the epipolar line. A peak
+    // must have horizontal support on both sides, then its supported depth
+    // can extend back to the silhouette, but never across a deeper valley.
+    // For a rectangular object of width w this limits the extra disparity
+    // to about kWidthFraction * w (both eyes together), uniformly across it.
+    // No scene histogram, connected-component threshold or running gain.
+    static constexpr float kWidthFraction=0.24f;
+    // A width cap inversely proportional to the requested shift cancels
+    // the strength control for small subjects. Share the gain equally
+    // in log space between silhouette protection and stereo projection.
+    // Use at most the nominal Standard shift for reconstruction support.
+    // The projector applies the requested shift to that camera surface.
+    static float projectedSupportShift(float shift){
+        const float standard=eyeShift(2,10000);
+        return std::min(shift,standard);
     }
-    static float reliefGainForFg(float reliefGain,float effFgScale){
-        return reliefGain*smoothGate(0.45f,0.92f,effFgScale);
-    }
-    static float sCurveGainForFg(float sCurveGain,float effFgScale){
-        return sCurveGain*(0.55f+0.45f*smoothGate(0.45f,0.92f,effFgScale));
-    }
-    static float computeFgScale(const float* source,int width,int height){
-        if (width <= 0 || height <= 0 || !source) return 1.f;
-        const int y0 = (height >= 16) ? (height * 8) / 100 : 0;
-        const int y1 = (height >= 16) ? std::max(y0 + 1, (height * 72) / 100) : height;
-        int64_t nearCnt=0,sampleCnt=0;
-        int hist[64]{};
-        const int stepY=std::max(1,(y1-y0)/48);
-        const int stepX=std::max(1,width/96);
-        std::vector<float> rowRuns;
-        rowRuns.reserve(64);
-        for(int y=y0;y<y1;y+=stepY){
-            const size_t row=size_t(y)*size_t(width);
-            int rowSamples=0,bestRun=0,curRun=0;
-            for(int x=0;x<width;x+=stepX){
-                const float d=source[row+size_t(x)];
-                if(!std::isfinite(d)){ curRun=0; continue; }
-                ++sampleCnt;
-                ++rowSamples;
-                const int bin=std::clamp(int(d*63.f+0.5f),0,63);
-                ++hist[bin];
-                if(d>0.60f){ ++nearCnt; ++curRun; bestRun=std::max(bestRun,curRun); }
-                else curRun=0;
-            }
-            if(bestRun>0 && rowSamples>0) rowRuns.push_back(float(bestRun)/float(rowSamples));
+    // The width of a connected region can jump from one scanline to
+    // another when two silhouettes join. Allow physical changes in the
+    // input, but limit the extra shear caused by the width correction.
+    static constexpr float kShapeSlope=kWidthFraction*.25f;
+    static void regularizeRows(const float* mask,float* layer,int w,int h,float dy){
+        const size_t n=size_t(w)*h;
+        for(size_t i=w;i<n;++i)
+            layer[i]=std::min(layer[i],layer[i-w]+dy+std::abs(mask[i]-mask[i-w]));
+        for(size_t i=n-w;i>0;){
+            --i;
+            layer[i]=std::min(layer[i],layer[i+w]+dy+std::abs(mask[i]-mask[i+w]));
         }
-        const float fgMidFrac=(sampleCnt>0)?float(nearCnt)/float(sampleCnt):1.f;
-        float subjWidthFrac=0.f;
-        if(!rowRuns.empty()){
-            size_t idx=(rowRuns.size()*3)/4;
-            if(idx>=rowRuns.size()) idx=rowRuns.size()-1;
-            std::nth_element(rowRuns.begin(),rowRuns.begin()+idx,rowRuns.end());
-            subjWidthFrac=rowRuns[idx];
-        }
-        const float areaScale=0.48f+0.52f*smoothGate(0.015f,0.14f,fgMidFrac);
-        const float widthScale=0.45f+0.55f*smoothGate(0.035f,0.16f,subjWidthFrac);
-        const float scale1=std::clamp(std::min(areaScale,widthScale),0.42f,1.0f);
-
-        // Tier 2: detect isolated narrow foreground subjects even when indoor
-        // walls or side framing sit near 0.60 and mask the global Tier-1 check.
-        // Narrow border-touching wall slivers are excluded while wide close-up
-        // subjects (>=20% row width) remain counted so close-ups keep full pop.
-        float scale2=1.0f;
-        if(sampleCnt>0){
-            auto pct=[&](int p)->float{
-                const int64_t target=(sampleCnt*p)/100;
-                int64_t acc=0;
-                for(int k=0;k<64;k++){
-                    acc+=hist[k];
-                    if(acc>=target) return float(k)*(1.f/63.f);
-                }
-                return 1.f;
-            };
-            const float p50=pct(50);
-            const float p98=pct(98);
-            if(p98>0.74f && (p98-p50)>0.20f){
-                const float hiThresh=std::clamp(std::max(p98-0.18f,p50+0.16f),0.70f,0.80f);
-                const int y1Hi=(height>=16)?std::max(y0+1,(height*68)/100):height;
-                int64_t hiNear=0,hiSampleCnt=0;
-                std::vector<float> hiRuns;
-                hiRuns.reserve(64);
-                for(int y=y0;y<y1Hi;y+=stepY){
-                    const size_t row=size_t(y)*size_t(width);
-                    int rowSamples=0;
-                    for(int x=0;x<width;x+=stepX) ++rowSamples;
-                    hiSampleCnt+=rowSamples;
-                    int bestRun=0,curRun=0,runStart=0,idxX=0;
-                    auto commitRun=[&](int start,int end){
-                        const int len=end-start;
-                        if(len<=0) return;
-                        const bool touchesBorder=(start==0 || end==rowSamples);
-                        if(touchesBorder && len*5<rowSamples) return;
-                        hiNear+=len;
-                        bestRun=std::max(bestRun,len);
-                    };
-                    for(int x=0;x<width;x+=stepX,++idxX){
-                        const float d=source[row+size_t(x)];
-                        if(std::isfinite(d) && d>hiThresh){
-                            if(curRun==0) runStart=idxX;
-                            ++curRun;
-                        }else if(curRun>0){
-                            commitRun(runStart,idxX);
-                            curRun=0;
-                        }
-                    }
-                    if(curRun>0) commitRun(runStart,idxX);
-                    if(bestRun>0 && rowSamples>0) hiRuns.push_back(float(bestRun)/float(rowSamples));
-                }
-                if(hiRuns.size()>=3 && hiSampleCnt>0){
-                    const float hiArea=float(hiNear)/float(hiSampleCnt);
-                    size_t idx=(hiRuns.size()*60)/100;
-                    if(idx>=hiRuns.size()) idx=hiRuns.size()-1;
-                    std::nth_element(hiRuns.begin(),hiRuns.begin()+idx,hiRuns.end());
-                    const float hiWidth=hiRuns[idx];
-                    const float salience=smoothGate(0.20f,0.34f,p98-p50);
-                    const float hiAreaScale=0.46f+0.54f*smoothGate(0.015f,0.15f,hiArea);
-                    const float hiWidthScale=0.42f+0.58f*smoothGate(0.035f,0.18f,hiWidth);
-                    const float rawScale2=std::clamp(std::min(hiAreaScale,hiWidthScale),0.42f,1.0f);
-                    scale2=1.0f-salience*(1.0f-rawScale2);
-                }
-            }
-        }
-        return std::min(scale1,scale2);
     }
-    const float* prepare(const float* depth,int width,int height,float shift,float aspect=16.f/9,float space=1.f,const unsigned char* guide=nullptr,DisparityPreset preset=DisparityPreset::standard()){
+    static void seedRow(const float* mask,float* marker,int w,float step){
+        marker[0]=mask[0];
+        for(int x=1;x<w;++x) marker[x]=std::min(mask[x],marker[x-1]+step);
+        for(int x=w-2;x>=0;--x) marker[x]=std::min(marker[x],marker[x+1]+step);
+    }
+    static void reconstructRow(const float* mask,const float* marker,float* dst,int w){
+        dst[0]=marker[0];
+        for(int x=1;x<w;++x) dst[x]=std::max(marker[x],std::min(mask[x],dst[x-1]));
+        for(int x=w-2;x>=0;--x) dst[x]=std::max(dst[x],std::min(mask[x],dst[x+1]));
+    }
+    const float* prepare(const float* depth,int width,int height,float shift,float aspect=16.f/9,float space=1.f,const unsigned char* guide=nullptr,DisparityPreset preset=DisparityPreset::standard(),bool skipWidthCap=false){
         if(!depth||width<=0||height<=0||!std::isfinite(shift)||shift<=0.f) return depth;
         if(!std::isfinite(aspect)||aspect<=0.f) aspect=float(width)/float(std::max(1,height));
         const size_t nPix=size_t(width)*size_t(height);
@@ -767,15 +688,6 @@ struct Disparity {
             source=refined.data();
         }
 
-        // Small-subject adaptive disparity softening: when an isolated near subject
-        // occupies only a tiny fraction of the frame (e.g. a distant dancer on a wide
-        // stage or in an indoor room), smoothly cap its pop-out and local relief so
-        // binocular shift stays fusable without twisting faces or warping walls.
-        const float fgScale=fgScaleForShift(computeFgScale(depth,width,height),shift);
-        const float effFgScale=std::clamp(fgScale*preset.depthScale,0.35f,1.0f);
-        const float effReliefGain=reliefGainForFg(preset.reliefGain,effFgScale);
-        const float effSCurveGain=sCurveGainForFg(preset.sCurveGain,effFgScale);
-
         // Cliff-suppressed local relief (r=7): boosts small interior detail
         // while suppressing relief at silhouette cliffs to avoid concave moats.
         gTmp.resize(nPix);
@@ -786,11 +698,11 @@ struct Disparity {
             const float detail=v-m;
             const float tCliff=std::clamp((std::abs(detail)-0.035f)*(1.f/0.070f),0.f,1.f);
             const float cliffKeep=1.f-tCliff*tCliff*(3.f-2.f*tCliff);
-            float r=std::clamp(v+effReliefGain*detail*cliffKeep,0.f,1.f);
+            float r=std::clamp(v+preset.reliefGain*detail*cliffKeep,0.f,1.f);
             // Gentle midground S-curve (smooth cubic) widens front/back separation
             // without clipping near/far plateaus or exceeding safe Panum disparity.
             const float c=r-0.5f;
-            r=std::clamp(r+effSCurveGain*c*(0.25f-c*c),0.f,1.f);
+            r=std::clamp(r+preset.sCurveGain*c*(0.25f-c*c),0.f,1.f);
             surface[i]=r;
         }
         source=surface.data();
@@ -800,18 +712,42 @@ struct Disparity {
         // width around small foreground subjects.
         const float dx=std::min(kLipDx,kLipDxShift*shift)/(shift*width);
         const float dy=std::min(kLipDy,kLipDyShift*shift)/(shift*height*aspect);
-        const float halfLimit=std::min(.5f,.045f/std::max(shift,1.e-6f));
+        const float halfLimit=std::min(.5f,.068f/std::max(shift,1.e-6f));
 
         remCopy.resize(nPix);
-        for(int y=0;y<height;y++){
-            const size_t row=size_t(y)*size_t(width);
-            for(int x=0;x<width;x++){
-                const size_t i=row+size_t(x);
-                float d=remap(source[i],space);
-                if(d>0.5f) d=0.5f+(d-0.5f)*effFgScale;
-                d=std::clamp(d,.5f-halfLimit,.5f+halfLimit);
-                upper[i]=surface[i]=remCopy[i]=d;
+        if(skipWidthCap){
+            for(int y=0;y<height;y++){
+                const size_t row=size_t(y)*size_t(width);
+                for(int x=0;x<width;x++){
+                    const size_t i=row+size_t(x);
+                    float d=remap(source[i],space);
+                    if(d>0.5f) d=0.5f+(d-0.5f)*preset.depthScale;
+                    d=std::clamp(d,.5f-halfLimit,.5f+halfLimit);
+                    remCopy[i]=upper[i]=surface[i]=d;
+                }
             }
+        }else{
+            const float support=projectedSupportShift(shift);
+            for(int y=0;y<height;y++){
+                const size_t row=size_t(y)*size_t(width);
+                for(int x=0;x<width;x++){
+                    const size_t i=row+size_t(x);
+                    float d=remap(source[i],space);
+                    if(d>0.5f) d=0.5f+(d-0.5f)*preset.depthScale;
+                    d=std::clamp(d,.5f-halfLimit,.5f+halfLimit);
+                    surface[i]=d;
+                }
+                seedRow(surface.data()+row,upper.data()+row,width,kWidthFraction/(support*width));
+            }
+            regularizeRows(surface.data(),upper.data(),width,height,kShapeSlope/(support*height*aspect));
+            for(int y=0;y<height;++y){
+                const size_t row=size_t(y)*size_t(width);
+                reconstructRow(surface.data()+row,upper.data()+row,remCopy.data()+row,width);
+                for(int x=0;x<width;++x) upper[row+x]=surface[row+x]=remCopy[row+x];
+            }
+        }
+        for(int y=0;y<height;++y){
+            const size_t row=size_t(y)*size_t(width);
             for(int x=1;x<width;x++){
                 const size_t i=row+size_t(x);
                 upper[i]=std::max(upper[i],upper[i-1]-dx);
@@ -847,7 +783,8 @@ struct Disparity {
         // two-sided narrow cliffs (non-skirt, RGB-confirmed when guide is available)
         // are lifted toward remCopy via LipUpper(P). Pointwise max of two (dx, dy)-
         // Lipschitz surfaces strictly preserves both slope bounds everywhere.
-        narrowProtectStage(remCopy.data(),surface.data(),width,height,dx,dy,guide,effFgScale);
+        narrowProtectStage(remCopy.data(),surface.data(),width,height,dx,dy,guide,
+                           skipWidthCap?kNarrowLiftGainLdi:kNarrowLiftGain);
         return surface.data();
     }
 
@@ -915,7 +852,7 @@ struct StereoScene {
         const float speed=reset?0.f:Disparity::smoothGate(.12f,.55f,motion);
         const float targetScale=std::clamp(.88f+.26f*range-.035f*close-.04f*speed,.90f,1.12f);
         const float anchor=.55f*mid+.45f*front;
-        const float targetConv=std::clamp((Disparity::remap(anchor)-.5f)*.92f,.13f,.25f);
+        const float targetConv=std::clamp((Disparity::remap(anchor)-.5f)*.92f,.13f,.26f);
         // Slow down drift on pans. A real edit adopts the new values
         // together, including a cut reported late by temporal stabilization.
         const float follow=1.f-.70f*speed;

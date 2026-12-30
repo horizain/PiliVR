@@ -84,7 +84,9 @@ inline HeadParallaxState updateHeadParallax(float localHeadX, float localHeadY,
         return {prev.x + alpha * (0.f - prev.x), prev.y + alpha * (0.f - prev.y)};
     }
     const float dist = std::clamp(std::isfinite(filmDistM) ? filmDistM : 3.1f, 1.5f, 8.0f);
-    const float maxX = std::min(baseOffset * 0.45f, std::max(0.f, 0.044f - baseOffset));
+    // CPU head displacement request: 45% of base shift, with a 0.058 total budget.
+    // GPU sampling applies a tighter 32% bound and a 0.054 total budget.
+    const float maxX = std::min(baseOffset * 0.45f, std::max(0.f, 0.058f - baseOffset));
     const float maxY = baseOffset * 0.25f;
     const float hx = std::isfinite(localHeadX) ? localHeadX : 0.f;
     const float hy = std::isfinite(localHeadY) ? localHeadY : 0.f;

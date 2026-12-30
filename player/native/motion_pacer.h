@@ -1,9 +1,66 @@
 #pragma once
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <utility>
+#include "motion_match.h"
 
 namespace pilivr {
+
+// Quantize only after choosing a common orientation for the interval.
+inline constexpr int kCanonicalPhaseTicks = 1 << 20;
+inline int canonicalPhaseTick(double phase) {
+    if (std::isnan(phase)) return kCanonicalPhaseTicks / 2;
+    return int(std::llround(std::clamp(phase, 0., 1.) * kCanonicalPhaseTicks));
+}
+inline float canonicalPhaseFloat(int tick) {
+    return float(std::clamp(tick, 0, kCanonicalPhaseTicks)) / float(kCanonicalPhaseTicks);
+}
+
+struct CanonicalFrameKey {
+    int stream = 0;
+    int epoch = 0;
+    int64_t pts = 0;
+    uint64_t version = 0;
+    bool operator<(const CanonicalFrameKey& o) const {
+        if (stream != o.stream) return stream < o.stream;
+        if (epoch != o.epoch) return epoch < o.epoch;
+        if (pts != o.pts) return pts < o.pts;
+        return version < o.version;
+    }
+    bool operator==(const CanonicalFrameKey& o) const {
+        return stream == o.stream && epoch == o.epoch && pts == o.pts && version == o.version;
+    }
+};
+using MotionEndpointId = CanonicalFrameKey;
+
+struct CanonicalMidpoint {
+    bool swapped = false;
+    int tick = kCanonicalPhaseTicks / 2;
+    float phase = 0.5f;
+};
+
+inline CanonicalMidpoint canonicalizeMidpointTimestamps(
+        const CanonicalFrameKey& a, const CanonicalFrameKey& b, int64_t samplePts) {
+    const bool swapped = b < a;
+    // Widen before subtracting. Even a full int64 clock span times 2^20 fits.
+    const __int128 start = swapped ? b.pts : a.pts;
+    const __int128 end = swapped ? a.pts : b.pts;
+    if (start == end) return {swapped};
+    const __int128 span = end > start ? end - start : start - end;
+    const __int128 offset = end > start ? samplePts - start : start - samplePts;
+    const __int128 elapsed = std::clamp(offset, __int128(0), span);
+    const int tick = int((elapsed * kCanonicalPhaseTicks + span / 2) / span);
+    return {swapped, tick, canonicalPhaseFloat(tick)};
+}
+
+inline CanonicalMidpoint canonicalizeMidpointPhase(
+        const CanonicalFrameKey& a, const CanonicalFrameKey& b, double phase) {
+    const bool swapped = b < a;
+    const int tick = canonicalPhaseTick(swapped ? 1. - phase : phase);
+    return {swapped, tick, canonicalPhaseFloat(tick)};
+}
 
 // The two released eye images outlive their decoder slot. A seek invalidates
 // motion history, but the compositor can keep using this pair until its
@@ -22,6 +79,52 @@ struct FilmPicture {
 inline uint64_t nextSurfaceSignal(uint64_t consumed,uint64_t signaled,bool ordered){
     return ordered&&signaled>consumed?consumed+1:signaled;
 }
+
+// On an unordered VOD surface, a timed decoder release can carry a
+// monotonic display timestamp while an immediate release carries media
+// PTS. They are two clocks for the same frames. Keep real deltas within
+// each clock and learn their offset once, without adjusting the player.
+struct SurfaceClock {
+    int64_t raw=0,arrival=0,pts=0,offset[2]{};
+    int adjacent=0;
+    bool paired=false,bridged=false;
+
+    static bool timed(int64_t v,int64_t now){
+        return std::abs(v-now)<1000000000LL;
+    }
+    int64_t push(int64_t value,int64_t now,int64_t period,bool single){
+        bridged=false;
+        auto start=[&](){
+            *this={};
+            raw=pts=value;
+            arrival=now;
+            return value;
+        };
+        if(value<=0 || value>INT64_MAX/4 || now<=0 || period<16000000 || period>50000000){
+            *this={};
+            return value;
+        }
+        if(!raw || !single || now<=arrival) return start();
+        const int domain=timed(value,now);
+        const bool switched=domain!=timed(raw,arrival);
+        if(switched){
+            // Never heal an ordinary gap, a coalesced callback, a stall,
+            // or a change inside one timebase. A seek resets this object.
+            if(adjacent<3 || std::abs(value-raw)<10000000000LL ||
+               std::abs((now-arrival)-period)>period*2/3) return start();
+            if(!paired) offset[domain]=pts+period-value;
+        }
+        const int64_t next=value+offset[domain];
+        const bool continuous=std::abs(next-pts-period)<=period/4;
+        if(switched && !continuous) return start();
+        if(!continuous && paired) return start();
+        if(switched) paired=bridged=true;
+        adjacent=continuous?std::min(adjacent+1,3):0;
+        raw=value;
+        arrival=now;
+        return pts=next;
+    }
+};
 
 // Keep one RGB/flow pair until its own depth is ready. Ordered decoders
 // release early. VLC owns its surface clock, so compensate its other tracks
@@ -49,6 +152,21 @@ enum class MovieFrame : uint8_t { Direct, Source, Midpoint, Cut, Unpaired, Predi
 // disappears, both adjacent RGBs are still usable. A real cut (or a reset
 // between two valid maps) must never sample the incoming shot at half time.
 enum class MotionStep { None, Blend, Flat, FadeIn, FadeOut, Predict };
+
+// Keep each frame's textures, flow and optics together when changing
+// direction. Pan and the fading endpoint are relative to that order.
+template<class Endpoint>
+inline void orientMidpoint(const CanonicalMidpoint& sample,Endpoint& left,Endpoint& right,
+                           Pan& pan,MotionStep& step){
+    // A negated zero survives RGBA16F packing. Give stationary axes
+    // the same bit pattern in both playback directions.
+    const auto component=[&](float v){return v==0.f?0.f:(sample.swapped?-v:v);};
+    pan={component(pan.x),component(pan.y)};
+    if(!sample.swapped)return;
+    std::swap(left,right);
+    if(step==MotionStep::FadeIn)step=MotionStep::FadeOut;
+    else if(step==MotionStep::FadeOut)step=MotionStep::FadeIn;
+}
 
 inline MotionStep motionStep(bool adjacent,bool reset,bool boundary,bool inspect,
                              bool leftDepth,bool rightDepth,bool previousFlow){
@@ -84,6 +202,7 @@ class MotionPacer {
     int64_t due=0,period=0,lastTick=0,lastSelection=0,fullSince=0;
 public:
     void reset(){due=period=lastTick=lastSelection=fullSince=0;}
+    int64_t deadline() const {return due;}
     void selected(MovieFrame kind){
         if(kind==MovieFrame::Unpaired||kind==MovieFrame::Cut)reset();
     }
@@ -166,6 +285,7 @@ int movieSlot(const Frames& frames,uint64_t id,int stream,int epoch){
 // frame across reporting windows so pairs that straddle a boundary count once.
 struct MotionDelivery {
     uint64_t lastId=0,omitted=0,maxReady=0;
+    unsigned fenceDeferredTicks=0;
     int stream=0,epoch=0;
     int sources=0,midpoints=0,pairs=0,cuts=0,unpaired=0,predicted=0;
     int oneTick=0,twoTicks=0,threePlus=0,withXrGap=0,fourPlus=0;
@@ -214,9 +334,135 @@ struct MotionDelivery {
         return true;
     }
     void nextWindow(){
+        fenceDeferredTicks=0;
         sources=midpoints=pairs=cuts=unpaired=predicted=0;
         oneTick=twoTicks=threePlus=withXrGap=fourPlus=repeatedSpan=0;
         omitted=maxGap=maxReady=0;
+    }
+};
+
+enum class MovieFence { Ready, Pending, Failed };
+
+// A subsequent fence on the XR context covers the original eye copies.
+// Keep the reader pinned until then, but bound the number of failed attempts.
+class ConsumerFenceTracker {
+    unsigned failures=0;
+public:
+    static constexpr unsigned kMaxFailures=8;
+    enum class Status { Retry, Exhausted };
+
+    bool pending() const {return failures!=0;}
+    Status failure(){
+        if(failures<kMaxFailures)++failures;
+        return failures==kMaxFailures?Status::Exhausted:Status::Retry;
+    }
+    void success(){failures=0;}
+};
+
+struct MovieTick {
+    int64_t when,displayPeriod,period;
+    bool motion,buffered,fastDirect;
+};
+
+// XR owns this state. The worker's ring and its fence handles are never copied.
+struct MovieLatch {
+    int slot=-1,stream=-1,epoch=-1;
+    uint64_t displayedId=0,baseProduced=0;
+    int64_t base=0,basePeriod=0;
+    MotionPacer motionClock;
+
+    // Check under frameMutex before inspecting even the latest frame's kind.
+    template<class Ring>
+    bool canLatch(Ring& ring){
+        if(ring.frameRingClosing){
+            slot=ring.reading=-1;
+            return false;
+        }
+        return !ring.consumerFencePending;
+    }
+
+    // Ordinary/LDI playback retains its bounded presentation queue.
+    uint64_t directFrame(int64_t when,uint64_t total,int64_t period,bool fastDirect){
+        const bool periodChanged=period>0 && (basePeriod<=0 || std::llabs(period-basePeriod)>basePeriod/20);
+        if(base==0||period<=0||periodChanged){
+            base=when;baseProduced=total;basePeriod=period;
+        }
+        uint64_t wanted=total;
+        if(basePeriod>0&&when>=base){
+            wanted=std::min(total,baseProduced+uint64_t(when-base)/uint64_t(basePeriod));
+            if(displayedId>0&&wanted>displayedId+1&&total-displayedId<=4){
+                wanted=displayedId+1;
+                base=when;baseProduced=wanted;
+            }
+            if(total>wanted+3){
+                wanted=total-3;
+                base=when;baseProduced=wanted;
+            }
+        }
+        if(fastDirect&&basePeriod>=25000000&&total-displayedId<=3)
+            wanted=std::min(total,displayedId+1);
+        return std::max(displayedId,wanted);
+    }
+
+    // Called with frameMutex held. Invalidation precedes the transaction so a
+    // delayed first frame can never restore a reader from the old generation.
+    template<class Ring,class Fence,class Poll>
+    bool latch(Ring& ring,const MovieTick& tick,MotionDelivery& delivery,Fence& waitFence,Poll poll){
+        const uint64_t total=ring.produced,consumed=ring.consumed;
+        if(stream!=ring.stream||epoch!=ring.epoch||total<displayedId){
+            *this={};
+            stream=ring.stream;epoch=ring.epoch;
+            ring.reading=-1;
+        }
+        if(!total||ring.latest<0||ring.frames[ring.latest].stream!=stream||
+           ring.frames[ring.latest].epoch!=epoch){
+            slot=ring.reading=-1;
+            return false;
+        }
+
+        MovieLatch trial=*this;
+        uint64_t wanted;
+        if(tick.motion){
+            trial.base=0;
+            const auto last=displayedId?displayedId:std::min(total-1,consumed);
+            delivery.maxReady=std::max(delivery.maxReady,total-last);
+            wanted=trial.motionClock.select(last,total,tick.when,tick.period,tick.displayPeriod,
+                                            ring.frames.size(),tick.buffered);
+        }else{
+            trial.motionClock.reset();
+            wanted=trial.directFrame(tick.when,total,tick.period,tick.fastDirect);
+        }
+        const int candidate=movieSlot(ring.frames,wanted,stream,epoch);
+        if(candidate<0||(candidate==slot&&ring.frames[candidate].id==displayedId)){
+            // Commit idle ticks too, including buffering and starvation updates.
+            *this=trial;
+            return false;
+        }
+        auto& next=ring.frames[candidate];
+        // A previously consumed image may be reattached after a menu without
+        // a fence. A fresh publication must have one, even on the first tick.
+        if(next.fence||next.id>consumed){
+            const auto state=poll(next);
+            if(state==MovieFence::Pending){
+                ++delivery.fenceDeferredTicks;
+                return false;
+            }
+            waitFence=next.fence;
+            next.fence=nullptr;
+            if(state==MovieFence::Failed){
+                // Discard an unverifiable publication. Only the producer may
+                // reuse it, in order on its own context. Never sample it later.
+                next.id=0;
+                if(ring.latest==candidate)ring.latest=-1;
+                return false;
+            }
+        }
+        *this=trial;
+        slot=ring.reading=candidate;
+        displayedId=next.id;
+        if(next.id>consumed)ring.consumed=next.id;
+        motionClock.selected(next.kind);
+        return true;
     }
 };
 

@@ -114,28 +114,28 @@ int main() {
                     // Derivative strictly in (0, 1.001] -> strictly contractive inverse warp!
                     assert(deriv > 0.f && deriv <= 1.001f);
                 }
-                if (x >= -0.12f && x <= 0.22f) {
+                if (x >= -0.20f && x <= 0.28f) {
                     assert(std::abs(y - x) < 1e-6f);
                 }
                 prev = y;
             }
-            // C1 slope continuity at both knees (-0.12 and +0.22)
+            // C1 slope continuity at both knees (-0.20 and +0.28)
             constexpr float eps = 1e-4f;
-            const float dFarL = (comfortableDisparityOffset(-0.12f, absShift) -
-                                 comfortableDisparityOffset(-0.12f - eps, absShift)) / eps;
-            const float dFarR = (comfortableDisparityOffset(-0.12f + eps, absShift) -
-                                 comfortableDisparityOffset(-0.12f, absShift)) / eps;
+            const float dFarL = (comfortableDisparityOffset(-0.20f, absShift) -
+                                 comfortableDisparityOffset(-0.20f - eps, absShift)) / eps;
+            const float dFarR = (comfortableDisparityOffset(-0.20f + eps, absShift) -
+                                 comfortableDisparityOffset(-0.20f, absShift)) / eps;
             assert(std::abs(dFarL - 1.f) < 2e-3f && std::abs(dFarR - 1.f) < 1e-3f);
 
-            const float dNearL = (comfortableDisparityOffset(0.22f, absShift) -
-                                  comfortableDisparityOffset(0.22f - eps, absShift)) / eps;
-            const float dNearR = (comfortableDisparityOffset(0.22f + eps, absShift) -
-                                  comfortableDisparityOffset(0.22f, absShift)) / eps;
+            const float dNearL = (comfortableDisparityOffset(0.28f, absShift) -
+                                  comfortableDisparityOffset(0.28f - eps, absShift)) / eps;
+            const float dNearR = (comfortableDisparityOffset(0.28f + eps, absShift) -
+                                  comfortableDisparityOffset(0.28f, absShift)) / eps;
             assert(std::abs(dNearL - 1.f) < 1e-3f && std::abs(dNearR - 1.f) < 2e-3f);
         }
         // Panum fusion cap at extreme High strength (0.054) + d=1.0 + conv=0.08
         const float extremeDispPct = 2.f * 0.054f * comfortableDisparityOffset(0.42f, 0.054f) * 100.f;
-        assert(extremeDispPct > 2.8f && extremeDispPct <= 3.40f);
+        assert(extremeDispPct > 3.2f && extremeDispPct <= 4.05f);
         std::cout << "PASS [2] comfortableDisparityOffset: C1 continuous, contractive, extremePop="
                   << extremeDispPct << "% (Panum safe)\n";
     }
@@ -160,8 +160,8 @@ int main() {
             const float sc = computeSafeConv(0.25f, es, 5.2f, 3.1f);
             const float totalSepM = 2.f * sc * es * 5.2f;
             const float halfAngDeg = std::atan((sc * es * 5.2f) / (0.5f * 3.1f)) * 180.f / 3.14159265358979323846f;
-            assert(totalSepM <= 0.052f + 1e-6f);
-            assert(halfAngDeg <= 0.90f + 1e-4f);
+            assert(totalSepM <= 0.056f + 1e-6f);
+            assert(halfAngDeg <= 1.12f + 1e-3f);
             assert(sc > 0.20f);
         }
         std::cout << "PASS [3] stepConvergence: deadband, slew-rate cap, scene-cut snap, default viewDist=3.1m\n";
@@ -471,7 +471,9 @@ int main() {
         assert(videoCode.find("activeDelayMs") != std::string::npos);
         assert(videoCode.find("lastRunHadLdi") != std::string::npos);
         assert(videoCode.find("halfRgbTex") != std::string::npos);
+        assert(videoCode.find("runMidLdi") != std::string::npos);
         assert(gpuCode.find("buildLdiBandRange") != std::string::npos);
+        assert(gpuCode.find("runMidLdi") != std::string::npos);
         assert(gpuCode.find("pLdiDecompose") != std::string::npos);
         assert(gpuCode.find("pFitBgAffine") != std::string::npos);
         assert(gpuCode.find("pLdiBgFgSparse") != std::string::npos);
@@ -486,13 +488,14 @@ int main() {
         assert(mainJava.find("private native void hudMask(boolean enabled);") != std::string::npos);
         assert(mainJava.find("native void streamLive(boolean isLive);") != std::string::npos);
         assert(mainJava.find("private native int lookaheadDelayMs();") != std::string::npos);
-        assert(mainJava.find("case LDI_MODE:") != std::string::npos);
+        assert(mainJava.find("ldiMode(0);") != std::string::npos);
+        assert(mainJava.find("case LDI_MODE:") == std::string::npos);
         assert(mainJava.find("case CONTENT_PRESET:") != std::string::npos);
         assert(mainJava.find("case HUD_MASK:") != std::string::npos);
-        assert(pagesKt.find("Action.LDI_MODE") != std::string::npos);
+        assert(pagesKt.find("Action.LDI_MODE") == std::string::npos);
         assert(pagesKt.find("Action.CONTENT_PRESET") != std::string::npos);
         assert(pagesKt.find("Action.HUD_MASK") != std::string::npos);
-        assert(cinemaKt.find("const val LDI_MODE=165") != std::string::npos);
+        assert(cinemaKt.find("const val LDI_MODE=165") == std::string::npos);
         assert(cinemaKt.find("const val CONTENT_PRESET") != std::string::npos);
         assert(cinemaKt.find("const val HUD_MASK") != std::string::npos);
         std::cout << "PASS [11] Local LDI + BG-affine + 960x540 sparse indirect + VOD flush/SPU/telemetry wiring\n";
