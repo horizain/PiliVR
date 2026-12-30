@@ -198,7 +198,7 @@ vec3 correctExteriorFringe(highp sampler2D img,highp sampler2D surface,highp sam
 #if !defined(PILI_PROJECTED_EYES) && !defined(PILI_GUIDED_EYES)
 float donorColorSafety(vec3 value,vec3 exterior,vec3 foreground){
     float contrast=err2(foreground-exterior);
-    float thresh=min(0.035,0.16*contrast);
+    float thresh=max(1e-6,min(0.035,0.16*contrast));
     return mix(1.0,smoothstep(0.75*thresh,1.25*thresh,err2(value-foreground)),
                smoothstep(0.025,0.055,contrast));
 }
@@ -347,6 +347,21 @@ void scanBackgroundDonors(highp sampler2D img,highp sampler2D surface,highp samp
 
 #endif
 
+// A narrow mark is visible on its own ray but is not representative
+// of the hidden wall. Look for the same material on BOTH sides in
+// native RGB pixels. A silhouette has the near surface on one side.
+float markConfidence(highp sampler2D img,vec2 uv,vec4 rect,vec3 raw,vec3 exterior,out vec3 wall){
+    vec2 dx=vec2(1.5/float(textureSize(img,0).x),0.);
+    wall=exterior;
+    float contrast=err2(raw-exterior);
+    if(contrast<=.004 || !insideCrop(uv-dx,rect) || !insideCrop(uv+dx,rect))return 0.;
+    vec3 a=textureLod(img,uv-dx,0.).rgb,b=textureLod(img,uv+dx,0.).rgb;
+    wall=.5*(a+b);
+    float error=max(err2(a-b),err2(wall-exterior));
+    float tolerance=min(.008,.2*contrast);
+    return smoothstep(.004,.012,contrast)*(1.-smoothstep(.25*tolerance,tolerance,error));
+}
+
 // Gather only compatible background. A dark silhouette in the held
 // footprint must never become a long, constant-colour fill.
 vec3 localExterior(highp sampler2D img,highp sampler2D surface,highp sampler2D rm,
@@ -413,9 +428,6 @@ vec3 farExterior(highp sampler2D img,highp sampler2D surface,highp sampler2D rm,
     // On a diagonal a fractional reach may come from the other bilinear row.
     if(texelFetch(rm,inward,0)[eye]<=.008 && (reach<=0. || eyeReachAt(rm,dst+stepX)<=.008))
         return original;
-    // Never erase real visible background features (e.g. 1px wall lines, P1-3)
-    // when eyeReach <= 0.008 and the source pixel itself is already cleanly on bg depth.
-    if(reach<=.008 && abs(cameraDispAt(surface,rm,1,source)-bg)<=.025)return original;
     vec2 inner=source+1.5*stepX,outer=source-stepX;
     if(!insideCrop(inner,rect) || !insideCrop(outer,rect) ||
        cameraDispAt(surface,rm,1,inner)<=bg+.075 ||
@@ -430,7 +442,9 @@ vec3 farExterior(highp sampler2D img,highp sampler2D surface,highp sampler2D rm,
     vec3 halfway=textureLod(img,source-.5*stepX,0.).rgb;
     float error=err2(halfway-exterior);
     if(error>=.5*diff || (reach<=0. && error>=err2(halfway-front)))return original;
-    return exterior;
+    vec3 wall;
+    float mark=markConfidence(img,source,rect,raw,exterior,wall);
+    return mix(exterior,original,mark);
 }
 
 vec3 extendBackground(highp sampler2D img,highp sampler2D surface,vec2 dst,vec2 source,
@@ -524,8 +538,22 @@ vec3 extendBackground(highp sampler2D img,highp sampler2D surface,vec2 dst,vec2 
                 base=correctExteriorFringe(img,surface,rm,1,source,stepX,1./dims.y,
                                            rect,dBg,rawOriginal,observed,original);
             }
+            // An isolated mark belongs to its visible ray only. Continue
+            // the flanking material into the gap, unless a donor wins.
+            vec3 wall;
+            float mark=markConfidence(img,outside,rect,anchor,rawOriginal,wall);
+            base=mix(base,wall,mark);
         }
         background=mix(mix(base,fill,weight),temporal,history);
+    }
+    // With a coarse depth grid, the half-cell test in 'direct' can
+    // straddle a silhouette even though the native wall ray is visible.
+    // Restore an isolated mark only at its own background coordinate.
+    float visibleWall=1.-smoothstep(.010,.025,abs(dWant-dBg));
+    if(!direct && visibleWall>0.){
+        vec3 wall;
+        float mark=markConfidence(img,want,rect,observed,anchor,wall);
+        background=mix(background,observed,visibleWall*mark);
     }
     // The interior contains no foreground. At the rim continue the
     // near ray and substitute just the old background part of its RGB.
@@ -534,6 +562,14 @@ vec3 extendBackground(highp sampler2D img,highp sampler2D surface,vec2 dst,vec2 
     if(K*(F-visible)>.8)return background;
     vec2 ray=clamp(dst-vec2(side*scale*F,0.),rect.xy,rect.xy+rect.zw);
     vec3 c=textureLod(img,ray,0.).rgb;
+    // The extrapolated near ray can still land on the wall. A mark
+    // there cannot also be foreground coverage at the opposite rim.
+    float behind=1.-smoothstep(.010,.025,abs(cameraDispAt(surface,rm,1,ray)-dBg));
+    if(behind>0.){
+        vec3 wall;
+        float mark=markConfidence(img,ray,rect,c,background,wall);
+        c=mix(c,background,behind*mark);
+    }
     if(contrast<.004)return mix(background,c,smoothstep(.25,.85,advance));
     float alpha=clamp(dot(c-anchor,front-anchor)/contrast,0.,1.);
     vec3 residual=c-mix(anchor,front,alpha);

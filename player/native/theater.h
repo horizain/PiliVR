@@ -575,7 +575,7 @@ void main(){
             if(motion&&period<=0&&fps>1.f)period=std::llround(5.e8/fps);
             const bool buffered=motion&&app.orderedSurface&&app.normalRate&&
                 !app.isLiveStream&&!app.inspection&&fps>=23.f&&fps<=30.1f;
-            const bool fastDirect=!motion&&!app.interpolate&&!app.ldiMode&&!app.isLiveStream&&app.strength>0;
+            const bool fastDirect=!motion&&!app.interpolate&&!app.isLiveStream&&app.strength>0;
             const pilivr::MovieTick tick{when,displayPeriod,period,motion,buffered,fastDirect};
             const bool selected=movie.latch(app,tick,delivery,waitFence,[&](const Frame& next){
 #if PILI_TEST

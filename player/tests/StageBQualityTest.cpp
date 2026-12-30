@@ -413,7 +413,7 @@ int main() {
     }
 
     // -------------------------------------------------------------------------
-    // [11] Source-space local two-layer LDI gray-release toggle & shader wiring
+    // [11] Legacy LDI removal, playback delay and shader wiring
     // -------------------------------------------------------------------------
     {
         auto readText = [](const char* path) {
@@ -426,6 +426,8 @@ int main() {
         const std::string commonCode = readText("player/native/common.h");
         const std::string playerCode = readText("player/native/player.cpp");
         const std::string videoCode  = readText("player/native/video.h");
+        const auto theaterCode=readText("player/native/theater.h");
+        assert(!theaterCode.empty() && theaterCode.find("ldiMode")==std::string::npos);
         const std::string gpuCode    = readText("player/native/disparity_gpu.h");
         const std::string mainJava   = readText("player/java/MainActivity.java");
         const std::string playJava   = readText("player/java/Playback.java");
@@ -499,7 +501,7 @@ int main() {
         assert(cinemaKt.find("const val LDI_MODE=165") == std::string::npos);
         assert(cinemaKt.find("const val CONTENT_PRESET") != std::string::npos);
         assert(cinemaKt.find("const val HUD_MASK") != std::string::npos);
-        std::cout << "PASS [11] Local LDI + BG-affine + 960x540 sparse indirect + VOD flush/SPU/telemetry wiring\n";
+        std::cout << "PASS [11] Legacy LDI removed, motion delay and playback wiring\n";
     }
 
     std::cout << "ALL 11 STAGE B COMMERCIAL-GRADE QUALITY & SYMMETRY TESTS PASSED\n";

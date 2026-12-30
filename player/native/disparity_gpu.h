@@ -428,19 +428,28 @@ void main(){
 }
 )glsl","chromaBilat");
 
-        // 7+8 fused: shared-memory tiled 15x15 box mean + relief/S-curve + remap -> bV(upper), bOut(surf)
+        // 7. Tiled 15x15 box mean + relief and remap. Camera geometry and
+        // the width-limited scalar surface share this dispatch, not the halo gate.
         // Global SSBO reads drop from ~30/pixel to ~4/pixel (tile halo reuse).
         pBox7Relief=compileCompute(R"glsl(#version 310 es
 layout(local_size_x=32,local_size_y=8,local_size_z=1) in;
 layout(std430,binding=0) readonly buffer InS { float src[]; };
-layout(std430,binding=1) writeonly buffer OutU { float upperB[]; };
-layout(std430,binding=2) writeonly buffer OutD { float surfB[]; };
-layout(std430,binding=3) writeonly buffer OutRem { float remB[]; };
+layout(std430,binding=1) writeonly buffer OutCamera { float cameraB[]; };
+layout(std430,binding=2) writeonly buffer OutRem { float remB[]; };
 uniform int uW,uH;
 uniform float uHalfLimit, uDepthScale;
 uniform float uReliefGain, uSCurveGain;
 shared float sSrc[1012];
 shared float sHoriz[704];
+float mapDepth(float v){
+    float r=clamp(v,0.0,1.0);
+    float c=r-0.5;
+    r=clamp(r+uSCurveGain*c*(0.25-c*c),0.0,1.0);
+    float d=0.5+0.5*((r>0.0)?pow(r,1.08):0.0);
+    if(d>0.5) d=0.5+(d-0.5)*uDepthScale;
+    d=clamp(d,0.5-uHalfLimit,0.5+uHalfLimit);
+    return d;
+}
 void main(){
     int lx=int(gl_LocalInvocationID.x), ly=int(gl_LocalInvocationID.y);
     int lid=int(gl_LocalInvocationIndex);
@@ -483,15 +492,13 @@ void main(){
     float span=max(hRamp,vRamp);
     float tHalo=clamp((span-0.06)*(1.0/0.10),0.0,1.0);
     float haloKeep=1.0-tHalo*tHalo*(3.0-2.0*tHalo);
-    float r=clamp(v+uReliefGain*detail*cliffKeep*haloKeep,0.0,1.0);
-    float c=r-0.5;
-    r=clamp(r+uSCurveGain*c*(0.25-c*c),0.0,1.0);
-    float d=0.5+0.5*((r>0.0)?pow(r,1.08):0.0);
-    if(d>0.5) d=0.5+(d-0.5)*uDepthScale;
-    d=clamp(d,0.5-uHalfLimit,0.5+uHalfLimit);
-    upperB[i]=d;
-    surfB[i]=d;
-    remB[i]=d;
+    float relief=uReliefGain*detail*cliffKeep;
+    // A monotone limb profile can be a real depth step. Suppressing its
+    // relief in the camera map also moves the occlusion boundary. Limit
+    // only scalar relief and reuse the common result on flat regions.
+    float d=mapDepth(v+relief);
+    cameraB[i]=d;
+    remB[i]=haloKeep==1. ? d : mapDepth(v+relief*haloKeep);
 }
 )glsl","box7Relief");
 
@@ -761,10 +768,9 @@ void main(){
             if(J>.32){
                 float q=abs(sRow[stride+j+1]-sRow[stride+j-1])/J;
                 float T=plateauRange(j,-1)+plateauRange(j,1);
-                // Gate non-slanted conf by relative plateau flatness (T/J) so wide 518 edge
-                // halos retain RGB-guided depth; compactConfidence handles slanted straight edges.
-                float relFlat=1.-smoothstep(.06,.16,T/J);
-                conf=smoothstep(.32,.40,J-2.*T)*relFlat*smoothstep(.72,.80,q);
+                // J-2*T already accounts for plateau variation. A second
+                // T/J penalty discards real limb edges on sloping material.
+                conf=smoothstep(.32,.40,J-2.*T)*smoothstep(.72,.80,q);
                 if(q>.72)edge=vec2(compactConfidence(j,cx,y,L,R,J,conf),R-L);
             }
             valley=max(valleyConfidence(j,-1),valleyConfidence(j,1));
@@ -824,8 +830,7 @@ void main(){
 }
 )glsl","cameraDepth");
 
-        // 8. Local width budget. See Disparity::reconstructRow. Preserve
-        // the original mask for optional full LDI and lookahead.
+        // 8. Local width budget. See Disparity::reconstructRow.
         pSeed=compileCompute(R"glsl(#version 310 es
 layout(local_size_x=64) in;
 layout(std430,binding=0) readonly buffer Mask { float mask[]; };
@@ -1841,7 +1846,8 @@ void main(){
         // 6. Reuse the spent vec2 coefficient buffers as scalar maps so
         // projected frames retain despiked depth in bClean through pass 7b.
         const GLuint refined = projected ? bAB : bClean;
-        const GLuint scalarRem = projected ? bABTmp : bBoxTmp;
+        // bDRD is free once the bilateral pass below completes.
+        const GLuint scalarRem = bDRD;
         bindProg(pChromaBilat,lChromaBilat);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bV);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bDRD);
@@ -1853,16 +1859,15 @@ void main(){
         const float dy=std::min(Disparity::kLipDy,Disparity::kLipDyShift*shift)/(shift*h*aspect);
         const float halfLimit=std::min(.5f,.068f/std::max(shift,1.e-6f));
 
-        // 7. Shared-tile 15x15 box mean + relief + S-curve + remap -> bV (upper), bOut (surf), scalarRem
+        // 7. Pre-reconstruction camera guide and halo-limited scalar mask.
         bindProg(pBox7Relief,lBox7Relief);
         glUniform1f(lBox7Relief.uExtra1,halfLimit);
         glUniform1f(lBox7Relief.uExtra2,preset.depthScale);
         glUniform1f(lBox7Relief.uExtra3,preset.reliefGain);
         glUniform1f(lBox7Relief.uExtra4,preset.sCurveGain);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,refined);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bV);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,2,bOut);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,3,scalarRem);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bABTmp);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,2,scalarRem);
         glDispatchCompute((GLuint(w)+31u)/32u,gy,1);
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
@@ -1876,7 +1881,7 @@ void main(){
             // Keep a valid image descriptor even with writes disabled (SwiftShader).
             glBindImageTexture(0,outPointBorderTex?outPointBorderTex:outDepthTex,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA16F);
             glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bClean);
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,scalarRem);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bABTmp);
             glBindBufferBase(GL_SHADER_STORAGE_BUFFER,2,bBoxTmp);
             glBindBufferBase(GL_SHADER_STORAGE_BUFFER,3,despikeSrc);
             glDispatchCompute(gw,GLuint(h),1);

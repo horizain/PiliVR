@@ -1155,10 +1155,10 @@ std::vector<std::array<uint8_t,4>> readCacheColor(GLuint tex,int w,int h){
     return pixels;
 }
 
-void requireRgbParity(const std::vector<uint8_t>& a,const std::vector<uint8_t>& b,const char* label){
+void requireRgbParity(const std::vector<uint8_t>& a,const std::vector<uint8_t>& b,const char* label,int tolerance=1){
     require(a.size()==b.size(),label);
     for(size_t i=0;i<a.size();++i)
-        if(std::abs(int(a[i])-int(b[i]))>1)
+        if(std::abs(int(a[i])-int(b[i]))>tolerance)
             throw std::runtime_error(std::string(label)+", pixel "+std::to_string(i/4)+
                                      ", channel "+std::to_string(i%4)+": "+
                                      std::to_string(a[i])+" vs "+std::to_string(b[i]));
@@ -2029,10 +2029,8 @@ void testProjectedBgHistory(const std::string& fs,const std::string& midFs){
     in.pts-=100000000;
     publish(clear,flat);
     assertTentative();
-    in.ldi=true;
-    in.rgb=clear;in.layeredDepth=flat;
-    require(!cache.update(in) && !cache.valid() && !cache.colorTex() && !cache.geomTex(),"R28 LDI switch");
-    in.ldi=false;
+    in.rgb=clear;in.layeredDepth=0;
+    require(!cache.update(in) && !cache.valid() && !cache.colorTex() && !cache.geomTex(),"R28 missing depth map");
     publish(clear,flat);
     assertTentative();
     seed(clear,flat);
@@ -2067,7 +2065,7 @@ void testProjectedBgHistory(const std::string& fs,const std::string& midFs){
     fullCache.release();
     cache.release();
     checkGl("R28 cache lifecycle");
-    std::puts("PASS R28 cache PTS, cut, resize, LDI and allocation lifecycle");
+    std::puts("PASS R28 cache PTS, cut, resize, missing depth and allocation lifecycle");
 
     const GLuint textures[]={clear,covered,flat,body,panStart,pan,flicker,flow,resized,full,oddDepth};
     glDeleteTextures(11,textures);
@@ -3084,34 +3082,6 @@ void main(){
     color=vec4(clamp(mix(a,b,motion.z)+noise,0.,1.),1.);
 }
 )glsl");
-    // Legacy LDI uses a different conflict test and actual blend weights.
-    const auto originalCamera=buildProgram(R"glsl(#version 300 es
-precision highp float;
-uniform highp sampler2D A,B,guide;
-uniform float phase;
-in vec2 uv;out vec4 color;
-vec3 legacy(){
-    ivec2 size=textureSize(guide,0);
-    vec2 grid=uv*vec2(size);
-    vec3 track=textureLod(guide,uv,0.).rgb;
-    vec3 n=texelFetch(guide,clamp(ivec2(floor(grid)),ivec2(0),size-1),0).rgb;
-    if(abs(track.z-phase)>.001)return n;
-    ivec2 lo=ivec2(floor(grid-.5));
-    for(int y=0;y<2;++y)for(int x=0;x<2;++x){
-        vec3 v=texelFetch(guide,clamp(lo+ivec2(x,y),ivec2(0),size-1),0).rgb;
-        vec2 d=(v.xy-n.xy)*vec2(size);
-        if(dot(d,d)>.25 || abs(v.z-n.z)>.001)return n;
-    }
-    return track;
-}
-void main(){
-    vec3 m=legacy();
-    vec2 a=uv-2.*phase*m.xy,b=uv+2.*(1.-phase)*m.xy;
-    if(any(greaterThan(abs(a-.5),vec2(.5))))m.z=1.;
-    if(any(greaterThan(abs(b-.5),vec2(.5))))m.z=0.;
-    color=vec4(mix(textureLod(A,a,0.).rgb,textureLod(B,b,0.).rgb,m.z),1.);
-}
-)glsl");
     for(float t:{.25f,.5f,.75f}){
         const auto exact=[&](const auto& actual,const auto& expected,const char* name){
             require(actual.size()==expected.size(),std::string(name)+" output size");
@@ -3138,7 +3108,6 @@ void main(){
         for(GLuint variant:{0u,guided})
             exact(render(variant,prediction,t),expected,variant?"prediction guidedMid":"prediction mid=3");
     }
-    glDeleteProgram(originalCamera);
     glDeleteProgram(originalEye);
     const auto release=[&](){
         const GLuint ids[]={a.rgb,b.rgb,a.flow,b.flow};
@@ -3179,7 +3148,7 @@ void main(){
     glDeleteTextures(1,&guide);
     glDeleteTextures(1,&depth);
     glDeleteProgram(camera);
-    std::puts("PASS P1-4 prediction and LDI filtering, camera and guided eye endpoint validity");
+    std::puts("PASS P1-4 prediction filtering, camera and guided eye endpoint validity");
 }
 } // namespace reversal
 
@@ -6545,13 +6514,12 @@ void testTroughThresholds(){
         std::printf("[R55 exponential %.5f] 41 tracked frames, zero reach, max inverse change %.6f\n",shift,tracked);
         require(tracked<=.05f,"R55 tracked exponential inverse jump");
 
-        // The weaker two controls fit the presentation walk at Standard.
+        // Include the long screen-limited ramps at Enhanced as well.
         struct Cliff { int width; float bg,fg,standard,enhanced; };
-        constexpr Cliff cliffs[]={{3,.10f,.30f,1.274007f,0},{3,.10f,.51f,2.885422f,4.583807f},
-                                  {8,.40f,.60f,3.193743f,0}};
+        constexpr Cliff cliffs[]={{3,.10f,.30f,1.274007f,2.466580f},{3,.10f,.51f,2.885422f,4.583807f},
+                                  {8,.40f,.60f,3.193743f,5.458364f}};
         for(const auto& c:cliffs){
             const float expected=shift==r55Shifts[0]?c.standard:c.enhanced;
-            if(!expected)continue;
             std::vector<float> depth(cols*h,c.fg);
             for(int y=0;y<h;++y)for(int dist=0;dist<c.width;++dist)
                 depth[y*cols+((y/band)&1?dist:cols-1-dist)]=c.bg;
@@ -7159,7 +7127,9 @@ void checkColdReveal(const std::vector<uint8_t>& eyes,float shift){
     }
     std::printf("[R55 cold %.5f] right-eye diagonal %d/37 dark rows\n",shift,dark);
     require(dark==0,"R55 foreground diagonal outside the leg reveal");
-    if(enhanced){
+    {
+        // The same RGB window includes the outer rim at Standard, which
+        // has more natural variation than the Enhanced calf interior.
         double sum=0,squares=0;
         int count=0;
         for(int y=825;y<847;++y)for(int x=1135;x<1147;++x){
@@ -7169,9 +7139,9 @@ void checkColdReveal(const std::vector<uint8_t>& eyes,float shift){
             ++count;
         }
         const double mean=sum/count,deviation=std::sqrt(std::max(0.,squares/count-mean*mean));
-        std::printf("[R55 cold] calf green mean %.3f, deviation %.3f, thigh %d, knee %d\n",
-                    mean,deviation,green(1011,720),green(990,750));
-        require(mean>=77 && deviation<=1.5,"R55 cold calf dark block");
+        std::printf("[R55 cold %.5f] calf green mean %.3f, deviation %.3f, thigh %d, knee %d\n",
+                    shift,mean,deviation,green(1011,720),green(990,750));
+        require(mean>=77 && deviation<=(enhanced?1.5:4.0),"R55 cold calf dark block");
         require(green(1011,720)>=75 && green(990,750)>=110,"R55 stretched doorframe or blurred knee");
     }
     if(const char* prefix=std::getenv("PILIVR_XRAY_DUMP_PREFIX")){
@@ -7185,7 +7155,18 @@ void checkColdReveal(const std::vector<uint8_t>& eyes,float shift){
 
 } // namespace r55
 
-void testLiveXrayProjection(const std::string& fs,const std::string& sharpenFs){
+void cameraBlit(GLuint movie,const std::string& video,const char* shader,int width,int height){
+    const auto program=buildProgram(extractShader(video,shader));
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D,movie);
+    glUniform1i(glGetUniformLocation(program,"src"),0);
+    glViewport(0,0,width,height);
+    glDrawArrays(GL_TRIANGLES,0,3);
+    checkGl(shader);
+    glDeleteProgram(program);
+}
+
+void testLiveXrayProjection(const std::string& fs,const std::string& video){
     using namespace r55;
     const char* dir=std::getenv("PILIVR_XRAY_DIR");
     require(dir && *dir,"set PILIVR_XRAY_DIR for --live-capture");
@@ -7205,27 +7186,10 @@ void testLiveXrayProjection(const std::string& fs,const std::string& sharpenFs){
         int i=4*(int((y+.5f)*sh/h)*sw+int((x+.5f)*sw/w));
         return std::array<uint8_t,4>{source[i],source[i+1],source[i+2],source[i+3]};
     });
-    auto blit=[&](const std::string& shader,int width,int height){
-        const auto program=buildProgram(shader);
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D,movie);
-        glUniform1i(glGetUniformLocation(program,"src"),0);
-        glViewport(0,0,width,height);
-        glDrawArrays(GL_TRIANGLES,0,3);
-        checkGl("R55 camera prepass");
-        glDeleteProgram(program);
-    };
     Target sharp(sw,sh);
-    blit(sharpenFs,sw,sh);
+    cameraBlit(movie,video,"kSharpenSrc",sw,sh);
     Target linear(w,h);
-    // video.h reduce2d uses a single GL_LINEAR lookup at the destination
-    // pixel center (the four-offset reduceBox2d is a different program).
-    blit(R"glsl(#version 300 es
-precision highp float;
-uniform highp sampler2D src;
-in vec2 uv;out vec4 color;
-void main(){color=texture(src,uv);}
-)glsl",w,h);
+    cameraBlit(movie,video,"reduce2d",w,h);
     const auto generic=buildProgram(fs),sharpBase=projectedBaseProgram(fs,true);
     const auto fullReveal=revealProgram(fs);
     const auto donorReveal=buildProgram(pilivr::donorRevealShader(fs),pilivr::kSparseRevealVertex);
@@ -7617,7 +7581,7 @@ void testSparseReveal(const std::string& fs,const std::string& midFs){
                 "reveal tile dispatch failed to cull inactive areas");
         const int edgeMode=hpY>0.f?1:0;
         requireRgbParity(draw(generic,movie,view,cw,ch,hpX,hpY,false,edgeMode),
-                         draw(split,movie,view,cw,ch,hpX,hpY,true,edgeMode),"sparse real crop/head parallax parity");
+                         draw(split,movie,view,cw,ch,hpX,hpY,true,edgeMode),"sparse real crop/head parallax parity",0);
     }
 
     const auto vertical=layeredDepth(w,h,[](int,int y){return y<137?.35f:.85f;});
@@ -7636,7 +7600,7 @@ void testSparseReveal(const std::string& fs,const std::string& midFs){
     require(std::any_of(sparseVertical.begin(),sparseVertical.end(),[](uint8_t c){return c!=0;}),
             "vertical-only sparse shader discarded every fragment");
     requireRgbParity(draw(generic,stripes,view,1.f,1.f,0,.010f,false),
-                     draw(split,stripes,view,1.f,1.f,0,.010f,true),"sparse vertical ownership parity");
+                     draw(split,stripes,view,1.f,1.f,0,.010f,true),"sparse vertical ownership parity",0);
 
     const SurfacePixel zero{};
     const auto flow=createTexture2D(1,1,GL_RGBA16F,GL_RGBA,GL_FLOAT,&zero);
@@ -7646,11 +7610,11 @@ void testSparseReveal(const std::string& fs,const std::string& midFs){
     };
     const auto midpoint=mid(generic,false);
     require(projector.midpoint(),"sparse midpoint fixture did not transport the endpoint maps");
-    requireRgbParity(midpoint,mid(split,true),"sparse real-color midpoint parity");
+    requireRgbParity(midpoint,mid(split,true),"sparse real-color midpoint parity",0);
     const auto flat=layeredDepth(w,h,[](int,int){return .52f;});
     require(projector.resolve(flat,shift,conv,0,0,0,1.f,stripes)!=0,"sparse zero-draw projection");
     require(revealCounts(projector)==std::array<GLuint,2>{0,0},"indirect commands carried active tiles from an earlier frame");
-    std::printf("PASS split sparse indirect R18 RGBA parity at %dx%d per eye with crop, head parallax, vertical ownership, midpoint and edge fade\n",
+    std::printf("PASS exact sparse indirect R18 RGBA parity at %dx%d per eye with crop, head parallax, vertical ownership, midpoint and edge fade\n",
                 outW,outH);
 
     const GLuint textures[]={movie,depth,vertical,stripes,flow,flat};
@@ -7724,6 +7688,244 @@ void testEndpointCache(){
     glDeleteTextures(3,depths);
     glDeleteTextures(3,movies);
     glDeleteTextures(1,&guide);
+}
+
+// Reuse the same depth, version and RGB for both endpoints. Only the
+// point maps distinguish A (flat wall) from B (three-column step).
+void testEndpointEvidence(){
+    constexpr int w=r55::w,h=39;
+    constexpr float shift=r55Shifts[0];
+    DisparityGpu gpu;
+    pilivr::StereoProjector projector;
+    const auto rgb=silhouetteRgb(w,h,[](int,int){return gray(128);});
+    const auto map=cameraMap(w,h),a=cameraMap(DisparityGpu::pointBorderWidth,h);
+    const auto b=cameraMap(DisparityGpu::pointBorderWidth,h);
+    const SurfacePixel stationary{0,0,-1.f,0};
+    const auto guide=createTexture2D(1,1,GL_RGBA16F,GL_RGBA,GL_FLOAT,&stationary);
+    std::vector<float> input(w*h,.30f);
+    r55::projectCamera(gpu,projector,input,rgb,rgb,map,a,shift);
+    for(int y=0;y<h;++y)for(int x=0;x<3;++x)input[y*w+x]=input[y*w+w-1-x]=.10f;
+    r55::projectCamera(gpu,projector,input,rgb,rgb,map,b,shift);
+    auto check=[&](float phase,GLuint first,GLuint second,float weight){
+        require(projector.resolve(map,shift,r55::conv,map,guide,phase,1.f,rgb,rgb,0,20,20,first,second),
+                "R56 endpoint resolve");
+        const auto reach=readSurface(projector.reachTexture(),w,h);
+        for(int eye:{0,1}){
+            float peak=0;
+            for(int x=0;x<20;++x){
+                const float r=reach[h/2*w+(eye?w-1-x:x)][eye];
+                require(std::isfinite(r) && r>=0,"R56 invalid endpoint reach");
+                peak=std::max(peak,w*shift*r);
+            }
+            require(std::abs(peak-weight*1.274007f)<.01f,"R56 wrong endpoint point evidence");
+        }
+    };
+    check(1,a,b,1);
+    check(0,a,b,0);
+    const auto builds=projector.endpointBuildCount();
+    for(float phase:{.25f,.5f,.75f,1.f,0.f}){
+        check(phase,a,b,phase);
+        check(1.f-phase,b,a,phase);
+    }
+    require(projector.endpointBuildCount()==builds,"R56 lost endpoint reuse on reversal");
+    for(auto tex:{rgb,map,a,b,guide})glDeleteTextures(1,&tex);
+    std::puts("PASS R56 distinct point maps, reversed phases and endpoint reuse");
+}
+
+// Drive the same packed boundary through history. One half of the row
+// has a step, the other a smooth transition, then swap eye directions.
+void testTrackedBorder(){
+    constexpr int w=r55::w,h=33;
+    DisparityGpu gpu;
+    require(gpu.init() && gpu.hasImgStore,"R56 tracked init");
+    pilivr::StereoProjector projector;
+    const auto map=cameraMap(w,h),points=cameraMap(DisparityGpu::pointBorderWidth,h);
+    const auto flat=silhouetteRgb(w,h,[](int,int){return gray(128);});
+    std::vector<float> depth(w*h);
+    for(float shift:r55Shifts){
+        float minStep=100.f,maxFalse=0,maxChange=0;
+        for(int mirror:{0,1}){
+            gpu.resetTemporal();
+            std::vector<SurfacePixel> prev;
+            for(int frame=0;frame<=40;++frame){
+                for(int x=0;x<w;++x){
+                    const int d=std::min(x,w-1-x);
+                    const float t=std::clamp((d-2.5f)/2.8f+.5f,0.f,1.f);
+                    const float cliff=d<3?.10f:d==3?.51f:.54110f+frame*.00025f;
+                    const float ramp=.486905f+(frame-20)*.00025f+.06514f*(1.f-std::cos(3.14159265f*t));
+                    depth[x]=(x<w/2)==(mirror==0)?cliff:ramp;
+                }
+                for(int y=1;y<h;++y)std::copy_n(depth.data(),w,depth.data()+w*y);
+                pilivr::TemporalFrameParams t;
+                t.enabled=true;
+                t.reset=frame==0;
+                r55::projectCamera(gpu,projector,depth,flat,flat,map,points,shift,&t);
+                require(gpu.surfaceValid && gpu.tempHasHistory,"R56 lost surface history");
+                auto now=readSurface(projector.reachTexture(),w,h);
+                float peak=0;
+                for(int x=0;x<32;++x)for(int eye:{0,1}){
+                    const int i=h/2*w+(eye?w-1-x:x);
+                    const float r=now[i][eye];
+                    require(std::isfinite(r) && r>=0,"R56 tracked invalid reach");
+                    if(eye==mirror)peak=std::max(peak,w*shift*r);
+                    else maxFalse=std::max(maxFalse,w*shift*r);
+                    if(frame)maxChange=std::max(maxChange,w*shift*std::abs(r-prev[i][eye]));
+                }
+                minStep=std::min(minStep,peak);
+                prev=std::move(now);
+            }
+        }
+        std::printf("[R56 history %.5f] 41 frames x 2, min step %.4f, false %.4f, max change %.4f\n",
+                    shift,minStep,maxFalse,maxChange);
+        require(minStep>=.20f*w*shift && maxFalse==0 && maxChange<=.35f,"R56 unstable tracked border");
+    }
+    for(auto tex:{flat,map,points})glDeleteTextures(1,&tex);
+}
+
+// On the coarser grid a single half-cell can cross a visible mark,
+// and a near-rim lookup can project that same mark a second time.
+// Pack both mirrors and 12 distances into one frame, at native RGB scale.
+void testNativeWall(const std::string& fs,const std::string& video){
+    using namespace r55;
+    const auto program=buildProgram(fs);
+    const auto movie=silhouetteRgb(sw,sh,[](int x,int y){
+        if(y>=sh/2)x=sw-1-x;
+        const int gap=3+(y%(sh/2))/45;
+        return gray(x>=sw/2 || x==sw/2-gap?30:190);
+    });
+    Target sharp(sw,sh);
+    cameraBlit(movie,video,"kSharpenSrc",sw,sh);
+    DisparityGpu gpu;
+    pilivr::StereoProjector projector;
+    for(int cols:{448,518}){
+        const int rows=cols==448?252:294;
+        Target linear(cols,rows);
+        cameraBlit(movie,video,"reduce2d",cols,rows);
+        const auto map=cameraMap(cols,rows),points=cameraMap(DisparityGpu::pointBorderWidth,rows);
+        std::vector<float> depth(cols*rows);
+        for(int y=0;y<rows;++y)for(int x=0;x<cols;++x)
+            depth[y*cols+x]=(x<cols/2)==(y<rows/2)?.30f:.81f;
+        for(float shift:r55Shifts){
+            gpu.resetTemporal();
+            require(gpu.run(depth.data(),linear.tex,map,cols,rows,shift,16.f/9,nullptr,0,0,true,
+                            DisparityPreset::standard(),0,0,0,points),"R56 wall camera");
+            const auto view=projector.resolve(map,shift,conv,0,0,0,1.f,movie,0,0,0,0,points);
+            require(view && projector.reachTexture(),"R56 wall projection");
+            const auto pixels=renderStereo(program,W,H,2,movie,view,shift,conv,0,0,false,0,
+                projector.reachTexture(),1.f,0,0,1.f,0,projector.donorTexture(0),projector.donorTexture(1),
+                nullptr,sharp.tex);
+            int lightest=0,darkest=255;
+            for(int eye:{0,1})for(int gap=3;gap<=14;++gap){
+                const int y=int(1.25f*(eye*sh/2+(gap-3)*45+22));
+                const int x=int(1.25f*(sw/2-gap+.5f));
+                auto g=[&](int u){return wavePixel(pixels,W,eye,eye?W-1-u:u,y)[1];};
+                // Allow one pixel of subpixel filtering around the projected mark.
+                const int mark=std::min({g(x-1),g(x),g(x+1)});
+                int fill=255;
+                for(int u=W/2;u<W/2+8;++u)fill=std::min(fill,g(u));
+                lightest=std::max(lightest,mark);
+                darkest=std::min(darkest,fill);
+                if(mark>150 || fill<170)
+                    throw std::runtime_error("R56 native wall "+std::to_string(cols)+" eye "+std::to_string(eye)+
+                        " shift "+std::to_string(shift)+" gap "+std::to_string(gap)+" mark/fill "+
+                        std::to_string(mark)+"/"+std::to_string(fill));
+            }
+            std::printf("[R56 native %d %.5f] 12 offsets x 2 eyes, mark max %d, fill min %d\n",
+                        cols,shift,lightest,darkest);
+        }
+        for(auto tex:{map,points})glDeleteTextures(1,&tex);
+    }
+    glDeleteTextures(1,&movie);
+    glDeleteProgram(program);
+}
+
+// R56 reproduces the original 518 border and cold-frame failures through
+// the production camera pass. A stable false reveal is still a failure.
+void testBorderAndExterior(const std::string& fs,const std::string& video){
+    using namespace r55;
+    DisparityGpu gpu;
+    require(gpu.init() && gpu.hasImgStore,"R56 camera init");
+    pilivr::StereoProjector projector;
+    const auto map=cameraMap(w,h),points=cameraMap(DisparityGpu::pointBorderWidth,h);
+    const auto flat=silhouetteRgb(w,h,[](int,int){return gray(128);});
+    std::vector<float> depth(w*h);
+    bool ok=true;
+    for(float shift:r55Shifts){
+        for(int kind=0;kind<3;++kind){
+            const char* name=kind==0?"plateau":kind==1?"cosine":"one-column";
+            float minPeak=100.f,maxPeak=0.f,maxDelta=0.f;
+            std::vector<SurfacePixel> previous;
+            for(float eps:{-1.e-5f,1.e-5f}){
+                for(int x=0;x<w;++x){
+                    const int d=std::min(x,w-1-x);
+                    const float t=std::clamp((d-2.5f)/2.8f+.5f,0.f,1.f);
+                    if(kind==0)depth[x]=d<3?.10f:d==3?.51f:.54129f+eps;
+                    if(kind==1)depth[x]=.486905f+eps+.06514f*(1.f-std::cos(3.14159265f*t));
+                    if(kind==2)depth[x]=d==0?.10f:.51f;
+                }
+                for(int y=1;y<h;++y)std::copy_n(depth.data(),w,depth.data()+w*y);
+                gpu.resetTemporal();
+                projectCamera(gpu,projector,depth,flat,flat,map,points,shift);
+                auto reach=readSurface(projector.reachTexture(),w,h);
+                for(int eye:{0,1}){
+                    float peak=0;
+                    for(int x=0;x<32;++x){
+                        const int i=h/2*w+(eye?w-1-x:x);
+                        const float r=reach[i][eye];
+                        require(std::isfinite(r) && r>=0.f,"R56 invalid reach");
+                        peak=std::max(peak,r*shift*w);
+                        if(!previous.empty())maxDelta=std::max(maxDelta,std::abs(r-previous[i][eye])*shift*w);
+                    }
+                    minPeak=std::min(minPeak,peak);
+                    maxPeak=std::max(maxPeak,peak);
+                }
+                previous=std::move(reach);
+            }
+            std::printf("[R56 %.5f] %s reach %.4f..%.4f, max change %.4f texels\n",
+                        shift,name,minPeak,maxPeak,maxDelta);
+            // Require real cliffs at both strengths and no ownership on a
+            // continuous surface, independently of the perturbation bound.
+            ok &= (kind==1?maxPeak==0.f:minPeak>=.20f*shift*w) && maxDelta<=.35f;
+        }
+    }
+    const GLuint program=buildProgram(fs);
+    // Move the boundary one depth cell away, leaving the wall mark
+    // fixed. Its visible position must survive on both mirrors.
+    for(int eye:{0,1})for(int motion:{0,1}){
+        const int edge=w/2+motion;
+        for(int i=0;i<w*h;++i)depth[i]=(eye?w-1-i%w:i%w)<edge?.30f:.81f;
+        const auto pixel=[&](int x,int y){
+            if(eye)x=sw-1-x;
+            if(x>=960+4*motion || (x==954 && y>=800 && y<840))return gray(30);
+            if(y==528 && x>=952 && x<=955)return gray(70);
+            return gray(190);
+        };
+        const auto movie=silhouetteRgb(sw,sh,pixel);
+        const auto guide=silhouetteRgb(w,h,[&](int x,int y){
+            return pixel(int((x+.5f)*sw/w),int((y+.5f)*sh/h));
+        });
+        gpu.resetTemporal();
+        const auto view=projectCamera(gpu,projector,depth,guide,movie,map,points,r55Shifts[0]);
+        const auto out=drawWaveProjection(program,W,H,movie,view,r55Shifts[0],conv,projector);
+        const auto green=[&](int x,int y){return wavePixel(out,W,eye,eye?W-1-x:x,y)[1];};
+        int mark=0,held=255,stripe=255;
+        for(int y=1005;y<1045;++y){
+            mark=std::max(mark,green(1192,y));
+            for(int x=1197;x<=1207;++x)held=std::min(held,green(x+5*motion,y));
+        }
+        for(int x=1196;x<=1208;++x)stripe=std::min(stripe,green(x+5*motion,661));
+        std::printf("[R56 wall eye %d motion %d] mark max %d, held min %d, stripe min %d\n",
+                    eye,motion,mark,held,stripe);
+        glDeleteTextures(1,&movie);
+        glDeleteTextures(1,&guide);
+        require(mark<=85 && held>=170 && stripe>=170,"R56 visible mark erased or copied into reveal");
+    }
+    for(auto tex:{map,points,flat})glDeleteTextures(1,&tex);
+    glDeleteProgram(program);
+    require(ok,"R56 missing cliff, unstable reach or false reveal on a continuous surface");
+    testTrackedBorder();
+    testEndpointEvidence();
+    testNativeWall(fs,video);
 }
 
 // Permanent structural invariants guarding against hard-threshold regressions:
@@ -8054,9 +8256,14 @@ int main(int argc, char** argv) {
         initEgl();
         const std::string jbuFs = extractShader(videoText, "stereo2d");
         const std::string midFs = extractShader(videoText, "intermediate");
+        if(mode=="--quality"){
+            const char* dir=std::getenv("PILIVR_XRAY_DIR");
+            require(dir && *dir,"--quality requires PILIVR_XRAY_DIR for the real-frame regression");
+            mode.clear(); // full suite, including the real-camera regression
+        }
         if(mode=="--live-capture"){
             r55::testCurvatureMutation();
-            testLiveXrayProjection(jbuFs,extractShader(videoText,"kSharpenSrc"));
+            testLiveXrayProjection(jbuFs,videoText);
             testWaveTwoRendering(jbuFs,midFs);
             return 0;
         }
@@ -8078,8 +8285,13 @@ int main(int argc, char** argv) {
             testWaveTwoRendering(jbuFs,midFs);
             return 0;
         }
+        if(mode=="--border"){
+            testBorderAndExterior(jbuFs,videoText);
+            return 0;
+        }
         if(mode=="--invariants"){
             testStructuralInvariants(jbuFs);
+            testBorderAndExterior(jbuFs,videoText);
             return 0;
         }
         if(mode=="--wave1"){
@@ -8089,6 +8301,7 @@ int main(int argc, char** argv) {
         require(mode.empty() || mode=="--surface" || mode=="--fusion" || mode=="--motion" || mode=="--mid",
                 "Unknown test mode "+mode);
         testStructuralInvariants(jbuFs);
+        testBorderAndExterior(jbuFs,videoText);
         testProjectedOwnership(jbuFs);
         testProjectedReach(jbuFs);
         testIntervalOwnership(jbuFs,midFs);
@@ -8149,7 +8362,8 @@ int main(int argc, char** argv) {
         r55::testEqualGradients();
         r55::testMaterialHistory();
         if(std::getenv("PILIVR_XRAY_DIR"))
-            testLiveXrayProjection(jbuFs,extractShader(videoText,"kSharpenSrc"));
+            testLiveXrayProjection(jbuFs,videoText);
+        else std::puts("SKIP real-camera capture: set PILIVR_XRAY_DIR or use --quality");
         std::printf("ALL STEREO JBU TESTS PASSED\n");
         return 0;
     } catch (const std::exception& e) {

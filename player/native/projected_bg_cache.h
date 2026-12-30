@@ -12,7 +12,7 @@ struct ProjectedBgInputs {
     GLuint rgb=0,layeredDepth=0,overlayMask=0,reverseFlow=0;
     int rgbW=0,rgbH=0,depthW=0,depthH=0;
     int64_t pts=-1; // nanoseconds
-    bool reset=false,cut=false,ldi=false,realDepth=true,flowMatchesPair=false;
+    bool reset=false,cut=false,realDepth=true,flowMatchesPair=false;
     // Normalized active image bounds, excluding decoder letterbox bars.
     std::array<float,4> active{0.f,0.f,1.f,1.f};
 };
@@ -671,7 +671,7 @@ public:
     }
 
     bool update(const ProjectedBgInputs& in){
-        if(in.ldi || !in.rgb || !in.layeredDepth || in.pts<0 ||
+        if(!in.rgb || !in.layeredDepth || in.pts<0 ||
            in.rgbW<=0 || in.rgbH<=0 || in.depthW<=0 || in.depthH<=0){
             reset();
             return false;
