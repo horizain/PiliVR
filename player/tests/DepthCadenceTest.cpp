@@ -374,15 +374,8 @@ void testGpuPropagation() {
         require(recovered[(h/2)*w+barCurL+1]==.72f,"reveal overwrote the moving bar");
         glDeleteTextures(1,&bf);glDeleteTextures(1,&br);
         std::puts("[PASS] anchor reveal with motion, color and mask rejection");
-        const auto preset=DisparityPreset::standard();
-        require(gpu.computePreDepth(prevD.data(),curGuideTex,outDepthTex,w,h,shift,aspect,preset,af,ar),
-                "async VOD pre-depth failed");
-        const auto pre=readTexRgba(outDepthTex,w,h);
-        require(gpu.computePreDepth(moved.data(),curGuideTex,outDepthTex,w,h,shift,aspect,preset),
-                "VOD reference failed");
-        require(pre==readTexRgba(outDepthTex,w,h),"VOD pre-depth ignored anchor motion");
         glDeleteTextures(1,&af);glDeleteTextures(1,&ar);
-        std::printf("[PASS] GPU asynchronous anchor alignment and VOD pre-depth\n");
+        std::printf("[PASS] GPU asynchronous anchor alignment\n");
 
         // Fresh standalone propagation into RGBA16F via pLipVImg imageStore.
         require(gpu.propagateDepth(prevDepthTex, outDepthTex, curGuideTex, prevGuideTex,
@@ -776,7 +769,7 @@ void testGpuPresetParity() {
         DisparityGpu gpu;
         require(gpu.init() && gpu.hasImgStore, label + " image store unavailable");
         const GLuint tex = makeTex(w, h, GL_RGBA16F, GL_RGBA, GL_FLOAT, nullptr, GL_NEAREST);
-        require(gpu.run(raw.data(), guideTex, tex, w, h, shift, aspect, nullptr, 0, 0, true, preset, false),
+        require(gpu.run(raw.data(), guideTex, tex, w, h, shift, aspect, nullptr, 0, 0, true, preset),
                 label + " disparity dispatch failed");
         std::vector<float> out;
         require(gpu.readback(out, w, h), label + " readback failed");

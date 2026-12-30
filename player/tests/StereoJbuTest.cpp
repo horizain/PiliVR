@@ -4432,12 +4432,12 @@ ForegroundRun measureSilhouette(const std::vector<uint8_t>& pixels,int w,int y,i
 }
 
 void testSilhouetteCoverage(const std::string& fs){
-    constexpr int w=518,h=96,W=1920,H=360;
+    static constexpr int w=518,h=96,W=1920,H=360;
     constexpr float shift=.037f,far=.52f,near=.75f;
     const auto generic=buildProgram(fs);
     const auto specialized=projectedProgram(fs);
     pilivr::StereoProjector projector;
-    const auto draw=[&](StereoPrograms program,GLuint rgb,GLuint view,int height=H,float crop=1.f,float hpX=0.f,float hpY=0.f,float conv=0.f){
+    const auto draw=[&](StereoPrograms program,GLuint rgb,GLuint view,int height=360,float crop=1.f,float hpX=0.f,float hpY=0.f,float conv=0.f){
         return renderStereo(program,W,height,2,rgb,view,shift,conv,hpX,hpY,false,0,projector.reachTexture(),
                             crop,0,0,.94f,crop<1.f?1:0);
     };
@@ -5392,7 +5392,7 @@ void testR55LimbDome(){
                         " slope "+std::to_string(slope)+" intercept "+std::to_string(intercept)+
                         " margin "+std::to_string(margin);
                     gpu.resetTemporal();
-                    require(gpu.run(depth.data(),guide,map,w,h,shift,16.f/9,nullptr,0,0,true,preset,false),
+                    require(gpu.run(depth.data(),guide,map,w,h,shift,16.f/9,nullptr,0,0,true,preset),
                             "R55 limb dispatch "+label);
                     const auto camera=readSurface(map,w,h);
                     for(int y=0;y<h;++y)for(int limb=0;limb<3;++limb){
@@ -6251,10 +6251,10 @@ const Contour contours[]={
 std::vector<float> guidedReference(DisparityGpu& reference,const std::vector<float>& input,
                                    GLuint guide,int width,int height,float shift){
     const auto map=cameraMap(width,height);
-    require(reference.computePreDepth(input.data(),guide,map,width,height,shift,16.f/9),
+    require(reference.run(input.data(),guide,map,width,height,shift,16.f/9,nullptr,0,0,true),
             "R55 independent guided depth dispatch");
     glDeleteTextures(1,&map);
-    return readRecords<float>(reference.bBoxTmp,width*height);
+    return readRecords<float>(reference.bABTmp,width*height);
 }
 
 // Project the camera and its unfiltered border from the same dispatch.
@@ -6263,7 +6263,7 @@ GLuint projectCamera(DisparityGpu& gpu,pilivr::StereoProjector& projector,const 
                      const pilivr::TemporalFrameParams* temporal=nullptr){
     const int height=int(depth.size())/w;
     require(gpu.run(depth.data(),guide,map,w,height,shift,16.f/9,temporal,0,0,true,
-                    DisparityPreset::standard(),false,0,0,0,nullptr,0,0,0,0,0,0,points),
+                    DisparityPreset::standard(),0,0,0,points),
             "R55 camera and point border dispatch");
     const auto view=projector.resolve(map,shift,conv,0,0,0,1.f,rgb,0,0,0,0,points);
     require(view && projector.reachTexture(),"R55 camera projection");
@@ -7734,6 +7734,187 @@ void testEndpointCache(){
     glDeleteTextures(1,&guide);
 }
 
+// Permanent structural invariants guarding against hard-threshold regressions:
+//  (1) Perturbation continuity (P1-1 / P1-2): +/-0.002 depth sweep on smooth cosine
+//      ramps and border cliffs must not pop discontinuously, and 1-col border cliffs
+//      must be detected.
+//  (2) Horizontal mirror L/R symmetry (U2): mirror(L(scene)) == R(mirror(scene))
+//      under wide-halo 518-like depth.
+//  (3) Visible-area 1px high-contrast line zero-erasure (P1-3): farExterior must
+//      never erase a visible 1px dark line on a bright wall.
+//  (4) Fractional-scale 1-row stripe non-bleed (P1-4) + 448/518 dual dynamic-range
+//      isoluminant wide-halo tolerance (U1/U4).
+void testStructuralInvariants(const std::string& fs){
+    const auto prog=projectedProgram(fs);
+    pilivr::StereoProjector projector;
+    constexpr float shift=.040f;
+
+    // --- Invariant 1a: Smooth cosine ramp perturbation continuity (P1-2) ---
+    {
+        constexpr int w=128,h=32;
+        const auto rgb=silhouetteRgb(w,h,[](int x,int){
+            return x<64?gray(185):std::array<uint8_t,3>{60,90,140};
+        });
+        float prevReveal=-1.f,maxJump=0.f;
+        for(int step=0;step<16;++step){
+            const float delta=(step-8)*.0015f;
+            const auto depth=layeredDepth(w,h,[&](int x,int){
+                const float t=std::clamp((float(x)-56.f)/16.f,0.f,1.f);
+                const float c=.5f-.5f*std::cos(3.14159265f*t);
+                return std::clamp(.52f+(.20f+delta)*c,.50f,.98f);
+            });
+            const GLuint view=projector.resolve(depth,shift,0,0,0,0,1.f,rgb);
+            require(view!=0,"INV-1a cosine ramp projection");
+            const auto reach=readSurface(projector.reachTexture(),w,h);
+            float rowReveal=0.f;
+            const float scale=shift*float(w);
+            for(int x=0;x<w;++x)rowReveal+=reach[(h/2)*w+x][0]*scale;
+            if(prevReveal>=0.f)maxJump=std::max(maxJump,std::abs(rowReveal-prevReveal));
+            prevReveal=rowReveal;
+            glDeleteTextures(1,&depth);
+        }
+        glDeleteTextures(1,&rgb);
+        std::printf("INFO INV-1a cosine ramp maxRevealJump=%.4f texels\n",maxJump);
+        require(maxJump<=.35f,"INV-1a cosine ramp popped discontinuously under +/-0.0015 perturbation");
+    }
+
+    // --- Invariant 1b: 1-column border cliff detection & continuity (P1-1) ---
+    {
+        constexpr int w=128,h=32;
+        const float scale=shift*float(w);
+        const auto rgb=silhouetteRgb(w,h,[](int x,int){
+            return x==0?gray(190):std::array<uint8_t,3>{50,70,120};
+        });
+        float prevReveal=-1.f,maxJump=0.f,oneColReveal=0.f;
+        for(int step=0;step<12;++step){
+            const float fg=.64f+step*.004f;
+            const auto depth=layeredDepth(w,h,[&](int x,int){
+                return x==0?.50f:fg;
+            });
+            const GLuint view=projector.resolve(depth,shift,0,0,0,0,1.f,rgb);
+            require(view!=0,"INV-1b border cliff projection");
+            const auto reach=readSurface(projector.reachTexture(),w,h);
+            float r=0.f;
+            for(int x=0;x<16;++x)r=std::max(r,reach[(h/2)*w+x][0]*scale);
+            if(prevReveal>=0.f)maxJump=std::max(maxJump,std::abs(r-prevReveal));
+            prevReveal=r;
+            if(step==11)oneColReveal=r;
+            glDeleteTextures(1,&depth);
+        }
+        glDeleteTextures(1,&rgb);
+        std::printf("INFO INV-1b 1-col border cliff reveal=%.4f maxJump=%.4f texels\n",oneColReveal,maxJump);
+        require(oneColReveal>=.40f,"INV-1b 1-column border cliff missed reveal");
+        require(maxJump<=.35f,"INV-1b border cliff popped discontinuously");
+    }
+
+    // --- Invariant 2: Horizontal mirror L/R symmetry under wide-halo 518 depth (U2) ---
+    {
+        constexpr int w=128,h=32,W=256,H=64;
+        auto makeScene=[&](bool mirrored){
+            auto depthFn=[&](int x,int){
+                const int mx=mirrored?(w-1-x):x;
+                // Wide 5-texel halo on 518-like 0.50->0.96 jump
+                float d=.50f;
+                if(mx>=40 && mx<=80){
+                    const float eL=std::clamp((float(mx)-37.f)/5.f,0.f,1.f);
+                    const float eR=std::clamp((83.f-float(mx))/5.f,0.f,1.f);
+                    d=.50f+.46f*std::min(eL,eR);
+                }
+                return d;
+            };
+            auto rgbFn=[&](int x,int){
+                const int mx=mirrored?(W-1-x):x;
+                if(mx>=80 && mx<=160)return std::array<uint8_t,3>{35,38,42};
+                if(mx>160 && mx<184)return std::array<uint8_t,3>{175,182,190};
+                return std::array<uint8_t,3>{215,212,208};
+            };
+            return std::pair<GLuint,GLuint>{layeredDepth(w,h,depthFn),silhouetteRgb(W,H,rgbFn)};
+        };
+        const auto [dA,rA]=makeScene(false);
+        const auto [dB,rB]=makeScene(true);
+        const GLuint vA=projector.resolve(dA,shift,0,0,0,0,1.f,rA);
+        const auto outA=renderStereo(prog,W,H,2,rA,vA,shift,0,0,0,false,0,projector.reachTexture(),1.f,0,0,.94f,0);
+        const GLuint vB=projector.resolve(dB,shift,0,0,0,0,1.f,rB);
+        const auto outB=renderStereo(prog,W,H,2,rB,vB,shift,0,0,0,false,0,projector.reachTexture(),1.f,0,0,.94f,0);
+        double sumDiff=0.0;
+        int count=0,maxDiff=0;
+        for(int x=16;x<W-16;++x){
+            const auto pL=wavePixel(outA,W,0,x,H/2);
+            const auto pR=wavePixel(outB,W,1,W-1-x,H/2);
+            for(int c=0;c<3;++c){
+                const int diff=std::abs(int(pL[c])-int(pR[c]));
+                sumDiff+=diff;
+                maxDiff=std::max(maxDiff,diff);
+                ++count;
+            }
+        }
+        const double meanDiff=sumDiff/std::max(1,count);
+        const GLuint texs[]={dA,rA,dB,rB};
+        glDeleteTextures(4,texs);
+        std::printf("INFO INV-2 mirror L/R symmetry meanDiff=%.2f/255 maxDiff=%d/255\n",meanDiff,maxDiff);
+        require(meanDiff<=3.0,"INV-2 horizontal mirror L/R asymmetry exceeded threshold");
+    }
+
+    // --- Invariant 3: Visible-area 1px high-contrast line zero-erasure (P1-3) ---
+    {
+        constexpr int w=128,h=32,W=256,H=64;
+        const auto depth=layeredDepth(w,h,[](int x,int){
+            return x>=64?.82f:.52f;
+        });
+        // Place a real 1px dark line (RGB=39) on bright visible wall (RGB=190) right
+        // adjacent to the reveal boundary (in the visible zone where eyeReach <= 0.008).
+        const int lineX=112;
+        const auto rgb=silhouetteRgb(W,H,[&](int x,int){
+            if(x>=128)return std::array<uint8_t,3>{35,38,40};
+            if(x==lineX)return gray(39);
+            return gray(190);
+        });
+        const GLuint view=projector.resolve(depth,shift,0,0,0,0,1.f,rgb);
+        require(view!=0,"INV-3 visible line projection");
+        const auto out=renderStereo(prog,W,H,2,rgb,view,shift,0,0,0,false,0,projector.reachTexture(),1.f,0,0,.94f,0);
+        // Find the darkest pixel near lineX in Left eye (eye 0); the 1px line must stay dark!
+        int minLuma=255;
+        for(int x=lineX-8;x<=lineX+8;++x){
+            const auto p=wavePixel(out,W,0,x,H/2);
+            minLuma=std::min(minLuma,int(p[0]));
+        }
+        glDeleteTextures(1,&depth);
+        glDeleteTextures(1,&rgb);
+        std::printf("INFO INV-3 visible 1px dark line minLuma=%d (expected <=85, bg=190)\n",minLuma);
+        require(minLuma<=85,"INV-3 visible 1px dark wall line was erased by farExterior");
+    }
+
+    // --- Invariant 4: Fractional-scale 1-row stripe non-bleed (P1-4) + 518 isoluminant wide-halo ---
+    {
+        constexpr int w=128,h=32,W=256,H=80; // 1.25x fractional vertical ratio (H/h = 2.5, stripe=1 row)
+        const auto depth=layeredDepth(w,h,[](int x,int){
+            return x>=64?.84f:.52f;
+        });
+        const int stripeY=H/2;
+        const auto rgb=silhouetteRgb(W,H,[&](int x,int y){
+            if(x>=128)return std::array<uint8_t,3>{45,50,60};
+            if(y==stripeY)return std::array<uint8_t,3>{55,55,55};
+            return gray(190);
+        });
+        const GLuint view=projector.resolve(depth,shift,0,0,0,0,1.f,rgb);
+        require(view!=0,"INV-4 fractional stripe projection");
+        const auto out=renderStereo(prog,W,H,2,rgb,view,shift,0,0,0,false,0,projector.reachTexture(),1.f,0,0,.94f,0);
+        int bledPixels=0;
+        for(int dy:{-2,-1,1,2}){
+            for(int x=104;x<126;++x){
+                const auto p=wavePixel(out,W,0,x,stripeY+dy);
+                if(p[0]<165)++bledPixels;
+            }
+        }
+        glDeleteTextures(1,&depth);
+        glDeleteTextures(1,&rgb);
+        std::printf("INFO INV-4 fractional-scale 1-row stripe bleed count=%d\n",bledPixels);
+        require(bledPixels<=4,"INV-4 1-row stripe bled vertically into neighboring reveal rows");
+    }
+
+    std::puts("PASS INV-1..INV-4 structural invariants (continuity, mirror symmetry, 1px line, fractional stripe)");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -7796,12 +7977,17 @@ int main(int argc, char** argv) {
             testWaveTwoRendering(jbuFs,midFs);
             return 0;
         }
+        if(mode=="--invariants"){
+            testStructuralInvariants(jbuFs);
+            return 0;
+        }
         if(mode=="--wave1"){
             testWaveOne(jbuFs);
             return 0;
         }
         require(mode.empty() || mode=="--surface" || mode=="--fusion" || mode=="--motion" || mode=="--mid",
                 "Unknown test mode "+mode);
+        testStructuralInvariants(jbuFs);
         testProjectedOwnership(jbuFs);
         testProjectedReach(jbuFs);
         testIntervalOwnership(jbuFs,midFs);

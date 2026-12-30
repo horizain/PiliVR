@@ -297,20 +297,25 @@ float borderPoint(int x,int y,int dir,int i){
     int col=(dir>0?0:4)+i/4;
     return projectComfort(texelFetch(pointMap,ivec2(col,y),0)[i%4]);
 }
-bool stepInRun(int x,int y,int dir,int n,float K){
+float borderStepConfidence(int x,int y,int dir,int n,float K){
     int available=dir>0?dims.x-1-x:x;
-    if(available<3)return false;
+    if(available<2)return 0.;
     float a=borderPoint(x,y,dir,0);
     float b=borderPoint(x,y,dir,1);
     float c=borderPoint(x,y,dir,2);
+    // Support 1-column border cliffs (i=0) with continuous smoothstep confidence
+    // to prevent FP16 boundary popping (P1-1).
+    float best=smoothstep(.62,.82,K*(min(b,c)-a))*(1.-smoothstep(.28,.48,K*abs(c-b)));
     for(int i=1;i<n && i+2<=available;++i){
         float d=borderPoint(x,y,dir,i+2);
-        if(K*(min(c,d)-max(a,b))>=.78 && K*max(abs(b-a),abs(d-c))<=.35)return true;
+        float w=smoothstep(.62,.82,K*(min(c,d)-max(a,b)))*
+                (1.-smoothstep(.28,.48,K*max(abs(b-a),abs(d-c))));
+        best=max(best,w);
         a=b;
         b=c;
         c=d;
     }
-    return false;
+    return best;
 }
 
 void classifyRun(int j,ivec2 p,float K,int dir,inout float d,inout int run){
@@ -323,10 +328,14 @@ void classifyRun(int j,ivec2 p,float K,int dir,inout float d,inout int run){
     if(jump<minJump)return;
     // Screen limiting alone creates a ramp in G. Require an isolated
     // jump between two plateaus before snapping that ramp.
+    float borderConf=1.;
     int ex=p.x+back-j;
     if(hasGuideRgb!=0 && (ex==0 || ex==dims.x-1) && p.y>=0 && p.y<dims.y){
         vec4 e=texelFetch(first,ivec2(ex,p.y),0);
-        if(e.g==.5 && e.b>e.g && !stepInRun(ex,p.y,dir,n,K))return;
+        if(e.g==.5 && e.b>e.g){
+            borderConf=borderStepConfidence(ex,p.y,dir,n,K);
+            if(borderConf<=.001)return;
+        }
     }
     float before=rise(back-dir,dir,K),after=rise(front,dir,K);
     if(before>.35 || after>.35)return;
@@ -451,10 +460,10 @@ void classifyRun(int j,ivec2 p,float K,int dir,inout float d,inout int run){
         cut=0;
         for(int k=1;k<n;++k)
             if(raw[back+dir*k]<.5*(B+F)-.0005)cut=k;
+        float x=float(p.x+back-j);
+        vec3 c0=rgbAt(x,p.y),axis=rgbAt(float(p.x+front-j),p.y)-c0;
+        float contrast=dot(axis,axis);
         if(n>1 && jump>1.2){
-            float x=float(p.x+back-j);
-            vec3 c0=rgbAt(x,p.y),axis=rgbAt(float(p.x+front-j),p.y)-c0;
-            float contrast=dot(axis,axis);
             if(contrast>.025){
                 int k=clamp(cut,0,n-1);
                 vec3 sampleB=rgbAt(x+float(dir*k),p.y)-c0;
@@ -470,8 +479,14 @@ void classifyRun(int j,ivec2 p,float K,int dir,inout float d,inout int run){
            !supportedRow(base,dir,B,F,-5) || !supportedRow(base,dir,B,F,5))return;
     }
     int u=(j-back)*dir;
+    float snapW=1.;
     if(!anchored){
-        d=u<=cut?B:F;
+        // Continuous ramp & border gate replaces hard binary snap
+        // (eliminates P1-1/P1-2 FP16 popping without breaking dark-on-dark R36 geometry).
+        float jumpGate=smoothstep(.78,.86,jump);
+        float peakGate=smoothstep(.35,.42,peak);
+        snapW=borderConf*jumpGate*peakGate;
+        d=mix(d,u<=cut?B:F,snapW);
     }else{
         // Reconstruct only the long shoulder from its third sample.
         bool longFront=n-1-cut>cut;
@@ -488,7 +503,8 @@ void classifyRun(int j,ivec2 p,float K,int dir,inout float d,inout int run){
             d=mix(d,target,keep);
         }
     }
-    run|=hasGuideRgb!=0?ownership(j,back+cut*dir,dir):n;
+    if(anchored || snapW>.25)
+        run|=hasGuideRgb!=0?ownership(j,back+cut*dir,dir):n;
 }
 
 void classify(int j,ivec2 p,float K,out float d,out int run){
@@ -579,21 +595,27 @@ vec2 firstCrossing(ivec2 p,int cx,int dir,int radius,float phase,float K){
     int j=cx+k*dir;
     float B=sDisp[j-dir],F=sDisp[j];
     float t=phase-float(k);
+    float f=clamp((K*F-t)/max(1.+K*(F-B),1e-5),0.,1.);
+    float dCont=mix(F,B,f);
     if(K*(F-B)>.75 && ownsLink(j-dir,j)){
         // Local origin is the first foreground sample. Hold the last
         // clean exterior coordinate until the near ray catches up.
         float q=clamp(-1.,t-K*F,t-K*B);
-        float d=(t-q)/K;
+        float dDisc=(t-q)/K;
         // Prefer a stable exterior over the last mixed depth texel.
+        float bExt=B;
         for(int i=2;i<=7;++i){
             float v=sDisp[j-i*dir];
-            if(v>B+.025 || v<B-.075)break;
-            B=min(B,v);
+            if(v>bExt+.025 || v<bExt-.075)break;
+            bExt=min(bExt,v);
         }
-        return vec2(d,max(0.,d-B));
+        // Smoothly ramp disocclusion entry across K*(F-B) in [0.75, 0.92] so a
+        // single FP16 step never pops from zero reveal to full cliff reach while
+        // preserving exact R10 background geometry at >= 0.95.
+        float wDisc=smoothstep(.75,.92,K*(F-B));
+        return mix(vec2(dCont,0.),vec2(dDisc,max(0.,dDisc-bExt)),wDisc);
     }
-    float f=clamp((K*F-t)/max(1.+K*(F-B),1e-5),0.,1.);
-    float d=mix(F,B,f);
+    float d=dCont;
     float reach=0.;
     if(hasGuideRgb==0 && spanAt[j-dir]>1){
         for(int i=1;i<=spanAt[j-dir];++i){

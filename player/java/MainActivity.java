@@ -61,7 +61,6 @@ public final class MainActivity extends Activity {
     native void stereoMode(int mode);
     private native void edgeStyle(int mode,float strength);
     private native void immersiveConfig(boolean curvedScreen,boolean headParallax,boolean decoupledDepth);
-    private native void ldiMode(int mode);
     private native void contentPreset(int preset);
     private native void hudMask(boolean enabled);
     native void streamLive(boolean isLive);
@@ -205,7 +204,6 @@ public final class MainActivity extends Activity {
                     screen(display.eye,display.width,display.distance,display.playbackHz);
                     subtitles(captionMode);
                     applyConfig();
-                    applyLdiMode();
                     applyContentPreset();
                     applyHudMask();
                     applyInterpolation();
@@ -908,7 +906,6 @@ public final class MainActivity extends Activity {
         applyImmersiveConfig();
     }
     void applyImmersiveConfig(){ if(booted&&!dead) immersiveConfig(curvedScreen,headParallax,decoupledDepth); }
-    private void applyLdiMode(){ if(booted&&!dead) ldiMode(0); }
     void applyContentPreset(){ if(booted&&!dead) contentPreset(contentPreset); }
     void applyHudMask(){ if(booted&&!dead) hudMask(hudMaskEnabled); }
     synchronized void updateSurfaceSize(int w,int h){

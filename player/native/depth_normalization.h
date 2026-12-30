@@ -123,11 +123,20 @@ struct DepthNormalization {
         const bool lumCut=history && motionPixels<=0.f && sampled>0 && (changed*10>sampled*3);
         const bool sceneCut=externalCut || lumCut || (useMotionPrior && !hadFullLuma);
         const float loTarget=lo+bLo/scale,hiTarget=lo+bHi/scale;
+        // Equalize extreme bimodal models (e.g. DA2 R1 518 pushing subject to 0.90-1.00
+        // against a flat 0.00 background) with a C1-continuous soft upper shoulder when
+        // the interquartile span collapses relative to p3..p97. Continuous scenes (iqr>=0.28)
+        // are completely untouched.
+        const float rawSpan=std::max(hiTarget-loTarget,1.e-5f);
+        const float rawIqr=std::clamp(((b75-b25)/scale)/rawSpan,0.f,1.f);
+        const float tBi=std::clamp((0.28f-rawIqr)*(1.f/0.20f),0.f,1.f);
+        const float bimodal=tBi*tBi*(3.f-2.f*tBi);
+        const float hiEqualized=hiTarget+0.35f*bimodal*rawSpan;
         if(history && !sceneCut){
             loState=.90f*loState+.10f*loTarget;
-            hiState=.90f*hiState+.10f*hiTarget;
+            hiState=.90f*hiState+.10f*hiEqualized;
         }else{
-            loState=loTarget;hiState=hiTarget;
+            loState=loTarget;hiState=hiEqualized;
         }
         if(history && useMotionPrior && !sceneCut)retainMotionPrior();
         // The ordinary path only needs the sampled luma above. Seed the full

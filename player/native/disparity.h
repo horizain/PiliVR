@@ -693,12 +693,25 @@ struct Disparity {
         gTmp.resize(nPix);
         boxMean(source,gTmp.data(),width,height,7);
         for(size_t i=0;i<nPix;i++){
+            const int x=int(i%size_t(width)),y=int(i/size_t(width));
             const float v=std::isfinite(source[i])?source[i]:0.5f;
             const float m=std::isfinite(gTmp[i])?gTmp[i]:v;
             const float detail=v-m;
             const float tCliff=std::clamp((std::abs(detail)-0.035f)*(1.f/0.070f),0.f,1.f);
             const float cliffKeep=1.f-tCliff*tCliff*(3.f-2.f*tCliff);
-            float r=std::clamp(v+preset.reliefGain*detail*cliffKeep,0.f,1.f);
+            // Suppress relief across wide edge halos (e.g. 518 R1) using local +/-2 cross span
+            // while preserving small interior surface detail.
+            auto tap=[&](int tx,int ty){
+                const float s=source[size_t(std::clamp(ty,0,height-1))*size_t(width)+size_t(std::clamp(tx,0,width-1))];
+                return std::isfinite(s)?s:v;
+            };
+            const float vL2=tap(x-2,y),vR2=tap(x+2,y),vU2=tap(x,y-2),vD2=tap(x,y+2);
+            const float hRamp=((v-vL2)*(vR2-v)>0.f)?std::min(std::abs(v-vL2),std::abs(vR2-v)):0.f;
+            const float vRamp=((v-vU2)*(vD2-v)>0.f)?std::min(std::abs(v-vU2),std::abs(vD2-v)):0.f;
+            const float span=std::max(hRamp,vRamp);
+            const float tHalo=std::clamp((span-0.06f)*(1.f/0.10f),0.f,1.f);
+            const float haloKeep=1.f-tHalo*tHalo*(3.f-2.f*tHalo);
+            float r=std::clamp(v+preset.reliefGain*detail*cliffKeep*haloKeep,0.f,1.f);
             // Gentle midground S-curve (smooth cubic) widens front/back separation
             // without clipping near/far plateaus or exceeding safe Panum disparity.
             const float c=r-0.5f;

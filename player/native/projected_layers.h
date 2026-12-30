@@ -358,12 +358,19 @@ vec3 localExterior(highp sampler2D img,highp sampler2D surface,highp sampler2D r
         float dev=abs(cameraDispAt(surface,rm,1,mid)-bg);
         if((dev<=.035 || (dev<.085 && err2(m-textureLod(img,source,0.).rgb)<.004)) &&
            fit<.004 && err2(m-front)>max(.004,.25*err2(anchor-front))){
-            // A one-row stripe can be flat across all three taps. If the
-            // rows on both sides agree against it, keep the wider gather.
-            vec2 row=vec2(0.,1./float(textureSize(img,0).y));
+            // A one-row stripe can be flat across all three taps. Check both native
+            // 1-row and fractional-scale 2-row/depth-grid vertical neighbors so
+            // 1.25x/1.5x fractional scaling cannot leak a 1-row stripe (P1-4).
+            float imgRow=1./float(textureSize(img,0).y);
+            float wideRow=max(2.*imgRow,1./float(textureSize(surface,0).y));
+            vec2 row=vec2(0.,imgRow),rowW=vec2(0.,wideRow);
             vec3 up=textureLod(img,clamp(mid-row,rect.xy,rect.xy+rect.zw),0.).rgb;
             vec3 down=textureLod(img,clamp(mid+row,rect.xy,rect.xy+rect.zw),0.).rgb;
-            if(err2(up-down)>=.004 || min(err2(up-m),err2(down-m))<=.008)
+            vec3 upW=textureLod(img,clamp(mid-rowW,rect.xy,rect.xy+rect.zw),0.).rgb;
+            vec3 downW=textureLod(img,clamp(mid+rowW,rect.xy,rect.xy+rect.zw),0.).rgb;
+            bool ok1=err2(up-down)>=.004 || min(err2(up-m),err2(down-m))<=.008;
+            bool okW=err2(upW-downW)>=.004 || min(err2(upW-m),err2(downW-m))<=.008;
+            if(ok1 && okW)
                 return .25*(s+2.*m+t);
         }
     }
@@ -400,6 +407,9 @@ vec3 farExterior(highp sampler2D img,highp sampler2D surface,highp sampler2D rm,
     // On a diagonal a fractional reach may come from the other bilinear row.
     if(texelFetch(rm,inward,0)[eye]<=.008 && (reach<=0. || eyeReachAt(rm,dst+stepX)<=.008))
         return original;
+    // Never erase real visible background features (e.g. 1px wall lines, P1-3)
+    // when eyeReach <= 0.008 and the source pixel itself is already cleanly on bg depth.
+    if(reach<=.008 && abs(cameraDispAt(surface,rm,1,source)-bg)<=.025)return original;
     vec2 inner=source+1.5*stepX,outer=source-stepX;
     if(!insideCrop(inner,rect) || !insideCrop(outer,rect) ||
        cameraDispAt(surface,rm,1,inner)<=bg+.075 ||

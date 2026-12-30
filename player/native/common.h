@@ -214,9 +214,7 @@ struct App {
     std::atomic<int> captionMode{0};
     std::atomic<int> contentPreset{0}; // 0=Standard, 1=Anime
     std::atomic<bool> hudMaskEnabled{false}; // default false -> bit-exact unchanged baseline
-    std::atomic<int> ldiMode{0}; // 0=Clean Z-buffer StereoProjector (default), 1=Legacy Local Two-Layer LDI
     std::atomic<bool> isLiveStream{false};
-    std::atomic<int> ldiLookaheadDelayMs{0};
     std::atomic<uint64_t> subtitleSerial{0},subtitleResetSerial{0};
     std::atomic<bool> danmakuEnabled{false};
     std::atomic<uint64_t> danmakuSerial{0},danmakuResetSerial{0};
