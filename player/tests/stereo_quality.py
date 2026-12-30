@@ -55,6 +55,10 @@ def main():
                 elif args.quality:
                     run.append("--quality")
             subprocess.run(run, cwd=root.parent, env=env, check=True)
+            if name == "StereoJbuTest":
+                camera_mode = "--camera-accept" if args.quality else "--camera-unit"
+                subprocess.run([exe, root / "native" / "video.h", camera_mode],
+                               cwd=root.parent, env=env, check=True)
     return 0
 
 

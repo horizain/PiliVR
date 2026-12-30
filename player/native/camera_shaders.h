@@ -1,0 +1,513 @@
+#pragma once
+
+// All textures in these passes are in decoder coordinates. Only the last
+// vertex shader flips Y. Neither history nor the matte depends on an eye.
+namespace pilivr::camera {
+
+// Bound the two depth plateaux across a potential disocclusion. A long smooth
+// gradient by itself is not an edge. Track the strongest local rise as well
+// as the total range. Stage a horizontal strip once for the whole workgroup.
+inline constexpr char bounds[]=R"glsl(#version 310 es
+precision highp float;
+precision highp int;
+layout(local_size_x=64) in;
+layout(binding=0) uniform highp sampler2D depthMap;
+layout(rgba16f,binding=0) writeonly uniform highp image2D field;
+layout(location=0) uniform int radius;
+const int pad=32;
+shared float strip[64+2*pad];
+void main(){
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy),size=imageSize(field);
+    int lane=int(gl_LocalInvocationIndex);
+    for(int i=lane;i<64+2*pad;i+=64){
+        int x=clamp(p.x-lane+i-pad,0,size.x-1);
+        strip[i]=texelFetch(depthMap,ivec2(x,p.y),0).b;
+    }
+    barrier();
+    if(p.x>=size.x)return;
+    int center=lane+pad;
+    float z=strip[center],lo=z,hi=z,rise=0.;
+    float prev=strip[center-radius];
+    for(int k=-radius;k<=radius;k++){
+        float v=strip[center+k];
+        float taper=1.-smoothstep(.70,1.,abs(float(k))/float(radius));
+        rise=max(rise,abs(v-prev)*taper);
+        lo=min(lo,v);hi=max(hi,v);
+        prev=v;
+    }
+    // Cover horizontal contours as well as vertical ones. The maximum
+    // vertical head offset is one quarter of the horizontal parallax.
+    vec4 crossSection;
+    vec2 pos=(vec2(p)+.5)/vec2(size);
+    vec2 stepY=vec2(0.,1./float(size.y));
+    crossSection=vec4(textureLod(depthMap,pos-stepY*5.,0.).b,
+                      textureLod(depthMap,pos-stepY*2.,0.).b,
+                      textureLod(depthMap,pos+stepY*2.,0.).b,
+                      textureLod(depthMap,pos+stepY*5.,0.).b);
+    vec2 extrema=vec2(min(crossSection.x,crossSection.y),max(crossSection.x,crossSection.y));
+    vec2 other=vec2(min(crossSection.z,crossSection.w),max(crossSection.z,crossSection.w));
+    float vertical=max(max(abs(crossSection.y-z),abs(crossSection.z-z)),
+                       max(abs(crossSection.x-crossSection.y),abs(crossSection.w-crossSection.z)));
+    float across=smoothstep(.045,.15,vertical);
+    lo=min(lo,mix(z,min(extrema.x,other.x),across));
+    hi=max(hi,mix(z,max(extrema.y,other.y),across));
+    rise=max(rise,.54*vertical);
+    float edge=smoothstep(.065,.14,hi-lo)*smoothstep(.024,.058,rise);
+    if(edge>0.){
+        // Reconstruct BOTH surfaces in the camera. A categorical choice
+        // of a winning link here would change the depth of the entire
+        // footprint when two nearby edges exchange order.
+        float pivot=.5*(lo+hi);
+        float margin=.17*(hi-lo);
+        vec2 total=vec2(0.),weight=vec2(0.);
+        for(int k=-radius;k<=radius;k++){
+            float d=strip[center+k];
+            float t=float(k)/float(radius);
+            float spatial=(1.-t*t)/(1.+.13*float(k*k));
+            vec2 confidence=smoothstep(vec2(0.),vec2(margin),vec2(pivot-d,d-pivot));
+            weight+=spatial*confidence;
+            total+=spatial*confidence*d;
+        }
+        for(int k=0;k<4;++k){
+            float v=crossSection[k];
+            vec2 confidence=smoothstep(vec2(0.),vec2(margin),vec2(pivot-v,v-pivot));
+            float spatial=across*(k==1 || k==2?.54:.22);
+            weight+=spatial*confidence;
+            total+=spatial*confidence*v;
+        }
+        vec2 layers=total/max(weight,vec2(.0001));
+        edge*=smoothstep(.0,.055,min(weight.r,weight.g));
+        if(edge>.01){lo=layers.r;hi=layers.g;}
+        else{lo=z;hi=z;edge=0.;}
+    }else{lo=z;hi=z;}
+    imageStore(field,p,vec4(lo,hi,z,edge));
+}
+)glsl";
+
+// Extend paired depth into both plateaux. Transfer only when the observed
+// material matches a flank. R is the background behind an occluder, not
+// the nearest depth. A remains zero on single surfaces. A nonzero G-R
+// records support for classifying background observations even there.
+inline constexpr char extend[]=R"glsl(#version 310 es
+precision highp float;
+precision highp int;
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=0) uniform highp sampler2D field;
+layout(location=0) uniform ivec2 stride;
+layout(rgba16f,binding=0) writeonly uniform highp image2D result;
+void main(){
+    ivec2 i=ivec2(gl_GlobalInvocationID.xy),size=imageSize(result);
+    if(any(greaterThanEqual(i,size)))return;
+    vec4 v=texelFetch(field,i,0);
+    if(v.a<.95){
+        vec2 sums=vec2(0.),weights=vec2(0.);
+        for(int j=-1;j<=1;j++)for(int k=-1;k<=1;k++){
+            if(k==0 && j==0)continue;
+            ivec2 q=clamp(i+ivec2(k,j)*stride,ivec2(0),size-1);
+            vec4 n=texelFetch(field,q,0);
+            float span=max(n.g-n.r,0.);
+            vec2 diff=abs(n.gr-v.b);
+            vec2 weight=1.-smoothstep(vec2(.025),vec2(.04+.18*span),diff);
+            weight*=smoothstep(.055,.125,span)/(k*k+j*j==1?1.:2.);
+            sums+=n.rg*weight;
+            weights+=weight;
+        }
+        vec2 pair=v.bb;
+        if(weights.r>weights.g && weights.r>.01)pair.r=min(v.b,sums.r/weights.r);
+        else if(weights.g>.01)pair.g=max(v.b,sums.g/weights.g);
+        v.rg=mix(pair,v.rg,smoothstep(.0,.85,v.a));
+    }
+    imageStore(result,i,v);
+}
+)glsl";
+
+// Smooth the two *depths* across neighbouring scanlines on their own
+// surfaces. Keep the observed depth and colour edge at original resolution.
+inline constexpr char stabilize[]=R"glsl(#version 310 es
+precision highp float;
+precision highp int;
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=0) uniform highp sampler2D field;
+layout(rgba16f,binding=0) writeonly uniform highp image2D result;
+void main(){
+    ivec2 i=ivec2(gl_GlobalInvocationID.xy),size=imageSize(result);
+    if(any(greaterThanEqual(i,size)))return;
+    vec4 v=texelFetch(field,i,0);
+    if(v.a>0.){
+        vec2 z=v.rg,weight=vec2(1.);
+        for(int y=-2;y<=2;++y){
+            if(y==0)continue;
+            vec4 n=texelFetch(field,clamp(i+ivec2(0,y),ivec2(0),size-1),0);
+            vec2 w=(abs(y)==1?.8:.42)*n.a*(1.-smoothstep(vec2(.03),vec2(.09),abs(n.rg-v.rg)));
+            z+=w*n.rg;
+            weight+=w;
+        }
+        v.rg=z/weight;
+    }
+    imageStore(result,i,v);
+}
+)glsl";
+
+// Pre-multiplied foreground in source pixels. Only a narrow transition
+// needs a colour solve. At a saturated silhouette against a neutral wall,
+// brightness is a nuisance variable. Fit chroma first, falling back to
+// luminance when the two materials have nearly the same chromaticity.
+inline constexpr char matte[]=R"glsl(#version 310 es
+precision highp float;
+precision highp int;
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=0) uniform highp sampler2D movie;
+layout(binding=1) uniform highp sampler2D field;
+layout(rgba8,binding=0) writeonly uniform highp image2D result;
+
+vec3 chroma(vec3 c){return c-vec3(dot(c,vec3(.25,.5,.25)));}
+void main(){
+    ivec2 i=ivec2(gl_GlobalInvocationID.xy),size=imageSize(result);
+    if(any(greaterThanEqual(i,size)))return;
+    vec2 p=(vec2(i)+.5)/vec2(size);
+    vec4 d=textureLod(field,p,0.);
+    float span=max(.001,d.g-d.r),t=(d.b-d.r)/span;
+    float prior=smoothstep(.28,.52,t);
+    vec3 c=texelFetch(movie,i,0).rgb;
+    // No absolute scene-depth cut. A single surface has no independently
+    // composited foreground. The eye takes its colour straight from RGB.
+    float a=prior;
+    if(d.a<=.01){
+        // Continue premultiplied coverage through the filter footprint
+        // of the last subpixel edge. Pure single layers have zero span.
+        imageStore(result,i,span>.04?vec4(c*a,a):vec4(0.));
+        return;
+    }
+    vec2 pixel=1./vec2(textureSize(field,0));
+    vec2 dx=vec2(1.3*pixel.x,0.),dy=vec2(0.,1.3*pixel.y);
+    vec2 grad=vec2(textureLod(field,p+dx,0.).b-textureLod(field,p-dx,0.).b,
+                   textureLod(field,p+dy,0.).b-textureLod(field,p-dy,0.).b);
+    float delta=length(grad);
+    vec3 premul=c*a;
+    if(delta>max(.025,.30*span)){
+        vec2 normal=pixel*(grad/delta);
+        vec2 arm=1.85*normal;
+        vec3 f=textureLod(movie,p+arm,0.).rgb;
+        vec3 b=textureLod(movie,p-arm,0.).rgb;
+        vec3 diff=f-b,cc=chroma(diff);
+        float contrast=dot(diff,diff),energy=dot(cc,cc);
+        float relative=energy/max(contrast,.0001);
+        float mixChroma=max(smoothstep(.02,.10,energy),
+                            smoothstep(.3,.9,relative)*smoothstep(.001,.012,energy));
+        vec3 axis=mix(diff/max(.0001,contrast),cc/max(.0001,energy),mixChroma);
+        vec3 weights=vec3(.25,.5,.25);
+        // Keep chroma orthogonal to changes in the brightness of a wall.
+        axis-=weights*(cc.x+cc.y+cc.z)*mixChroma/max(.0001,energy);
+        vec3 inner=textureLod(movie,p+.60*normal,0.).rgb;
+        vec3 outer=textureLod(movie,p-.60*normal,0.).rgb;
+        float fi=clamp(dot(inner-b,axis),0.,1.);
+        float fo=clamp(dot(outer-b,axis),0.,1.);
+        float fit=clamp(dot(c-b,axis),0.,1.);
+        // Only a connected transition in the direction of the depth
+        // gradient can move the contour. Reject an isolated dark rim or
+        // an interior highlight with the opposite ordering.
+        fit=clamp(fit,min(fo,fi),max(fo,fi));
+        float support=smoothstep(-.03,.5,fi-fo);
+        // If both neighbours are a single pure material there is no
+        // transition at this pixel. Keep it pure on its own side.
+        float agreement=mix(1.-max(fi,fo),min(fi,fo),step(.5,prior));
+        support=max(support,smoothstep(.76,.98,agreement));
+        float confidence=smoothstep(.002,.018,contrast)*smoothstep(.30,.60,delta/span);
+        confidence*=support;
+        float reach=smoothstep(.60,1.,delta/span)*smoothstep(.035,.16,contrast);
+        float band=smoothstep(.08,.32,t)*(1.-smoothstep(.48,.75,t));
+        confidence*=mix(band,1.,reach);
+        a=mix(prior,fit,confidence);
+        vec3 pure=mix(c,f,confidence*(1.-smoothstep(.78,.995,a)));
+        premul=pure*a;
+    }
+    imageStore(result,i,vec4(premul,a));
+}
+)glsl";
+
+// Score integer translations using only last frame's observed, unoccluded
+// samples. Search +/-24 native pixels on a four-pixel lattice, then
+// refine at native resolution. Each cost uses the same 128 anchors.
+// Keep the residual half-resolution phase on the GPU. An odd-pixel pan
+// must not apply a half-texel blur to carried colour every frame.
+inline constexpr char search[]=R"glsl(#version 310 es
+precision highp float;
+precision highp int;
+layout(local_size_x=128) in;
+layout(binding=0) uniform highp sampler2D movie;
+layout(binding=1) uniform highp sampler2D previous;
+layout(binding=2) uniform highp sampler2D front;
+layout(binding=3) uniform highp sampler2D field;
+layout(location=0) uniform int coarse;
+layout(std430,binding=0) buffer Fit {vec4 phase;ivec4 grid;vec2 scores[];};
+shared vec2 scratch[128];
+void main(){
+    int i=int(gl_LocalInvocationIndex);
+    ivec2 j=ivec2(gl_WorkGroupID.xy),size=textureSize(previous,0);
+    vec2 st=(vec2(i%16,i/16)+vec2(.18,.21)+.61*fract(vec2(29.731,11.179)*float(i)))/vec2(16.,8.);
+    ivec2 q=ivec2(st*vec2(size));
+    vec4 old=texelFetch(previous,q,0);
+    ivec2 offset=coarse!=0?(j-6)*4:grid.zw+j-3;
+    vec2 rc=1./vec2(textureSize(movie,0));
+    vec2 p=(vec2(q)+.5)/vec2(size)+phase.xy+vec2(offset)*rc;
+    vec4 z=textureLod(field,p,0.);
+    float weight=old.a>.999 && textureLod(front,p,0.).a<.025 &&
+                 z.b-z.r<.012+.12*(z.g-z.r) &&
+                 all(greaterThan(p,vec2(0.))) && all(lessThan(p,vec2(1.)))?1.:0.;
+    vec3 now;
+    if(coarse!=0){
+        vec2 d=rc*1.2;
+        now=.25*(textureLod(movie,p-d,0.).rgb+textureLod(movie,p+d,0.).rgb+
+                 textureLod(movie,p+vec2(d.x,-d.y),0.).rgb+textureLod(movie,p+vec2(-d.x,d.y),0.).rgb);
+    }else now=textureLod(movie,p,0.).rgb;
+    vec3 diff=abs(old.rgb-now);
+    float error=min(.120,dot(diff,vec3(.25,.50,.25)));
+    scratch[i]=weight*vec2(error,1.);
+    for(int stride=64;stride>0;stride/=2){
+        barrier();
+        if(i<stride)scratch[i]+=scratch[i+stride];
+    }
+    if(i==0)scores[j.x+j.y*(coarse!=0?13:7)]=scratch[0];
+}
+)glsl";
+
+inline constexpr char registration[]=R"glsl(#version 310 es
+precision highp float;
+precision highp int;
+layout(local_size_x=1) in;
+layout(std430,binding=0) buffer Fit {vec4 phase;ivec4 grid;vec2 scores[];};
+layout(location=0) uniform vec4 dims;
+layout(location=1) uniform int passIndex;
+float cost(int j){
+    vec2 c=scores[j];
+    return c.y>=12.?c.x/c.y:1.;
+}
+void main(){
+    ivec2 shift=ivec2(0),motion=ivec2(0);
+    vec2 frac=vec2(0.);
+    bool valid=false;
+    float best=1.;
+    if(passIndex!=0){
+        int side=passIndex==1?13:7;
+        ivec2 at=ivec2(side/2);
+        best=cost((side*side)/2);
+        for(int j=0;j<side*side;j++){
+            float err=cost(j);
+            if(err<best){best=err;at=ivec2(j%side,j/side);}
+        }
+        if(passIndex==1){
+            grid.zw=(at-6)*4;
+            return;
+        }
+        float second=1.;
+        for(int j=0;j<49;j++){
+            ivec2 delta=abs(ivec2(j%7,j/7)-at);
+            if(delta.x+delta.y>=2)second=min(second,cost(j));
+        }
+        motion=grid.zw+at-3;
+        // On a flat stationary wall there may be no distinguishable
+        // runner-up. Only accept the static tie at sub-code-value error.
+        float stationary=all(equal(grid.zw,ivec2(0)))?cost(24):1.;
+        if(stationary<.002 && stationary<=best+.0003){
+            motion=ivec2(0);
+            valid=true;
+        }else valid=best<.033 && second>best*1.12+.0007;
+        if(valid){
+            vec2 pos=phase.xy+vec2(motion)/dims.xy;
+            shift=ivec2(round(pos*dims.zw));
+            frac=pos-vec2(shift)/dims.zw;
+        }
+    }
+    grid=ivec4(shift,motion);
+    phase=vec4(frac,valid?1.:0.,best);
+}
+)glsl";
+
+// Only clear, current observations can reset age to 1. All carried samples
+// age by media time. Never copy the reconstructed pyramid into history.
+inline constexpr char observe[]=R"glsl(#version 310 es
+precision highp float;
+precision highp int;
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=0) uniform highp sampler2D movie;
+layout(binding=1) uniform highp sampler2D previous;
+layout(binding=2) uniform highp sampler2D front;
+layout(binding=3) uniform highp sampler2D field;
+layout(binding=4) uniform highp sampler2D overlay;
+layout(std430,binding=0) readonly buffer Fit {vec4 phase;ivec4 grid;};
+layout(location=0) uniform vec4 activeRect;
+layout(location=1) uniform float elapsed;
+layout(location=2) uniform int hasOverlay;
+layout(rgba8,binding=0) writeonly uniform highp image2D result;
+void main(){
+    ivec2 i=ivec2(gl_GlobalInvocationID.xy),size=imageSize(result);
+    if(any(greaterThanEqual(i,size)))return;
+    vec2 p=(vec2(i)+.5)/vec2(size)+phase.xy;
+    vec4 d=textureLod(field,p,0.);
+    bool inside=all(greaterThanEqual(p,activeRect.xy)) && all(lessThan(p,activeRect.zw));
+    float gap=d.g-d.r;
+    bool background=gap>.055 && abs(d.b-d.r)<.012+.12*gap;
+    bool uncovered=inside && background && textureLod(front,p,0.).a<.005 &&
+                   (hasOverlay==0 || textureLod(overlay,p,0.).r<.01);
+    if(uncovered && d.a>.01){
+        vec2 guard=vec2(.85,0.)/vec2(textureSize(field,0));
+        uncovered=max(textureLod(front,p+guard,0.).a,textureLod(front,p-guard,0.).a)<.01;
+    }
+    vec4 value=vec4(0.);
+    if(uncovered){
+        value=vec4(textureLod(movie,p,0.).rgb,1.);
+    }else if(inside && phase.z>.5){
+        ivec2 q=i-grid.xy;
+        if(all(greaterThanEqual(q,ivec2(0))) && all(lessThan(q,size))){
+            value=texelFetch(previous,q,0);
+            value.a=max(value.a-elapsed,0.);
+            if(value.a<.003)value=vec4(0.);
+        }
+    }
+    imageStore(result,i,value);
+}
+)glsl";
+
+// Pull colours weighted by validity, then push the normalized colour down.
+// Presence and age have separate semantics. Never darken a valid texel as
+// it gets older, and never treat missing black as a colour observation.
+inline constexpr char pull[]=R"glsl(#version 310 es
+precision highp float;
+precision highp int;
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=0) uniform highp sampler2D fine;
+layout(rgba8,binding=0) writeonly uniform highp image2D coarse;
+vec4 fetchValid(ivec2 i){
+    vec4 v=texelFetch(fine,min(i,textureSize(fine,0)-1),0);
+    return vec4(v.rgb,step(.001,v.a));
+}
+void main(){
+    ivec2 q=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(q,imageSize(coarse))))return;
+    ivec2 p=2*q;
+    vec4 v=fetchValid(p)+fetchValid(p+ivec2(1,0))+fetchValid(p+ivec2(0,1))+fetchValid(p+1);
+    imageStore(coarse,q,v/max(v.a,1.));
+}
+)glsl";
+
+inline constexpr char push[]=R"glsl(#version 310 es
+precision highp float;
+precision highp int;
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=0) uniform highp sampler2D fine;
+layout(binding=1) uniform highp sampler2D coarse;
+layout(rgba16f,binding=0) writeonly uniform highp image2D result;
+layout(location=0) uniform int finalLevel;
+void main(){
+    ivec2 i=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(i,imageSize(result))))return;
+    vec4 v=texelFetch(fine,i,0);
+    if(v.a<.001){
+        vec2 p=(vec2(i)+.5)*.5/vec2(textureSize(coarse,0));
+        v=textureLod(coarse,p,0.);
+        // Premultiply by confidence. Interpolating through a void
+        // discounts distant observations at every doubling of scale.
+        if(v.a>0.){
+            float weight=finalLevel!=0?.5:max(.0005,.18*v.a);
+            v=vec4(v.rgb*(weight/v.a),weight);
+        }
+    }else{
+        // Preserve which source pixels were genuinely observed, including
+        // the colour uncertainty on the far side of a soft silhouette.
+        float weight=finalLevel!=0 && v.a<.999?.5:1.;
+        v=vec4(v.rgb*weight,weight);
+    }
+    imageStore(result,i,v);
+}
+)glsl";
+
+inline constexpr char vertex[]=R"glsl(#version 310 es
+out highp vec2 uv;
+void main(){
+    vec2 p=vec2(float((gl_VertexID<<1)&2),float(gl_VertexID&2));
+    gl_Position=vec4(p*2.-1.,0.,1.);
+    uv=vec2(p.x,1.-p.y);
+}
+)glsl";
+
+// One triangle per eye. In homogeneous regions refine a single continuous
+// inverse once. Inside the disocclusion band evaluate two independent
+// depths, then composite pre-multiplied colour. There are no donor searches.
+inline constexpr char eyes[]=R"glsl(#version 310 es
+precision highp float;
+precision highp int;
+in highp vec2 uv;
+layout(location=0) out vec4 color;
+layout(binding=0) uniform highp sampler2D movie;
+layout(binding=1) uniform highp sampler2D field;
+layout(binding=2) uniform highp sampler2D front;
+layout(binding=3) uniform highp sampler2D clean;
+layout(std140,binding=1) uniform Fit {vec4 phase;};
+layout(location=0) uniform vec4 rect;
+layout(location=1) uniform vec4 uProjection;
+layout(location=2) uniform vec2 parallax;
+layout(location=3) uniform vec2 edgeFade;
+layout(location=4) uniform vec2 origin;
+// PILI PROJECTION MATH
+vec2 bound(vec2 p){return clamp(p,rect.xy,rect.xy+rect.zw);}
+void main(){
+    vec2 p=rect.xy+uv*rect.zw;
+    float offset=uProjection.x;
+    vec2 ray=vec2(offset+parallax.x,-parallax.y)*rect.zw;
+    vec4 g=textureLod(field,p,0.);
+    float z=projectComfort(g.b);
+    vec3 rgb;
+    if(g.a<=.01 || g.g-g.r<.04){
+        vec2 q=bound(p+ray*z);
+        z=projectComfort(textureLod(field,q,0.).b);
+        rgb=textureLod(movie,bound(p+ray*z),0.).rgb;
+    }else{
+        // Each layer refines its own inverse at its own source position.
+        // Only the source matte decides ownership, identically for both eyes.
+        vec2 f=bound(p+ray*projectComfort(g.g));
+        vec2 b=bound(p+ray*projectComfort(g.r));
+        vec4 nf=textureLod(field,f,0.);
+        vec4 nb=textureLod(field,b,0.);
+        float span=g.g-g.r;
+        // A second sample may leave the band or hit another material.
+        // Refine only within the original layer, with a continuous guard.
+        vec2 error=abs(vec2(nb.r,nf.g)-g.rg);
+        vec2 trust=1.-smoothstep(vec2(.14*span),vec2(.42*span),error);
+        vec2 pair=mix(g.rg,vec2(nb.r,nf.g),trust);
+        float nearD=projectComfort(pair.g),farD=projectComfort(pair.r);
+        f=bound(p+ray*nearD);
+        b=bound(p+ray*farD);
+        vec4 fore=textureLod(front,f,0.);
+        vec4 df=textureLod(field,f,0.);
+        if(df.a<.3){
+            float a=smoothstep(.30,.60,(df.b-g.r)/span);
+            vec4 plateau=vec4(textureLod(movie,f,0.).rgb*a,a);
+            fore=mix(plateau,fore,smoothstep(.01,.30,df.a));
+        }
+        if(fore.a>.999){
+            rgb=textureLod(movie,f,0.).rgb;
+        }else{
+            vec3 back=textureLod(movie,b,0.).rgb;
+            vec4 db=textureLod(field,b,0.);
+            bool covered=db.b>pair.r+.25*span || textureLod(front,b,0.).a>.001;
+            vec4 wall=textureLod(clean,b-phase.xy,0.);
+            if(wall.a>.001 && (covered || (db.a>.1 && wall.a<.99)))
+                back=wall.rgb/wall.a;
+            rgb=fore.rgb+(1.-fore.a)*back;
+        }
+        z=mix(farD,nearD,fore.a);
+    }
+    float x=p.x+ray.x*z;
+    float outside=abs(x-clamp(x,rect.x,rect.x+rect.z))/max(rect.z,1.e-4);
+    float distanceToEdge=offset<0.?uv.x:1.-uv.x;
+    float margin=max(abs(offset+parallax.x),abs(offset))*max(z,0.);
+    float mask=1.-smoothstep(.0,.008,max(outside,margin-distanceToEdge));
+    float noise=fract(52.9829189*fract(dot(floor(gl_FragCoord.xy-origin),vec2(.06711056,.00583715))))-.5;
+    rgb=clamp(mask*(rgb+noise/255.),0.,1.);
+    vec2 fade=smoothstep(vec2(0.),edgeFade,min(uv,1.-uv));
+    float alpha=fade.x*fade.y;
+    color=vec4(rgb*alpha,alpha);
+}
+)glsl";
+
+} // namespace pilivr::camera

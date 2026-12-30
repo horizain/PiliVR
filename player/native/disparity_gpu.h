@@ -42,7 +42,7 @@ struct DisparityGpu {
     struct ProgLoc {
         GLint uW=-1, uH=-1, uGuide=-1, uExtra1=-1, uExtra2=-1, uExtra3=-1, uExtra4=-1;
     };
-    GLuint pTemporal=0,pSurfaceHistory=0;
+    GLuint pTemporal=0,pSurfaceHistory=0,pCameraHistory=0;
     GLuint bSurfaceHistory[2]{};
     int surfaceSlot=0;
     bool surfaceValid=false;
@@ -1185,6 +1185,8 @@ void main(){
 )glsl","depthPropagate");
 
         pSurfaceHistory=compileCompute(pilivr::kSurfaceHistory,"surfaceHistory");
+        pCameraHistory=compileCompute(pilivr::kSurfaceHistory,"cameraHistory",
+                                     "#version 310 es\n#define CAMERA_MATERIAL_ONLY 1\n");
 
         // 9c. Adaptive bilateral narrow-foreground protection (single-pass shared-tile 1D)
         pNarrowProtect=compileCompute(R"glsl(#version 310 es
@@ -1719,7 +1721,7 @@ void main(){
              bool outRgba16f=false, DisparityPreset preset=DisparityPreset::standard(),
              GLuint overlayMaskTex=0,
              GLuint anchorFwd=0, GLuint anchorRev=0,
-             GLuint outPointBorderTex=0){
+             GLuint outPointBorderTex=0,bool cameraOnly=false){
         if(!init()||!rawDepth||!outDepthTex||w<=0||h<=0||!std::isfinite(shift)||shift<=0.f) return false;
         if(outRgba16f&&!hasImgStore) return false;
         if(!std::isfinite(aspect)||aspect<=0.f) aspect=float(w)/float(std::max(1,h));
@@ -1889,6 +1891,42 @@ void main(){
             glBindImageTexture(0,0,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA16F);
         }
 
+        // Both paths track exactly the same unbounded material from bBoxTmp.
+        // A camera-only frame does not need the six serial scanline passes
+        // or the separate scalar width limiter. Preserve the full fallback.
+        auto trackSurface=[&](bool direct){
+            const bool track=temporal && temporal->enabled;
+            const bool reuse=track && surfaceValid && !temporal->reset && !temporal->sceneCut;
+            const bool flow=reuse && forward && reverse;
+            glUseProgram(direct?pCameraHistory:pSurfaceHistory);
+            glUniform2i(0,w,h);
+            glUniform1i(1,reuse);
+            glUniform1i(2,flow);
+            glActiveTexture(GL_TEXTURE1);glBindTexture(GL_TEXTURE_2D,flow?forward:guideTex);
+            glActiveTexture(GL_TEXTURE2);glBindTexture(GL_TEXTURE_2D,flow?reverse:guideTex);
+            glActiveTexture(GL_TEXTURE0);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bBoxTmp);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bBoxTmp);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER,2,bSurfaceHistory[surfaceSlot]);
+            surfaceSlot^=1;
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER,3,bSurfaceHistory[surfaceSlot]);
+            if(direct){
+                glBindImageTexture(0,outDepthTex,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA16F);
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER,4,bOut);
+            }
+            glDispatchCompute(gw,GLuint(h),1);
+            glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT|(direct?GL_TEXTURE_FETCH_BARRIER_BIT:0));
+            if(direct){
+                glBindImageTexture(0,0,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA16F);
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER,4,0);
+            }
+            surfaceValid=track;
+        };
+        if(cameraOnly && projected && pCameraHistory){
+            trackSurface(true);
+            return true;
+        }
+
         int rads[4];
         Disparity::narrowProtectRadii(dx,w,rads);
 
@@ -1932,27 +1970,8 @@ void main(){
         glDispatchCompute(gw,1,1);
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
-        // Track material before scalar reconstruction and width limiting.
-        if(projected){
-            const bool track=temporal && temporal->enabled;
-            const bool reuse=track && surfaceValid && !temporal->reset && !temporal->sceneCut;
-            const bool flow=reuse && forward && reverse;
-            glUseProgram(pSurfaceHistory);
-            glUniform2i(0,w,h);
-            glUniform1i(1,reuse);
-            glUniform1i(2,flow);
-            glActiveTexture(GL_TEXTURE1);glBindTexture(GL_TEXTURE_2D,flow?forward:guideTex);
-            glActiveTexture(GL_TEXTURE2);glBindTexture(GL_TEXTURE_2D,flow?reverse:guideTex);
-            glActiveTexture(GL_TEXTURE0);
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bBoxTmp);
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bBoxTmp);
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER,2,bSurfaceHistory[surfaceSlot]);
-            surfaceSlot^=1;
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER,3,bSurfaceHistory[surfaceSlot]);
-            glDispatchCompute(gw,GLuint(h),1);
-            glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
-            surfaceValid=track;
-        }else surfaceValid=false;
+        if(projected)trackSurface(false);
+        else surfaceValid=false;
 
         // 9c. Adaptive bilateral narrow-foreground lift target -> bV (bBoxTmp stays untouched)
         bindProg(pNarrowProtect,lNarrowProtect);
@@ -2128,7 +2147,7 @@ void main(){
     }
 
     ~DisparityGpu(){
-        GLuint progs[]={pAlignDepth,pTemporal,pSurfaceHistory,pDespike,pGuidedInitH4,pGuidedV4AB,pBoxR2AB,
+        GLuint progs[]={pAlignDepth,pTemporal,pSurfaceHistory,pCameraHistory,pDespike,pGuidedInitH4,pGuidedV4AB,pBoxR2AB,
                         pChromaDistBlend,pChromaBilat,pBox7Relief,pCameraDepth,pSeed,pReconstruct,pShape,pLipH,pLipV,
                         pNarrowProtect,pLipProtH,pLipProtV,pLipProtVImg,
                         pDepthPropagate,pLipVImg};

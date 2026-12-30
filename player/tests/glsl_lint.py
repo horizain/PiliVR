@@ -171,6 +171,8 @@ def collect_variants():
             def define(name, source=src):
                 version, body = source.split("\n", 1)
                 return f"{version}\n#define {name} 1\n{body}"
+            if "#ifdef CAMERA_MATERIAL_ONLY" in src:
+                variants.append(("_camera_material", define("CAMERA_MATERIAL_ONLY")))
             if "#ifdef DA2_FLOW" in src:
                 variants.append(("_flow", define("DA2_FLOW")))
             if "PILI_GUIDED_EYES" in src:

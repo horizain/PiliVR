@@ -1,0 +1,205 @@
+#pragma once
+#include "../native/camera_layers.h"
+
+// Uses the production camera passes and the same pixel order as wavePixel.
+namespace cameraTest {
+using pilivr::CameraLayers;
+inline std::vector<uint8_t> draw(CameraLayers& renderer,GLuint rgb,int width,int height,
+                                 float shift,float conv,float headY=0.f){
+    Target target(width*2,height);
+    glDisable(GL_BLEND);
+    renderer.draw(rgb,width,height,width,height,{0,0,1,1},shift,conv,0.f,headY);
+    std::vector<uint8_t> rows(width*height*8);
+    glReadPixels(0,0,width*2,height,GL_RGBA,GL_UNSIGNED_BYTE,rows.data());
+    checkGl("camera eye readback");
+    const int stride=8*width;
+    for(int y=0;y<height/2;++y){
+        std::swap_ranges(rows.begin()+y*stride,rows.begin()+(y+1)*stride,
+                         rows.begin()+(height-1-y)*stride);
+    }
+    return rows;
+}
+
+inline void registeredMotion(){
+    // A coloured card covers a thin black stripe on a light, textured wall.
+    // Motion changes the sampling phase. Use both directions, a 2D pan, an
+    // ordinary frame drop, a cut and stale GL object identities.
+    constexpr int W=1024,H=192,w=256,h=48;
+    struct Shot {int dx;float shift,conv,zf,zb;};
+    // No foreground/background classification by an absolute scene depth.
+    // Include a low-contrast static background and fast non-grid pans.
+    for(auto shot:std::array<Shot,5>{{
+        {-1,.0390625f,.125f,.875f,.5f},{0,.0390625f,.125f,.875f,.5f},
+        {1,.0390625f,.125f,.875f,.5f},{17,.0625f,.0625f,.640625f,.5f},
+        {-21,.046875f,.265625f,.953125f,.703125f}
+    }}){
+        const int vx=shot.dx;
+        const float shift=shot.shift,conv=shot.conv,zf=shot.zf,zb=shot.zb;
+        const int frontShift=std::lround(W*shift*(zf-.5f-conv));
+        const int wallShift=std::lround(W*shift*(.5f+conv-zb));
+        CameraLayers layers;
+        auto hash=[](int x,int y){
+            unsigned n=unsigned((x+1024)/4)*314159u+unsigned((y+256)/3)*271828u;
+            return 124+int(((n^(n>>3))*7919u>>20)%125);
+        };
+        std::vector<uint8_t> src(W*H*4);
+        const double slope=-.25;
+        int64_t pts=0;
+        for(int f=0;f<=15;++f){
+            const int dx=f*vx,dy=vx?f:0,line=W/2+dx;
+            const bool cut=f==15;
+            const int edge=line+(f<6?-22:2);
+            auto end=[&](double y){return edge+slope*(y-H/2);};
+            auto depth=layeredDepth(w,h,[&](int x,int y){
+                const auto b=end((y+.5)*H/h-.5);
+                double column=(x+.5)*W/w;
+                return column>b-115. && column<b?zf:zb;
+            });
+            for(int y=0;y<H;++y)for(int x=0;x<W;++x){
+                int bg=std::abs(x-line)<55?(x>=line-5 && x<line && !cut?26:191):(vx?hash(x-dx,y-dy):191);
+                double a=std::clamp(end(y)-x,0.,1.)-std::clamp(end(y)-115.-x,0.,1.);
+                for(int c=0;c<3;c++){
+                    int channel=c==2?212:40;
+                    src[4*(y*W+x)+c]=uint8_t(std::lround(a*channel+(1.-a)*bg));
+                }
+                src[4*(y*W+x)+3]=255;
+            }
+            auto rgb=createTexture2D(W,H,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,src.data());
+            const auto key=uint64_t(f+1000);
+            // A stationary camera still expires unobserved material.
+            bool ageStep=vx==0 && f>=12;
+            pts+=ageStep?380000000:(f==6?66666666:33333333);
+            require(layers.prepare({rgb,depth,W,H,w,h,pts,key,cut}),"camera prepare");
+            require(layers.matches(rgb,depth,key) && !layers.matches(rgb,depth,key+1),
+                    "camera output reused after a depth write");
+            checkGl("camera prepare");
+            if(f>=6){
+                auto out=draw(layers,rgb,W,H,shift,conv);
+                // Camera-space wall stripe remains fixed relative to its background.
+                const auto at=[&](int x,int y){return wavePixel(out,W,1,x,y);};
+                const int y=H/2;
+                int minimum=255;
+                for(int x=line+wallShift-4;x<line+wallShift;++x)minimum=std::min(minimum,at(x,y)[1]);
+                require((cut || (ageStep && f>=14))?minimum>=178:minimum<75,
+                        "camera stripe lost or ghosted at vx="+std::to_string(vx)+
+                        " frame="+std::to_string(f)+" min="+std::to_string(minimum));
+                for(int eye:{0,1}){
+                    auto chroma=[&](int x,int row){
+                        auto p=wavePixel(out,W,eye,x,row);
+                        return p[2]-p[0];
+                    };
+                    for(int j=y-7;j<=y+7;++j){
+                        double body=end(j)+(eye?-frontShift:frontShift);
+                        int x=int(body);
+                        require(chroma(x-2,j)>160 && chroma(x+2,j)<10,"camera projection or vertical flip");
+                    }
+                }
+                const auto wall=at(52,70);
+                require(std::abs(wall[1]-(vx?hash(52-wallShift-dx,70-dy):191))<=2,"visible wall blurred or misregistered");
+            }
+            glDeleteTextures(1,&depth);glDeleteTextures(1,&rgb);
+        }
+        layers.reset();
+        checkGl("camera reset");
+    }
+    std::printf("PASS camera layers, static wall, 2D pans to 21 px, relative depth, dropped input, observed stripe, cut and original RGB\n");
+}
+
+inline void horizontalContour(){
+    constexpr int W=768,H=384,w=192,h=96;
+    constexpr float shift=.0625f,conv=.125f;
+    std::vector<uint8_t> src(W*H*4,255);
+    for(int y=0;y<H;++y)for(int x=0;x<W;++x){
+        auto* c=src.data()+4*(y*W+x);
+        c[0]=c[1]=uint8_t(y<H/2?188:25);
+        c[2]=uint8_t(y<H/2?188:225);
+    }
+    const auto rgb=createTexture2D(W,H,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,src.data());
+    const auto depth=layeredDepth(w,h,[](int,int y){return y<h/2?.5f:.875f;});
+    CameraLayers layers;
+    require(layers.prepare({rgb,depth,W,H,w,h,10000000LL,42,true}),"horizontal contour prepare");
+    for(float hp:{-.015625f,.015625f}){
+        auto out=draw(layers,rgb,W,H,shift,conv,hp);
+        for(int eye:{0,1})for(int x:{W/4,W/2,3*W/4}){
+            int transitions=0;
+            for(int y=H/2-18;y<H/2+18;++y){
+                auto c=wavePixel(out,W,eye,x,y);
+                auto next=wavePixel(out,W,eye,x,y+1);
+                if(c[2]-c[1]<100 && next[2]-next[1]>=100)++transitions;
+                float alpha=std::clamp(1.f+y-(H*.5f+hp*.25f*H),0.f,1.f);
+                require(std::abs(c[1]-(188.f-163.f*alpha))<=3.f,"horizontal foreground split or wrong vertical pose");
+            }
+            require(transitions==1,"horizontal duplicate");
+        }
+    }
+    glDeleteTextures(1,&depth);glDeleteTextures(1,&rgb);
+    std::puts("PASS camera layers, horizontal contour and both directions of vertical parallax");
+}
+
+inline void unit(){
+    registeredMotion();
+    horizontalContour();
+}
+
+inline void captured(const std::string& video){
+    using namespace r55;
+    const char* dir=std::getenv("PILIVR_XRAY_DIR");
+    require(dir && *dir,"--camera-accept requires the original 518 recording");
+    const std::string prefix=std::string(dir)+"/xray_real_";
+    std::vector<float> smooth(w*h);
+    std::vector<uint8_t> src(sw*sh*4);
+    XrayFrame::read(prefix+"smooth.bin",smooth.data(),smooth.size()*sizeof(float));
+    XrayFrame::read(prefix+"src.rgba",src.data(),src.size());
+    DisparityGpu gpu;
+    require(gpu.init() && gpu.pCameraHistory,"R55 camera material compute");
+    const auto rgb=createTexture2D(sw,sh,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,src.data());
+    const auto nearest=silhouetteRgb(w,h,[&](int x,int y){
+        int i=4*(int((y+.5f)*sh/h)*sw+int((x+.5f)*sw/w));
+        return std::array<uint8_t,4>{src[i],src[i+1],src[i+2],src[i+3]};
+    });
+    Target sharp(sw,sh);
+    cameraBlit(rgb,video,"kSharpenSrc",sw,sh);
+    Target reduced(w,h);
+    cameraBlit(rgb,video,"reduce2d",w,h);
+    auto map=cameraMap(w,h);
+    auto points=cameraMap(DisparityGpu::pointBorderWidth,h);
+    CameraLayers layers;
+    for(GLuint guide:{nearest,reduced.tex})for(float shift:r55Shifts){
+        auto material=[&](bool direct){
+            gpu.resetTemporal();
+            require(gpu.run(smooth.data(),guide,map,w,h,shift,16.f/9,nullptr,0,0,true,
+                            DisparityPreset::standard(),0,0,0,direct?0:points,direct),
+                    "R55 camera surface run");
+            return readSurface(map,w,h);
+        };
+        const auto reference=material(false),current=material(true);
+        for(int i=0;i<w*h;++i)
+            require(reference[i][2]==current[i][2],"R55 camera-only physical material changed");
+        std::printf("Camera R55 %s %.5f physical matches %d/%d\n",
+                    guide==nearest?"nearest":"reduced",shift,w*h,w*h);
+        require(layers.prepare({rgb,map,sw,sh,w,h,0,1,true}),"R55 camera prepare");
+        const auto save=[&](const std::vector<uint8_t>& eyes,const char* mode){
+            if(const char* path=std::getenv("PILIVR_XRAY_DUMP_PREFIX")){
+                std::string file=std::string(path)+"_camera_"+(guide==nearest?"nearest_":"reduced_")+
+                    (shift==r55Shifts[0]?"std_":"enh_")+mode+".rgba";
+                std::ofstream out(file,std::ios::binary);
+                out.write(reinterpret_cast<const char*>(eyes.data()),eyes.size());
+                require(out.good(),"failed to save "+file);
+            }
+        };
+        if(guide==nearest){
+            const auto cold=draw(layers,rgb,sw,sh,shift,conv);
+            save(cold,"cold");
+            checkColdReveal(cold,shift);
+        }
+        const auto eyes=draw(layers,sharp.tex,W,H,shift,conv);
+        save(eyes,"sharp");
+        checkTemple(eyes);
+        checkSpans(eyes,shift);
+    }
+    const GLuint textures[]={rgb,nearest,map,points};
+    glDeleteTextures(4,textures);
+    checkGl("R55 camera");
+    std::puts("PASS camera R55 recorded foreground and background controls");
+}
+} // namespace cameraTest

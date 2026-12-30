@@ -15,6 +15,10 @@ layout(binding=2) uniform highp sampler2D reverseMap;
 layout(location=0) uniform ivec2 dims;
 layout(location=1) uniform int useHistory;
 layout(location=2) uniform int useFlow;
+#ifdef CAMERA_MATERIAL_ONLY
+layout(rgba16f,binding=0) writeonly uniform highp image2D material;
+layout(std430,binding=4) writeonly buffer Diagnostic { float physical[]; };
+#endif
 // Cover the largest useful parallax footprint on a 518-wide map.
 const int support=7;
 // Inward candidates need their own support on both sides of the tile.
@@ -229,6 +233,13 @@ void main(){
     // (always 1..6), so the packed float is finite and normal.
     float info=uintBitsToFloat(packHalf2x16(vec2(coverage,age)));
     surface[i]=vec4(z,observation,uintBitsToFloat(packUnorm4x8(vec4(c,.25))),info);
+#ifdef CAMERA_MATERIAL_ONLY
+    // RGB carries the same stabilized physical coordinate. Only B is
+    // consumed by the dual-layer renderer. No scalar inverse is requested.
+    float cameraZ=clamp(z,0.,1.);
+    imageStore(material,p,vec4(vec3(cameraZ),2.));
+    physical[i]=cameraZ;
+#endif
 }
 )glsl";
 } // namespace pilivr

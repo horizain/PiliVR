@@ -14,7 +14,8 @@ inline int wall(int x,int y){
     return 120+int((seed>>15)%99);
 }
 
-inline void shot(GLuint program,int w,int eye,float shift,int pan,Kind kind,Totals& totals){
+inline void shot(GLuint program,int w,int eye,float shift,int pan,Kind kind,Totals& totals,
+                 pilivr::CameraLayers* layers=nullptr){
     const bool hidden=kind==Kind::Hidden;
     const int h=w==518?48:42,first=hidden?-6:-66;
     const double slope=kind==Kind::Sloped?.31:0.;
@@ -45,18 +46,26 @@ inline void shot(GLuint program,int w,int eye,float shift,int pan,Kind kind,Tota
             return u>=limit-240 && u<limit?front:back;
         });
         auto rgb=createTexture2D(W,H,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,src.data());
-        auto view=projector.resolve(depth,shift,convergence,0,0,0,1.f,rgb);
-        require(view!=0,"R57 projection failed");
-        pilivr::ProjectedBgInputs in{rgb,depth,0,0,W,H,w,h,(i-first)*33333333LL};
-        require(cache.update(in),"R57 background cache failed");
+        GLuint view=0;
+        const int64_t pts=(i-first)*33333333LL;
+        if(layers){
+            require(layers->prepare({rgb,depth,W,H,w,h,pts,uint64_t(i-first+1),i==first}),
+                    "R57 camera prepare failed");
+        }else{
+            view=projector.resolve(depth,shift,convergence,0,0,0,1.f,rgb);
+            require(view!=0,"R57 projection failed");
+            pilivr::ProjectedBgInputs in{rgb,depth,0,0,W,H,w,h,pts};
+            require(cache.update(in),"R57 background cache failed");
+        }
         if(i>=(hidden?0:-18)){
             const double line=center+dx+W*shift*(.5+convergence-back);
             const double body=edge-W*shift*(front-.5-convergence);
             require(line-body>5,"R57 invalid visibility setup");
             glEnable(GL_SCISSOR_TEST);
             glScissor(eye*W+center-120,H/2-4,240,8);
-            auto img=drawWaveProjection(program,W,H,rgb,view,shift,convergence,projector,
-                                         cache.colorTex(),cache.geomTex());
+            auto img=layers?cameraTest::draw(*layers,rgb,W,H,shift,convergence)
+                           :drawWaveProjection(program,W,H,rgb,view,shift,convergence,projector,
+                                               cache.colorTex(),cache.geomTex());
             glDisable(GL_SCISSOR_TEST);
             auto pixel=[&](int x){return wavePixel(img,W,eye,mirror(x),H/2);};
             int masks=0,lines=0;
@@ -74,6 +83,9 @@ inline void shot(GLuint program,int w,int eye,float shift,int pan,Kind kind,Tota
                 }
             }
             ++totals.rows;
+            if(masks!=1 || std::abs(mask-body)>.5)
+                std::fprintf(stderr,"R57 w=%d eye=%d pan=%d shift=%.5f frame=%d kind=%d masks=%d expected=%.5f measured=%.5f\n",
+                             w,eye,pan,shift,i,int(kind),masks,body,mask);
             require(masks==1 && std::abs(mask-body)<=.5,"R57 foreground lost or duplicated");
             totals.worstBody=std::max(totals.worstBody,std::abs(mask-body));
             if(!hidden && (lines!=1 || std::abs(crossing-line)>2))++totals.bad;
@@ -102,5 +114,25 @@ inline void run(const std::string& fs,bool acceptance){
     glDeleteProgram(program);
     std::printf("R57 release gate %s (%d/864)\n",bad?"FAIL":"PASS",bad);
     if(acceptance)require(bad==0,"R57 observed wall still moves with the foreground");
+}
+// Same cameras, histories, mirror convention, optics, pixels and foreground
+// assertions as v18. Track the two geometries separately so a regression in
+// one cannot be hidden by an improvement in the other.
+inline void cameraAcceptance(){
+    pilivr::CameraLayers layers;
+    int total=0;
+    for(auto kind:{Kind::Vertical,Kind::Sloped,Kind::Hidden}){
+        Totals t;
+        for(int w:{518,448})for(int pan:{0,1})for(int eye:{1,0})for(float shift:r55Shifts)
+            shot(0,w,eye,shift,pan,kind,t,&layers);
+        const char* name=kind==Kind::Vertical?"vertical":kind==Kind::Sloped?"sloped":"unobserved";
+        std::printf("Camera R57 %s rows=%d bad=%d maxForegroundPx=%.5f\n",name,t.rows,t.bad,t.worstBody);
+        if(kind==Kind::Hidden)require(t.rows==144,"R57 missing unobserved controls");
+        else{
+            require(t.rows==432 && t.bad<=85,"R57 camera wall miss rate exceeds half of v18");
+            total+=t.bad;
+        }
+    }
+    std::printf("PASS camera R57 %d/864 observed wall errors, 144 hidden foreground controls\n",total);
 }
 } // namespace revealCases
