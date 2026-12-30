@@ -190,7 +190,7 @@ class AndroidPortal(private val app:MainActivity): PortalHost {
             danmakuSpeed = ui.shelf.danmakuSpeed,
             systemIpdTenths = app.systemTenths, convBias = app.convBiasSteps,
             curvedScreen = app.curvedScreen, headParallax = app.headParallax, decoupledDepth = app.decoupledDepth,
-            passthroughMode = ui.shelf.passthroughMode, ldiMode = app.ldiMode,
+            passthroughMode = ui.shelf.passthroughMode,
             contentPreset = app.contentPreset, hudMask = app.hudMaskEnabled, ecoMotion = app.ecoMotion,
             playbackHz = d.playbackHz)
     }

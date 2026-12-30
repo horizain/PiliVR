@@ -354,7 +354,7 @@ final class Hud {
             a.browser!=null?a.browser.danmakuArea():0.50f,
             a.video!=null&&a.video.isLive,
             a.browser!=null&&a.browser.passthroughMode(),
-            a.ldiMode, a.contentPreset, a.hudMaskEnabled,
+            a.contentPreset, a.hudMaskEnabled,
             v!=null&&v.localDecoderAvailable(),v!=null&&v.softwareDecoder(),a.ecoMotion,a.display.playbackHz,
             a.browser.nightMode());
     }

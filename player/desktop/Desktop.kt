@@ -54,7 +54,6 @@ open class DeskHost(api: Catalogue, val memory:Memory=Memory()): PortalHost {
             Action.CURVED_SCREEN -> option=option.copy(curvedScreen=value!=0)
             Action.HEAD_PARALLAX -> option=option.copy(headParallax=value!=0)
             Action.DECOUPLED_DEPTH -> option=option.copy(decoupledDepth=value!=0)
-            Action.LDI_MODE -> option=option.copy(ldiMode=if(value!=0) 1 else 0)
             Action.CONTENT_PRESET -> option=option.copy(contentPreset=if(value!=0) 1 else 0)
             Action.HUD_MASK -> option=option.copy(hudMask=value!=0)
             Action.EDGE_MODE -> option=option.copy(edgeMode=EdgeMode.fromCode(value))
@@ -175,7 +174,7 @@ private class Preview:DeskHost(Bili()) {
             Action.TOGGLE_DOCK,Action.TOGGLE_SETTINGS,Action.RESCAN_FOLDERS,Action.REMOVE_FOLDER,
             Action.FOCUS_MODE,Action.PLAYBACK_RATE,Action.AUTO_NEXT,Action.DANMAKU_CONFIG,
             Action.IPD_PRESET,Action.CONV_BIAS,Action.IPD_SYSTEM,
-            Action.CURVED_SCREEN,Action.HEAD_PARALLAX,Action.DECOUPLED_DEPTH,Action.LDI_MODE,
+            Action.CURVED_SCREEN,Action.HEAD_PARALLAX,Action.DECOUPLED_DEPTH,
             Action.CONTENT_PRESET,Action.HUD_MASK -> {}
             else -> ui.hint("请在 PICO 上使用这项功能")
         }

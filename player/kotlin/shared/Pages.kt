@@ -997,7 +997,6 @@ class Pages(private val ui: Portal, private val c: Surface2D) {
         glass(Box(784, 208, 712, 248), 28)
         line("实时 3D 引擎", 808, 248, 26, 172, ink, true)
         line("Depth Anything V2", 986, 248, 21, 270, accent, true)
-        button("ldiMode", Box(1268, 218, 204, 48), "双层轮廓 LDI", on = o.ldiMode != 0, size = 19) { ui.host.act(Action.LDI_MODE, if (o.ldiMode != 0) 0 else 1) }
         line("估深分辨率", 808, 286, 22, 240, sub, true)
         val dw = (664 - (Cinema.depths.size - 1) * 12) / Cinema.depths.size
         Cinema.depths.forEachIndexed { i, n ->

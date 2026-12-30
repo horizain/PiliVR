@@ -94,7 +94,6 @@ public final class MainActivity extends Activity {
     boolean interpolationEnabled,interpolationAvailable,ecoMotion;
     boolean temporaryEye;
     boolean curvedScreen=false, headParallax=true, decoupledDepth=true;
-    int ldiMode=0; // 0=OFF (default gray-release), 1=Source-Space Local Two-Layer LDI
     int contentPreset=0;
     boolean hudMaskEnabled=false;
     boolean quickSettings;
@@ -150,9 +149,6 @@ public final class MainActivity extends Activity {
         curvedScreen=library.prefs.getBoolean("curvedScreen",false);
         headParallax=library.prefs.getBoolean("headParallax",true);
         decoupledDepth=library.prefs.getBoolean("decoupledDepth",true);
-        ldiMode=Math.max(0,Math.min(1,library.prefs.getInt("ldiMode",0)));
-        if(getIntent().hasExtra("ldiMode"))
-            ldiMode=Math.max(0,Math.min(1,getIntent().getIntExtra("ldiMode",ldiMode)));
         contentPreset=Math.max(0,Math.min(1,library.prefs.getInt("contentPreset",0)));
         hudMaskEnabled=library.prefs.getBoolean("hudMask",false);
         if(getIntent().hasExtra("contentPreset"))
@@ -194,7 +190,6 @@ public final class MainActivity extends Activity {
         if(Flags.TEST&&muted){
             if(!getIntent().hasExtra("testWidth"))mode=Flags.STAGE_A?518:384;
             strength=savedStrength=Math.min(3,Math.max(1,getIntent().getIntExtra("testStrength",2)));virtualTenths=0;
-            ldiMode=Math.max(0,Math.min(1,getIntent().getIntExtra("ldiMode",0)));
             contentPreset=Math.max(0,Math.min(1,getIntent().getIntExtra("contentPreset",0)));
             hudMaskEnabled=getIntent().getBooleanExtra("hudMask",false);
         }
@@ -506,7 +501,7 @@ public final class MainActivity extends Activity {
     void onVideoPosition(long ms){danmakuOverlay.onPosition(ms);}
     void onVideoSeek(long ms){danmakuOverlay.onSeek(ms);}
     private int extraVideoDelayMs(){
-        if(!booted||dead||video.isLive||!video.isActive3d()||(!interpolationEnabled&&ldiMode==0))return 0;
+        if(!booted||dead||!interpolationEnabled||video.isLive||!video.isActive3d())return 0;
         return Math.max(0,Math.min(150,lookaheadDelayMs()));
     }
     private void syncAudioSync(){
@@ -669,14 +664,6 @@ public final class MainActivity extends Activity {
                     chooseInterpolation(action-Cinema.INTERPOLATE);
                     repaint();return;
                 }
-                if(action==Cinema.LDI_MODE||action==Cinema.LDI_MODE+1){
-                    ldiMode=(action==Cinema.LDI_MODE+1)?1:(ldiMode==0?1:0);
-                    if(!muted)library.prefs.edit().putInt("ldiMode",ldiMode).apply();
-                    applyLdiMode();
-                    syncAudioSync();
-                    message(ldiMode!=0?"双层轮廓 LDI：开（灰度）":"双层轮廓 LDI：关");
-                    repaint();return;
-                }
                 if(action==Cinema.CONTENT_PRESET){
                     contentPreset=contentPreset==0?1:0;
                     if(!muted)library.prefs.edit().putInt("contentPreset",contentPreset).apply();
@@ -768,14 +755,6 @@ public final class MainActivity extends Activity {
                 }
                 if(action>=Cinema.INTERPOLATE&&action<Cinema.INTERPOLATE+3){
                     chooseInterpolation(action-Cinema.INTERPOLATE);
-                    reveal(5500);return;
-                }
-                if(action==Cinema.LDI_MODE || action==Cinema.LDI_MODE+1){
-                    ldiMode=(action==Cinema.LDI_MODE+1)?1:(ldiMode==0?1:0);
-                    if(!muted)library.prefs.edit().putInt("ldiMode",ldiMode).apply();
-                    applyLdiMode();
-                    syncAudioSync();
-                    message(ldiMode!=0?"双层轮廓 LDI：开（灰度）":"双层轮廓 LDI：关");
                     reveal(5500);return;
                 }
                 if(action==Cinema.CONTENT_PRESET){
@@ -929,7 +908,7 @@ public final class MainActivity extends Activity {
         applyImmersiveConfig();
     }
     void applyImmersiveConfig(){ if(booted&&!dead) immersiveConfig(curvedScreen,headParallax,decoupledDepth); }
-    void applyLdiMode(){ if(booted&&!dead) ldiMode(ldiMode); }
+    private void applyLdiMode(){ if(booted&&!dead) ldiMode(0); }
     void applyContentPreset(){ if(booted&&!dead) contentPreset(contentPreset); }
     void applyHudMask(){ if(booted&&!dead) hudMask(hudMaskEnabled); }
     synchronized void updateSurfaceSize(int w,int h){
@@ -1469,13 +1448,6 @@ public final class MainActivity extends Activity {
                 library.prefs.edit().putBoolean("decoupledDepth",decoupledDepth).apply();
                 applyImmersiveConfig();
                 message(decoupledDepth?"异步估深，高帧视频隔帧提交":"异步估深，逐帧提交");
-                repaint();return;
-            case LDI_MODE:
-                ldiMode=value!=0?1:0;
-                if(!muted)library.prefs.edit().putInt("ldiMode",ldiMode).apply();
-                applyLdiMode();
-                syncAudioSync();
-                message(ldiMode!=0?"双层轮廓 LDI：开（灰度）":"双层轮廓 LDI：关");
                 repaint();return;
             case CONTENT_PRESET:
                 contentPreset=value!=0?1:0;
