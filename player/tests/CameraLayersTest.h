@@ -136,9 +136,86 @@ inline void horizontalContour(){
     std::puts("PASS camera layers, horizontal contour and both directions of vertical parallax");
 }
 
+// In a cold, disoccluded strip the first visible material is the wall.
+// A second, opposite-contrast stripe is close enough to pollute an
+// isotropic pyramid. Keep it sharp in view, not in the occlusion. Include
+// true zero (valid black), both directions and partial compute groups.
+inline void coldContact(){
+    constexpr int W=1032,H=132,w=W/4,h=H/4,edge=520;
+    constexpr float shift=32.f/W,conv=.125f;
+    CameraLayers layers;
+    for(int eye:{0,1})for(int wall:{0,255}){
+        auto mirror=[&](int x,int width){return eye?x:width-1-x;};
+        std::vector<uint8_t> image(W*H*4,255);
+        for(int y=0;y<H;++y)for(int x=0;x<W;++x){
+            auto* c=image.data()+4*(y*W+mirror(x,W));
+            if(x<edge){
+                c[0]=180;c[1]=60;c[2]=30;
+            }else{
+                c[0]=c[1]=c[2]=uint8_t(x>=edge+9 && x<edge+17?255-wall:wall);
+            }
+        }
+        auto depth=layeredDepth(w,h,[&](int x,int){
+            return 4*mirror(x,w)<edge?.875f:.5f;
+        });
+        auto rgb=createTexture2D(W,H,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,image.data());
+        require(layers.prepare({rgb,depth,W,H,w,h,0,1,true}),"cold contact prepare");
+        auto out=draw(layers,rgb,W,H,shift,conv);
+        for(int y:{1,H/2,H-2}){
+            for(int x=edge-6;x<edge+22;++x){
+                auto c=wavePixel(out,W,eye,mirror(x,W),y);
+                // Far projection moves exactly four pixels in this view.
+                int expected=x>=edge+13 && x<edge+21?255-wall:wall;
+                for(int k=0;k<3;++k)require(std::abs(c[k]-expected)<=2,
+                    "cold wall or stripe changed, eye "+std::to_string(eye)+
+                    " wall "+std::to_string(wall)+" x "+std::to_string(x)+
+                    " y "+std::to_string(y)+" got "+std::to_string(c[k]));
+            }
+        }
+        glDeleteTextures(1,&depth);glDeleteTextures(1,&rgb);
+    }
+    checkGl("cold contact");
+    std::puts("PASS camera cold wall, mirrored true black and white, nearby stripe, partial groups");
+}
+
+inline void singleSurface(){
+    // No observed background exists on a constant plane. A smooth depth
+    // ramp through convergence should retain the same crossing, even with
+    // subpixel variation in the slope from row to row.
+    constexpr int W=928,H=124,w=W/4,h=H/4;
+    std::vector<uint8_t> image(W*H*4,255);
+    for(int y=0;y<H;++y)for(int x=0;x<W;++x){
+        auto* c=image.data()+4*(y*W+x);
+        c[0]=c[1]=c[2]=x<W/2?215:20;
+    }
+    auto rgb=createTexture2D(W,H,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,image.data());
+    CameraLayers layers;
+    for(bool ramp:{false,true}){
+        auto depth=layeredDepth(w,h,[&](int x,int y){
+            float slope=ramp?.046875f+.002f*std::sin(.7f*y):0.f;
+            return .625f+std::clamp(x+.5f-w*.5f,-4.f,4.f)*slope;
+        });
+        require(layers.prepare({rgb,depth,W,H,w,h,0,1,true}),"single surface prepare");
+        auto out=draw(layers,rgb,W,H,32.f/W,.125f);
+        for(int eye:{0,1})for(int y=1;y<H-1;++y){
+            for(int x=W/2-20;x<W/2+20;++x){
+                auto c=wavePixel(out,W,eye,x,y);
+                require((c[1]>=118)==(x<W/2),"single surface split or shifted");
+                if(!ramp)require(std::abs(c[1]-(x<W/2?215:20))<=1,"empty history polluted plane");
+            }
+        }
+        glDeleteTextures(1,&depth);
+    }
+    glDeleteTextures(1,&rgb);
+    checkGl("single surface");
+    std::puts("PASS camera no background evidence and textured ramp through convergence");
+}
+
 inline void unit(){
     registeredMotion();
     horizontalContour();
+    coldContact();
+    singleSurface();
 }
 
 inline void captured(const std::string& video){

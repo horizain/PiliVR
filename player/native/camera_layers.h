@@ -19,9 +19,9 @@ struct CameraInput {
 };
 
 class CameraLayers {
-    // 960 -> 480 -> ... -> 30. Keep the true observations apart from all
+    // 960 -> 480 -> ... -> 15. Keep the true observations apart from all
     // levels of inferred colour, including the full-size completed layer.
-    static constexpr int maxLevels=6;
+    static constexpr int maxLevels=7;
     struct Level {int w=0,h=0;GLuint down=0,up=0;};
     std::array<Level,maxLevels> image{};
     int levels=0;
@@ -165,6 +165,7 @@ class CameraLayers {
             store(image[i].down,image[i].w,image[i].h);
         }
         glUseProgram(pPush);
+        bind(2,field);
         for(int i=levels-2;i>=0;--i){
             bind(0,i?image[i].down:observations[slot]);
             bind(1,i==levels-2?image[i+1].down:image[i+1].up);
@@ -210,9 +211,11 @@ public:
         glUseProgram(pExtend);
         bind(0,coarse);
         glUniform2i(0,radius,5);
+        glUniform1i(1,1);
         write(field,(w+7)/8,(h+7)/8,GL_RGBA16F);
         bind(0,field);
         glUniform2i(0,2*radius,10);
+        glUniform1i(1,0);
         write(coarse,(w+7)/8,(h+7)/8,GL_RGBA16F);
         bind(0,coarse);
         glUseProgram(pStabilize);
@@ -248,8 +251,8 @@ public:
         bind(4,frame.overlay?frame.overlay:field);
         slot^=1;
         store(observations[slot],bg.w,bg.h);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,0);
         fill();
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,0);
         glBindImageTexture(0,0,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA8);
         for(int unit=4;unit>=0;--unit)bind(unit,0);
         lastPts=frame.pts;

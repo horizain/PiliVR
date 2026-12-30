@@ -27,14 +27,19 @@ void main(){
     if(p.x>=size.x)return;
     int center=lane+pad;
     float z=strip[center],lo=z,hi=z,rise=0.;
+    // A large range can also come from one continuous slope. Measure the
+    // fraction spanned in two depth samples, before any vertical extension.
+    float step2=0.;
     float prev=strip[center-radius];
     for(int k=-radius;k<=radius;k++){
         float v=strip[center+k];
+        if(k>=2-radius)step2=max(step2,abs(v-strip[center+k-2]));
         float taper=1.-smoothstep(.70,1.,abs(float(k))/float(radius));
         rise=max(rise,abs(v-prev)*taper);
         lo=min(lo,v);hi=max(hi,v);
         prev=v;
     }
+    float rangeX=hi-lo;
     // Cover horizontal contours as well as vertical ones. The maximum
     // vertical head offset is one quarter of the horizontal parallax.
     vec4 crossSection;
@@ -48,6 +53,10 @@ void main(){
     vec2 other=vec2(min(crossSection.z,crossSection.w),max(crossSection.z,crossSection.w));
     float vertical=max(max(abs(crossSection.y-z),abs(crossSection.z-z)),
                        max(abs(crossSection.x-crossSection.y),abs(crossSection.w-crossSection.z)));
+    // Leave a vertical step and a thin, sharp foreground intact. On a
+    // distributed transition avoid creating two unrelated inverse rays.
+    float broad=smoothstep(.08,.16,rangeX)*
+        (1.-smoothstep(.50,.70,max(step2,vertical)/max(rangeX,.001)));
     float across=smoothstep(.045,.15,vertical);
     lo=min(lo,mix(z,min(extrema.x,other.x),across));
     hi=max(hi,mix(z,max(extrema.y,other.y),across));
@@ -59,18 +68,25 @@ void main(){
         // footprint when two nearby edges exchange order.
         float pivot=.5*(lo+hi);
         float margin=.17*(hi-lo);
+        // Samples on the transition bias the estimate of BOTH plateaux
+        // towards the middle. Prefer support on the flat side of each lip.
+        float span=hi-lo;
         vec2 total=vec2(0.),weight=vec2(0.);
         for(int k=-radius;k<=radius;k++){
             float d=strip[center+k];
             float t=float(k)/float(radius);
             float spatial=(1.-t*t)/(1.+.13*float(k*k));
-            vec2 confidence=smoothstep(vec2(0.),vec2(margin),vec2(pivot-d,d-pivot));
+            vec2 offset=vec2(pivot-d,d-pivot);
+            vec2 confidence=smoothstep(vec2(0.),vec2(margin),offset);
+            confidence*=mix(vec2(.05),vec2(1.),smoothstep(vec2(.18*span),vec2(.48*span),offset));
             weight+=spatial*confidence;
             total+=spatial*confidence*d;
         }
         for(int k=0;k<4;++k){
             float v=crossSection[k];
-            vec2 confidence=smoothstep(vec2(0.),vec2(margin),vec2(pivot-v,v-pivot));
+            vec2 offset=vec2(pivot-v,v-pivot);
+            vec2 confidence=smoothstep(vec2(0.),vec2(margin),offset);
+            confidence*=mix(vec2(.05),vec2(1.),smoothstep(vec2(.18*span),vec2(.48*span),offset));
             float spatial=across*(k==1 || k==2?.54:.22);
             weight+=spatial*confidence;
             total+=spatial*confidence*v;
@@ -80,7 +96,7 @@ void main(){
         if(edge>.01){lo=layers.r;hi=layers.g;}
         else{lo=z;hi=z;edge=0.;}
     }else{lo=z;hi=z;}
-    imageStore(field,p,vec4(lo,hi,z,edge));
+    imageStore(field,p,vec4(lo,hi,z,edge*(1.-broad)));
 }
 )glsl";
 
@@ -94,11 +110,37 @@ precision highp int;
 layout(local_size_x=8,local_size_y=8) in;
 layout(binding=0) uniform highp sampler2D field;
 layout(location=0) uniform ivec2 stride;
+layout(location=1) uniform int resolveSlope;
 layout(rgba16f,binding=0) writeonly uniform highp image2D result;
+// A sloping silhouette can be diffuse on a single scanline. Require the
+// same ambiguity across neighbouring rows before fitting one surface.
+vec4 resolveSurface(vec4 v,ivec2 i,ivec2 size){
+    if(v.a>=.95 || v.g-v.r<.055)return v;
+    float support=v.a;
+    for(int j=-4;j<=4;j+=2){
+        if(j==0)continue;
+        vec4 n=texelFetch(field,clamp(i+ivec2(0,j),ivec2(0),size-1),0);
+        vec2 err=abs(n.rg-v.rg);
+        support=max(support,n.a*(1.-smoothstep(.04,.12,max(err.x,err.y))));
+    }
+    float pair=smoothstep(.05,.82,support);
+    if(pair<1.){
+        // A box filter limits the slope of an ambiguous inverse map.
+        // Sample symmetrically in camera coordinates, before eye offsets.
+        float z=0.;
+        int stepX=max(1,(stride.x+3)/6);
+        for(int k=-3;k<=3;++k)
+            z+=texelFetch(field,clamp(i+ivec2(k*stepX,0),ivec2(0),size-1),0).b;
+        v.rgb=mix(vec3(z/7.),v.rgb,pair);
+    }
+    v.a=pair;
+    return v;
+}
 void main(){
     ivec2 i=ivec2(gl_GlobalInvocationID.xy),size=imageSize(result);
     if(any(greaterThanEqual(i,size)))return;
     vec4 v=texelFetch(field,i,0);
+    if(resolveSlope!=0)v=resolveSurface(v,i,size);
     if(v.a<.95){
         vec2 sums=vec2(0.),weights=vec2(0.);
         for(int j=-1;j<=1;j++)for(int k=-1;k<=1;k++){
@@ -218,8 +260,14 @@ void main(){
         float band=smoothstep(.08,.32,t)*(1.-smoothstep(.48,.75,t));
         confidence*=mix(band,1.,reach);
         a=mix(prior,fit,confidence);
-        vec3 pure=mix(c,f,confidence*(1.-smoothstep(.78,.995,a)));
-        premul=pure*a;
+        // Borrowing the colour from inside a textured subject at high
+        // coverage creates a second chroma edge. Solve C = aF + (1-a)B
+        // directly in premultiplied space. At low coverage or when only
+        // chroma is reliable, retain the fitted foreground as the prior.
+        vec3 separated=clamp(c-(1.-a)*b,vec3(0.),vec3(a));
+        float solve=a*a/(a*a+(1.-a)*(1.-a));
+        solve=mix(solve,smoothstep(.78,.995,a),mixChroma);
+        premul=mix(c*a,mix(f*a,separated,solve),confidence);
     }
     imageStore(result,i,vec4(premul,a));
 }
@@ -396,10 +444,63 @@ precision highp int;
 layout(local_size_x=8,local_size_y=8) in;
 layout(binding=0) uniform highp sampler2D fine;
 layout(binding=1) uniform highp sampler2D coarse;
+layout(binding=2) uniform highp sampler2D field;
+layout(std430,binding=0) readonly buffer Fit {vec4 phase;ivec4 grid;};
 layout(rgba16f,binding=0) writeonly uniform highp image2D result;
 layout(location=0) uniform int finalLevel;
+// Stage availability, not colours, for 12 texels to the left and right
+// and two rows above and below an 8x8 group. A zero-valued colour may
+// be a perfectly good observation. Only its validity channel matters.
+shared uint occupied[48];
+void stageMask(ivec2 size){
+    int id=int(gl_LocalInvocationIndex);
+    if(id>=48)return;
+    ivec2 start=8*ivec2(gl_WorkGroupID.xy)+ivec2((id%4)*8-12,id/4-2);
+    uint bits=0u;
+    for(int i=0;i<8;++i){
+        ivec2 p=start+ivec2(i,0);
+        if(all(greaterThanEqual(p,ivec2(0))) && all(lessThan(p,size))
+            && texelFetch(fine,p,0).a>.001)bits|=1u<<i;
+    }
+    occupied[id]=bits;
+}
+vec4 contactColour(ivec2 i,ivec2 size,vec4 fallback){
+    vec2 delta=1./vec2(size);
+    vec2 p=(vec2(i)+.5)*delta+phase.xy;
+    vec4 surface=textureLod(field,p,0.);
+    if(surface.g-surface.r<.04 || surface.a<.01)return fallback;
+    vec3 sum=vec3(0.);
+    float total=0.,trust=0.;
+    int x=int(gl_LocalInvocationID.x)+12;
+    uint left=(1u<<x)-1u;
+    for(int y=-2;y<=2;++y){
+        int row=4*(int(gl_LocalInvocationID.y)+y+2);
+        uint mask=occupied[row]|(occupied[row+1]<<8)|(occupied[row+2]<<16)|(occupied[row+3]<<24);
+        // Stop at the first guarded observation on each side. A second
+        // colour boundary further along the wall must not bleed into a gap.
+        ivec2 nearest=ivec2(findMSB(mask&left),findLSB(mask&~left));
+        for(int side=0;side<2;++side){
+            int dx=nearest[side]-x;
+            if(nearest[side]<0 || abs(dx)>12)continue;
+            vec2 d=vec2(dx,y);
+            vec4 witness=texelFetch(fine,i+ivec2(dx,y),0);
+            float back=textureLod(field,p+d*delta,0.).r;
+            float fit=1.-smoothstep(.025,.10,abs(back-surface.r));
+            float distance2=dot(d,d);
+            float weight=fit*witness.a*exp2(-.125*distance2);
+            sum+=weight*witness.rgb;
+            total+=weight;
+            trust=max(trust,fit*(1.-smoothstep(100.,169.,distance2)));
+        }
+    }
+    if(total<1.e-8)return fallback;
+    // Always mark this as inferred, even if the pyramid had no support.
+    return mix(fallback,vec4(.5*sum/total,.5),trust);
+}
 void main(){
     ivec2 i=ivec2(gl_GlobalInvocationID.xy);
+    if(finalLevel!=0)stageMask(imageSize(result));
+    barrier();
     if(any(greaterThanEqual(i,imageSize(result))))return;
     vec4 v=texelFetch(fine,i,0);
     if(v.a<.001){
@@ -411,6 +512,7 @@ void main(){
             float weight=finalLevel!=0?.5:max(.0005,.18*v.a);
             v=vec4(v.rgb*(weight/v.a),weight);
         }
+        if(finalLevel!=0)v=contactColour(i,imageSize(result),v);
     }else{
         // Preserve which source pixels were genuinely observed, including
         // the colour uncertainty on the far side of a soft silhouette.
@@ -491,7 +593,10 @@ void main(){
             vec4 db=textureLod(field,b,0.);
             bool covered=db.b>pair.r+.25*span || textureLod(front,b,0.).a>.001;
             vec4 wall=textureLod(clean,b-phase.xy,0.);
-            if(wall.a>.001 && (covered || (db.a>.1 && wall.a<.99)))
+            // The observation guard is wider than the occlusion. Do not
+            // replace visible full-resolution detail just because it lies
+            // inside this safety margin on the background side.
+            if(wall.a>.001 && covered)
                 back=wall.rgb/wall.a;
             rgb=fore.rgb+(1.-fore.a)*back;
         }

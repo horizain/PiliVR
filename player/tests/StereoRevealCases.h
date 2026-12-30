@@ -129,7 +129,7 @@ inline void cameraAcceptance(){
         std::printf("Camera R57 %s rows=%d bad=%d maxForegroundPx=%.5f\n",name,t.rows,t.bad,t.worstBody);
         if(kind==Kind::Hidden)require(t.rows==144,"R57 missing unobserved controls");
         else{
-            require(t.rows==432 && t.bad<=85,"R57 camera wall miss rate exceeds half of v18");
+            require(t.rows==432 && t.bad==0,"R57 camera observed wall edge moved or disappeared");
             total+=t.bad;
         }
     }
