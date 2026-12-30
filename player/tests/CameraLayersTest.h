@@ -270,12 +270,101 @@ inline void spatialSupport(){
     std::puts("PASS camera spatial support, isolated rows, matched gaps and incompatible plateaux");
 }
 
+// Calibrated rays for both counterexamples. A 1024-wide eye at 1/16
+// shift and 1/8 convergence samples the near and far planes 24 px apart.
+template<class Near, class Colour>
+std::vector<uint8_t> historyFrame(CameraLayers& camera,int frame,bool cut,Near nearPlane,Colour colour){
+    constexpr int W=1024,H=192;
+    // Additional stationary edges supply independent registration anchors.
+    auto fixed=[](int x){return x%128<48;};
+    auto depth=layeredDepth(W/4,H/4,[&](int i,int){
+        int x=4*i+2;
+        bool close=std::abs(x-W/2)>128?fixed(x):nearPlane(x);
+        return close?.875f:.5f;
+    });
+    std::vector<uint8_t> src(W*H*4,255);
+    for(int y=0;y<H;++y)for(int x=0;x<W;++x){
+        // Non-periodic texture outside the card disambiguates 2-D translation.
+        unsigned n=unsigned((x+1024)/4)*314159u+unsigned((y+256)/3)*271828u;
+        int texture=124+int(((n^(n>>3))*7919u>>20)%125);
+        int v=std::abs(x-W/2)>128?(fixed(x)?60:texture):colour(x,y);
+        for(int c=0;c<3;++c)src[4*(y*W+x)+c]=uint8_t(v);
+    }
+    auto rgb=createTexture2D(W,H,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,src.data());
+    require(camera.prepare({rgb,depth,W,H,W/4,H/4,33333333LL*(frame+1),uint64_t(frame+1),cut}),
+            "background evidence prepare");
+    auto out=draw(camera,rgb,W,H,.0625f,.125f);
+    glDeleteTextures(1,&depth);
+    glDeleteTextures(1,&rgb);
+    return out;
+}
+
+// The same apparent dip can be a real opening or a depth error. A visible
+// opening must still uncover the old wall stripe on either eye.
+inline void enclosedMaterial(){
+    for(int fg:{20,225})for(bool opening:{true,false}){
+        int wall=255-fg,line=fg==20?156:98;
+        CameraLayers camera;
+        auto background=[&](int x){return std::abs(std::abs(x-512)-24)<6?line:wall;};
+        auto old=[](int x){return std::abs(x-512)>=40;};
+        historyFrame(camera,0,true,old,[&](int x,int){return old(x)?fg:background(x);});
+        auto dip=[](int x){return std::abs(x-512)>=12;};
+        const auto image=historyFrame(camera,1,false,dip,[&](int x,int){
+            return opening && !dip(x)?wall:fg;
+        });
+        for(int eye:{0,1})for(int dx=-1;dx<=1;++dx){
+            int x=512+(eye?-16:16)+dx;
+            int pixel=wavePixel(image,1024,eye,x,96)[1];
+            require(std::abs(pixel-(opening?line:fg))<=3,
+                std::string(opening?"registered stripe erased in true gap":"old wall inside continuous foreground")+
+                " eye="+std::to_string(eye)+" sample="+std::to_string(pixel));
+        }
+    }
+    std::puts("PASS camera enclosed material and true openings, mirrored contrast and eyes");
+}
+
+// A brief false background observation must age the old sample. The
+// second consistent exposure may replace it. Black is valid evidence.
+inline void observationReplacement(){
+    CameraLayers camera;
+    int index=0;
+    auto frame=[&](int colour,bool cover=false,bool cut=false){
+        auto object=[&](int x){return x<(cover?524:492);};
+        const auto out=historyFrame(camera,index++,cut,object,[&](int x,int y){
+            if(object(x))return 44;
+            return std::abs(x-512)<6 && std::abs(y-96)<8?colour:180;
+        });
+        return int(wavePixel(out,1024,1,520,96)[1]);
+    };
+    auto expect=[&](int target,const char* detail){
+        int value=frame(180,true);
+        require(std::abs(value-target)<=3,std::string(detail)+" sample="+std::to_string(value));
+    };
+    frame(180,false,true);
+    frame(71);
+    expect(180,"single exposure replaced a stable background");
+    frame(71);
+    expect(180,"covered frame did not cancel replacement");
+    frame(71);
+    frame(0);
+    expect(180,"unrelated colours confirmed each other");
+    frame(71);
+    frame(74);
+    expect(74,"consistent replacement never admitted");
+    frame(0,false,true);
+    expect(0,"cut or first black exposure was delayed");
+    std::puts("PASS camera transient, interrupted, conflicting, confirmed and first observations");
+}
+
+
 inline void unit(){
     registeredMotion();
     horizontalContour();
     coldContact();
     singleSurface();
     spatialSupport();
+    enclosedMaterial();
+    observationReplacement();
 }
 
 inline void captured(const std::string& video){

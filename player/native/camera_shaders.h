@@ -431,11 +431,17 @@ layout(binding=1) uniform highp sampler2D previous;
 layout(binding=2) uniform highp sampler2D front;
 layout(binding=3) uniform highp sampler2D field;
 layout(binding=4) uniform highp sampler2D overlay;
+layout(binding=5) uniform highp sampler2D pending;
 layout(std430,binding=0) readonly buffer Fit {vec4 phase;ivec4 grid;};
 layout(location=0) uniform vec4 activeRect;
 layout(location=1) uniform float elapsed;
 layout(location=2) uniform int hasOverlay;
 layout(rgba8,binding=0) writeonly uniform highp image2D result;
+layout(rgba8,binding=1) writeonly uniform highp image2D proposal;
+float change(vec3 a,vec3 b){
+    vec3 delta=abs(a-b);
+    return max(delta.r,max(delta.g,delta.b));
+}
 void main(){
     ivec2 i=ivec2(gl_GlobalInvocationID.xy),size=imageSize(result);
     if(any(greaterThanEqual(i,size)))return;
@@ -450,18 +456,29 @@ void main(){
         vec2 guard=vec2(.85,0.)/vec2(textureSize(field,0));
         uncovered=max(textureLod(front,p+guard,0.).a,textureLod(front,p-guard,0.).a)<.01;
     }
-    vec4 value=vec4(0.);
+    // Reproject both grids with the same integer displacement. First
+    // exposure, a cut or a failed registration has no prior to confirm.
+    ivec2 q=i-grid.xy;
+    bool tracked=inside && phase.z>.5 && all(greaterThanEqual(q,ivec2(0))) && all(lessThan(q,size));
+    vec4 value=tracked?texelFetch(previous,q,0):vec4(0.);
+    vec4 next=vec4(0.);
+    // A rejected replacement does not refresh the original observation.
+    value.a=max(value.a-elapsed,0.);
+    if(value.a<.003)value=vec4(0.);
     if(uncovered){
-        value=vec4(textureLod(movie,p,0.).rgb,1.);
-    }else if(inside && phase.z>.5){
-        ivec2 q=i-grid.xy;
-        if(all(greaterThanEqual(q,ivec2(0))) && all(lessThan(q,size))){
-            value=texelFetch(previous,q,0);
-            value.a=max(value.a-elapsed,0.);
-            if(value.a<.003)value=vec4(0.);
+        vec4 current=vec4(textureLod(movie,p,0.).rgb,1.);
+        // A large colour jump over recent evidence needs two consecutive
+        // visible samples. The tentative colour must never reach fill().
+        if(value.a>.5 && change(current.rgb,value.rgb)>.12){
+            vec4 trial=texelFetch(pending,q,0);
+            if(trial.a>.5 && change(current.rgb,trial.rgb)<.06)value=current;
+            else next=current;
+        }else{
+            value=current;
         }
     }
     imageStore(result,i,value);
+    imageStore(proposal,i,next);
 }
 )glsl";
 
@@ -601,6 +618,42 @@ layout(location=3) uniform vec2 edgeFade;
 layout(location=4) uniform vec2 origin;
 // PILI PROJECTION MATH
 vec2 bound(vec2 p){return clamp(p,rect.xy,rect.xy+rect.zw);}
+float colourDistance(vec3 a,vec3 b){
+    vec3 d=abs(a-b);
+    return max(d.r,max(d.g,d.b));
+}
+// A trough in estimated depth can split one surface into two lobes. Test
+// their premultiplied colour, never the colour of a transparent texel.
+float sameMaterial(vec2 q,vec3 c){
+    if(q.x<rect.x || q.x>rect.x+rect.z)return 0.;
+    vec4 s=textureLod(front,q,0.);
+    float error=colourDistance(s.rgb,s.a*c);
+    return smoothstep(.40,.85,s.a)*(1.-smoothstep(.04,.10,error));
+}
+float flank(vec2 p,vec2 stepUV,vec3 c){
+    float nearPair=max(sameMaterial(p+stepUV,c),sameMaterial(p+2.*stepUV,c));
+    if(nearPair>=1.)return nearPair;
+    return max(nearPair,max(sameMaterial(p+3.*stepUV,c),sameMaterial(p+4.*stepUV,c)));
+}
+vec3 resolvedBackground(vec2 p,vec2 f,vec2 b,vec3 visible,vec4 wall){
+    vec3 saved=wall.rgb/wall.a;
+    // Leave cold fills, observed wall texture and true disocclusions alone.
+    if(phase.z<.5 || wall.a>=.99)return saved;
+    float conflict=smoothstep(.06,.14,colourDistance(visible,saved));
+    if(conflict<=0.)return saved;
+    vec3 here=textureLod(movie,f,0.).rgb;
+    float variation=colourDistance(here,visible);
+    if(variation>=.09)return saved;
+    variation=max(variation,colourDistance(here,textureLod(movie,p,0.).rgb));
+    variation=max(variation,colourDistance(here,textureLod(movie,.5*(f+b),0.).rgb));
+    float continuous=1.-smoothstep(.035,.09,variation);
+    if(continuous<=0.)return saved;
+    // Probe in camera space, in units of the depth map. An open edge
+    // has only one side and must still reveal the registered background.
+    vec2 dx=vec2(3./float(textureSize(field,0).x),0.);
+    float both=min(flank(f,-dx,here),flank(f,dx,here));
+    return mix(saved,here,conflict*continuous*both);
+}
 void main(){
     vec2 p=rect.xy+uv*rect.zw;
     float offset=uProjection.x;
@@ -614,7 +667,7 @@ void main(){
         rgb=textureLod(movie,bound(p+ray*z),0.).rgb;
     }else{
         // Each layer refines its own inverse at its own source position.
-        // Only the source matte decides ownership, identically for both eyes.
+        // Both eyes use the same camera-space surface evidence.
         vec2 f=bound(p+ray*projectComfort(g.g));
         vec2 b=bound(p+ray*projectComfort(g.r));
         vec4 nf=textureLod(field,f,0.);
@@ -645,7 +698,7 @@ void main(){
             // A fine RGB edge can extend past the depth contour. Keep
             // the guarded background there even when coverage misses it.
             if(wall.a>.001 && (covered || (db.a>.1 && wall.a<.99)))
-                back=wall.rgb/wall.a;
+                back=resolvedBackground(p,f,b,back,wall);
             rgb=fore.rgb+(1.-fore.a)*back;
         }
         z=mix(farD,nearD,fore.a);

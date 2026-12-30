@@ -25,7 +25,7 @@ class CameraLayers {
     struct Level {int w=0,h=0;GLuint down=0,up=0;};
     std::array<Level,maxLevels> image{};
     int levels=0;
-    GLuint observations[2]{},field=0,coarse=0,front=0,fit=0;
+    GLuint observations[2]{},pending[2]{},field=0,coarse=0,front=0,fit=0;
     GLuint pBounds=0,pExtend=0,pStabilize=0,pMatte=0,pSearch=0,pRegister=0,pObserve=0,pPull=0,pPush=0,pEyes=0;
     int slot=0;
     int W=0,H=0,w=0,h=0;
@@ -107,6 +107,7 @@ class CameraLayers {
     void clearImages(){
         reset();
         glDeleteTextures(2,observations);
+        glDeleteTextures(2,pending);
         glDeleteTextures(1,&field);
         glDeleteTextures(1,&coarse);
         glDeleteTextures(1,&front);
@@ -117,6 +118,7 @@ class CameraLayers {
             level={};
         }
         fit=field=coarse=front=observations[0]=observations[1]=0;
+        pending[0]=pending[1]=0;
         W=H=w=h=slot=levels=0;
     }
     bool allocate(const CameraInput& frame){
@@ -129,6 +131,7 @@ class CameraLayers {
         front=make(W,H);
         int x=std::min(960,(W+1)/2),y=std::min(540,(H+1)/2);
         for(GLuint& t:observations)t=make(x,y);
+        for(GLuint& t:pending)t=make(x,y);
         for(int i=0;i<maxLevels;++i){
             bool end=i+1==maxLevels || (x==1 && y==1);
             image[i]={x,y,i?make(x,y):0,end?0:make(x,y,GL_RGBA16F)};
@@ -141,7 +144,7 @@ class CameraLayers {
         DisparityGpu::allocBuf(fit,32+13*13*8);
         glBindBuffer(GL_SHADER_STORAGE_BUFFER,0);
         const auto error=glGetError();
-        failed=error!=GL_NO_ERROR || !fit || !field || !front;
+        failed=error!=GL_NO_ERROR || !fit || !field || !front || !pending[0] || !pending[1];
         if(failed){
             LOGE("CameraLayers allocation %dx%d failed 0x%x",W,H,error);
             clearImages();
@@ -250,12 +253,15 @@ public:
         glUniform1f(1,std::max(1.f/255.f,elapsed));
         glUniform1i(2,frame.overlay?1:0);
         bind(4,frame.overlay?frame.overlay:field);
+        bind(5,pending[slot]);
         slot^=1;
+        glBindImageTexture(1,pending[slot],0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA8);
         store(observations[slot],bg.w,bg.h);
+        glBindImageTexture(1,0,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA8);
         fill();
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,0);
         glBindImageTexture(0,0,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA8);
-        for(int unit=4;unit>=0;--unit)bind(unit,0);
+        for(int unit=5;unit>=0;--unit)bind(unit,0);
         lastPts=frame.pts;
         source=frame.rgb;map=frame.depth;version=frame.version;
         return true;
