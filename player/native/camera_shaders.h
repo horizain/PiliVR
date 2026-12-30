@@ -12,30 +12,52 @@ precision highp float;
 precision highp int;
 layout(local_size_x=64) in;
 layout(binding=0) uniform highp sampler2D depthMap;
+layout(binding=1) uniform highp sampler2D movie;
 layout(rgba16f,binding=0) writeonly uniform highp image2D field;
 layout(location=0) uniform int radius;
 const int pad=32;
-shared float strip[64+2*pad];
+// A depth sample and three luma observations on the same camera column.
+shared vec4 strip[64+2*pad];
+float luma(vec2 p){
+    return dot(textureLod(movie,p,0.).rgb,vec3(.25,.5,.25));
+}
 void main(){
     ivec2 p=ivec2(gl_GlobalInvocationID.xy),size=imageSize(field);
     int lane=int(gl_LocalInvocationIndex);
+    vec2 texel=1./vec2(size),dy=vec2(0.,5.*texel.y);
     for(int i=lane;i<64+2*pad;i+=64){
         int x=clamp(p.x-lane+i-pad,0,size.x-1);
-        strip[i]=texelFetch(depthMap,ivec2(x,p.y),0).b;
+        vec2 q=(vec2(x,p.y)+.5)*texel;
+        strip[i]=vec4(texelFetch(depthMap,ivec2(x,p.y),0).b,
+                      luma(q-dy),luma(q),luma(q+dy));
     }
     barrier();
     if(p.x>=size.x)return;
     int center=lane+pad;
-    float z=strip[center],lo=z,hi=z,rise=0.;
-    // A large range can also come from one continuous slope. Measure the
-    // fraction spanned in two depth samples, before any vertical extension.
-    float step2=0.;
-    float prev=strip[center-radius];
+    float z=strip[center].x,lo=z,hi=z,rise=0.;
+    // Fit the plateaux over the full projection radius. Judge continuity
+    // closer to this ray so a distant return edge cannot split a ramp.
+    float step2=0.,localStep=0.,line=0.;
+    vec2 travel=vec2(0.);
+    float prev=strip[center-radius].x;
     for(int k=-radius;k<=radius;k++){
-        float v=strip[center+k];
-        if(k>=2-radius)step2=max(step2,abs(v-strip[center+k-2]));
-        float taper=1.-smoothstep(.70,1.,abs(float(k))/float(radius));
-        rise=max(rise,abs(v-prev)*taper);
+        vec4 current=strip[center+k];
+        float v=current.x,delta=v-prev;
+        float radiusFraction=abs(float(k))/float(radius);
+        if(k>=2-radius){
+            // Use the same centred two-texel footprint for RGB and depth.
+            // A subpixel shift can split a contrast over adjacent samples.
+            float local=1.-smoothstep(.40,.75,abs(float(k)-1.)/float(radius));
+            vec4 change=current-strip[center+k-2];
+            step2=max(step2,abs(change.x));
+            localStep=max(localStep,local*abs(change.x));
+            travel+=.5*local*max(vec2(change.x,-change.x),vec2(0.));
+            // Minimum signed contrast across the three rows, either polarity.
+            vec3 c=change.yzw;
+            float aligned=max(min(c.x,min(c.y,c.z)),-max(c.x,max(c.y,c.z)));
+            line=max(line,local*aligned);
+        }
+        rise=max(rise,abs(delta)*(1.-smoothstep(.70,1.,radiusFraction)));
         lo=min(lo,v);hi=max(hi,v);
         prev=v;
     }
@@ -53,10 +75,15 @@ void main(){
     vec2 other=vec2(min(crossSection.z,crossSection.w),max(crossSection.z,crossSection.w));
     float vertical=max(max(abs(crossSection.y-z),abs(crossSection.z-z)),
                        max(abs(crossSection.x-crossSection.y),abs(crossSection.w-crossSection.z)));
-    // Leave a vertical step and a thin, sharp foreground intact. On a
-    // distributed transition avoid creating two unrelated inverse rays.
-    float broad=smoothstep(.08,.16,rangeX)*
-        (1.-smoothstep(.50,.70,max(step2,vertical)/max(rangeX,.001)));
+    // Gentle ramps need no colour evidence. For a less diffuse transition
+    // merge only across a continuous image edge. A rise AND a fall within
+    // the footprint describe a thin surface, not a single sloping plane.
+    float spanX=max(rangeX,.001);
+    float gentle=1.-smoothstep(.125,.20,max(step2,vertical)/spanX);
+    float support=max(gentle,smoothstep(.06,.18,line));
+    float turn=min(travel.x,travel.y)/spanX;
+    float broad=smoothstep(.08,.16,rangeX)*support*(1.-smoothstep(.12,.35,turn))*
+        (1.-smoothstep(.50,.70,max(localStep,vertical)/spanX));
     float across=smoothstep(.045,.15,vertical);
     lo=min(lo,mix(z,min(extrema.x,other.x),across));
     hi=max(hi,mix(z,max(extrema.y,other.y),across));
@@ -73,7 +100,7 @@ void main(){
         float span=hi-lo;
         vec2 total=vec2(0.),weight=vec2(0.);
         for(int k=-radius;k<=radius;k++){
-            float d=strip[center+k];
+            float d=strip[center+k].x;
             float t=float(k)/float(radius);
             float spatial=(1.-t*t)/(1.+.13*float(k*k));
             vec2 offset=vec2(pivot-d,d-pivot);

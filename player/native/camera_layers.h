@@ -205,6 +205,7 @@ public:
         // including tracked head motion, plus the reconstruction footprint.
         const int radius=std::clamp((w+24)/25+1,5,32);
         bind(0,frame.depth);
+        bind(1,frame.rgb);
         glUseProgram(pBounds);
         glUniform1i(0,radius);
         write(coarse,(w+63)/64,h,GL_RGBA16F);
