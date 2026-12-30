@@ -593,10 +593,9 @@ void main(){
             vec4 db=textureLod(field,b,0.);
             bool covered=db.b>pair.r+.25*span || textureLod(front,b,0.).a>.001;
             vec4 wall=textureLod(clean,b-phase.xy,0.);
-            // The observation guard is wider than the occlusion. Do not
-            // replace visible full-resolution detail just because it lies
-            // inside this safety margin on the background side.
-            if(wall.a>.001 && covered)
+            // A fine RGB edge can extend past the depth contour. Keep
+            // the guarded background there even when coverage misses it.
+            if(wall.a>.001 && (covered || (db.a>.1 && wall.a<.99)))
                 back=wall.rgb/wall.a;
             rgb=fore.rgb+(1.-fore.a)*back;
         }

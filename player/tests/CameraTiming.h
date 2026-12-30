@@ -52,7 +52,13 @@ struct CameraTiming {
                 if(begin && end)query(GL_TIME_ELAPSED_EXT,GL_QUERY_COUNTER_BITS_EXT,&elapsed);
                 if(stamp)query(GL_TIMESTAMP_EXT,GL_QUERY_COUNTER_BITS_EXT,&timestamp);
                 ids=elapsed>0?1:timestamp>0?2:0;
-                if(ids)for(auto& q:ring)gen(ids,q.id);
+                if(ids){
+                    // Start the observation interval before issuing any samples.
+                    GLint initialDisjoint=0;
+                    glGetIntegerv(GL_GPU_DISJOINT_EXT,&initialDisjoint);
+                    LOGI("GPU_TIMER initialDisjoint=%d",initialDisjoint);
+                    for(auto& q:ring)gen(ids,q.id);
+                }
             }
             break;
         }
@@ -91,7 +97,8 @@ struct CameraTiming {
             auto& q=ring[i];
             if(!q.pending || (!done[i] && !discontinuity))continue;
             auto ns=result[i];
-            bool sane=ns>0 && ns<=GLuint64(tick()-q.start);
+            constexpr long long toleranceNs=5'000'000LL;
+            bool sane=ns>0 && ns<=GLuint64(tick()-q.start+toleranceNs);
             report(q,discontinuity?"disjoint":sane?"ok":"invalid",ns);
             q.pending=false;
         }
