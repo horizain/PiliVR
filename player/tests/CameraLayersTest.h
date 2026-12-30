@@ -211,11 +211,71 @@ inline void singleSurface(){
     std::puts("PASS camera no background evidence and textured ramp through convergence");
 }
 
+// Feed the first extension pass a camera field with known plateau fits.
+// A single bad row used to generate five horizontal teeth. The reverse
+// failure was a split in a coherent silhouette halfway between good rows.
+inline void spatialSupport(){
+    constexpr int w=43,h=35,mid=h/2;
+    const SurfacePixel pair{.5f,.8125f,.625f,1.f};
+    std::vector<SurfacePixel> input(w*h,pair);
+    for(int y=0;y<h;++y)for(int x=0;x<w;++x){
+        auto& p=input[y*w+x];
+        if(x<10)p[3]=(y==0 || y==mid || y==h-1)?1.f:0.f;
+        else if(x<20)p[3]=std::abs(y-mid)<=5?0.f:1.f;
+        else if(x<30)p[3]=(x==25 || x==29)?0.f:1.f;
+        else if(x<33)p[3]=0.f;
+        else if(y==mid)p[3]=0.f;
+        else p[0]=.25f; // Only the near plateau agrees with the centre.
+    }
+    glActiveTexture(GL_TEXTURE0);
+    GLuint result=0;
+    glGenTextures(1,&result);
+    glBindTexture(GL_TEXTURE_2D,result);
+    glTexStorage2D(GL_TEXTURE_2D,1,GL_RGBA16F,w,h);
+    auto run=[&](const char* shader,bool extend){
+        GLuint program=DisparityGpu::compileCompute(shader,"camera spatial support");
+        require(program!=0,"camera spatial shader");
+        GLuint src=createTexture2D(w,h,GL_RGBA16F,GL_RGBA,GL_FLOAT,input.data());
+        glUseProgram(program);
+        if(extend){
+            glUniform2i(0,22,5);
+            glUniform1i(1,1);
+        }
+        glBindImageTexture(0,result,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA16F);
+        glDispatchCompute((w+7)/8,(h+7)/8,1);
+        auto out=readSurface(result,w,h);
+        glBindImageTexture(0,0,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA16F);
+        glDeleteTextures(1,&src);
+        glUseProgram(0);
+        glDeleteProgram(program);
+        return out;
+    };
+    auto out=run(pilivr::camera::extend,true);
+    for(int y=0;y<h;++y){
+        require(out[y*w+4][3]==0.f,"isolated row propagated to camera field");
+        require(out[y*w+15]==pair,"paired silhouette collapsed across scanlines");
+        require(out[y*w+25]==pair,"single-column dropout in paired silhouette");
+        require(out[y*w+29][3]==0.f,"one-sided evidence extended a silhouette");
+    }
+    require(out[mid*w+38][3]==0.f,"incompatible background promoted a ramp");
+    // With independent weights the compatible far samples pulled R past G.
+    std::fill(input.begin(),input.end(),SurfacePixel{.53125f,.8125f,.625f,1.f});
+    input[mid*w]={.5f,.5f,.5f,.125f};
+    input[mid*w+1]={.5f,.50390625f,.5f,.125f};
+    out=run(pilivr::camera::stabilize,false);
+    require(out[mid*w]==input[mid*w],"zero span reopened during stabilization");
+    for(const auto& p:out)require(p[0]<=p[1],"camera depth order inverted");
+    glDeleteTextures(1,&result);
+    checkGl("spatial support");
+    std::puts("PASS camera spatial support, isolated rows, matched gaps and incompatible plateaux");
+}
+
 inline void unit(){
     registeredMotion();
     horizontalContour();
     coldContact();
     singleSurface();
+    spatialSupport();
 }
 
 inline void captured(const std::string& video){

@@ -139,16 +139,36 @@ layout(binding=0) uniform highp sampler2D field;
 layout(location=0) uniform ivec2 stride;
 layout(location=1) uniform int resolveSlope;
 layout(rgba16f,binding=0) writeonly uniform highp image2D result;
-// A sloping silhouette can be diffuse on a single scanline. Require the
-// same ambiguity across neighbouring rows before fitting one surface.
+float pairSupport(vec2 layers,vec4 n){
+    vec2 err=abs(n.rg-layers);
+    return n.a*(1.-smoothstep(.04,.12,max(err.x,err.y)));
+}
+// The horizontal fits in bounds can disagree on successive rows. Use the
+// second strongest compatible row, so an isolated fit cannot seed stripes.
+// Only confidence travels across the footprint, never depth or colour.
 vec4 resolveSurface(vec4 v,ivec2 i,ivec2 size){
-    if(v.a>=.95 || v.g-v.r<.055)return v;
-    float support=v.a;
-    for(int j=-4;j<=4;j+=2){
-        if(j==0)continue;
-        vec4 n=texelFetch(field,clamp(i+ivec2(0,j),ivec2(0),size-1),0);
-        vec2 err=abs(n.rg-v.rg);
-        support=max(support,n.a*(1.-smoothstep(.04,.12,max(err.x,err.y))));
+    if(v.g-v.r<.055)return v;
+    float best=0.,support=0.;
+    // Visit every row in the vertical footprint plus one for confirmation.
+    // Work outwards so coherent edges finish after two rows. Clamped copies
+    // of the first or last row would count the same observation twice.
+    for(int k=0;k<=2*(stride.y+1);++k){
+        int j=(k+1)/2;
+        ivec2 q=i+ivec2(0,(k&1)==0?j:-j);
+        if(q.y<0 || q.y>=size.y)continue;
+        float s=k==0?v.a:pairSupport(v.rg,texelFetch(field,q,0));
+        if(s<.82 && i.x>0 && i.x+1<size.x){
+            // Bridge a one-column dropout only between agreeing flanks.
+            float l=pairSupport(v.rg,texelFetch(field,q-ivec2(1,0),0));
+            float r=pairSupport(v.rg,texelFetch(field,q+ivec2(1,0),0));
+            s=max(s,min(l,r));
+        }
+        support=max(support,min(best,s));
+        best=max(best,s);
+        if(support>=.82){
+            if(v.a<.95)v.a=1.;
+            return v;
+        }
     }
     float pair=smoothstep(.05,.82,support);
     if(pair<1.){
@@ -190,8 +210,8 @@ void main(){
 }
 )glsl";
 
-// Smooth the two *depths* across neighbouring scanlines on their own
-// surfaces. Keep the observed depth and colour edge at original resolution.
+// Smooth compatible pairs as a unit. The same nonnegative weights for
+// both plateaux preserve their order even as the separation tends to zero.
 inline constexpr char stabilize[]=R"glsl(#version 310 es
 precision highp float;
 precision highp int;
@@ -202,12 +222,14 @@ void main(){
     ivec2 i=ivec2(gl_GlobalInvocationID.xy),size=imageSize(result);
     if(any(greaterThanEqual(i,size)))return;
     vec4 v=texelFetch(field,i,0);
-    if(v.a>0.){
-        vec2 z=v.rg,weight=vec2(1.);
+    if(v.a>0. && v.g>v.r){
+        vec2 z=v.rg;
+        float weight=1.;
         for(int y=-2;y<=2;++y){
             if(y==0)continue;
             vec4 n=texelFetch(field,clamp(i+ivec2(0,y),ivec2(0),size-1),0);
-            vec2 w=(abs(y)==1?.8:.42)*n.a*(1.-smoothstep(vec2(.03),vec2(.09),abs(n.rg-v.rg)));
+            vec2 err=abs(n.rg-v.rg);
+            float w=(abs(y)==1?.8:.42)*n.a*(1.-smoothstep(.03,.09,max(err.x,err.y)));
             z+=w*n.rg;
             weight+=w;
         }
