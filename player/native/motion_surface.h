@@ -5,7 +5,7 @@ namespace pilivr {
 
 // Keep zero as the encoded default for both newly linked eye programs
 // and the three-argument interval decoder.
-enum GuideEncoding { EncodedGuide=0, PredictionGuide=1, LegacyLdiGuide=2 };
+enum GuideEncoding { EncodedGuide=0, PredictionGuide=1 };
 inline constexpr char kGuideTrack[]=R"glsl(
 vec4 sampleGuideTrack(highp sampler2D guide,vec2 uv,float t,int encoding){
     ivec2 sz=textureSize(guide,0);
@@ -27,17 +27,15 @@ vec4 sampleGuideTrack(highp sampler2D guide,vec2 uv,float t,int encoding){
         }
         return vec4(filtered,0.);
     }
-    // LDI stores the actual blend.
-    if(encoding==2 && abs(filtered.z-t)>.001)return nearest;
 
     ivec2 lo=ivec2(floor(grid-.5));
     for(int y=0;y<2;y++)for(int x=0;x<2;x++){
         ivec2 p=clamp(lo+ivec2(x,y),ivec2(0),sz-1);
         vec3 v=texelFetch(guide,p,0).rgb;
         vec2 d=(v.xy-n.xy)*vec2(sz);
-        if(dot(d,d)>.25 || (encoded?v.z!=-1.:abs(v.z-n.z)>.001))return nearest;
+        if(dot(d,d)>.25 || v.z!=-1.)return nearest;
     }
-    return encoded?vec4(filtered.xy,t,1.):vec4(filtered,0.);
+    return vec4(filtered.xy,t,1.);
 }
 vec4 sampleGuideTrack(highp sampler2D guide,vec2 uv,float t){
     return sampleGuideTrack(guide,uv,t,0);

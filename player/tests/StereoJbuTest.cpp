@@ -3137,14 +3137,6 @@ void main(){
         const auto expected=render(originalEye,prediction,t);
         for(GLuint variant:{0u,guided})
             exact(render(variant,prediction,t),expected,variant?"prediction guidedMid":"prediction mid=3");
-
-        const Pair pair(a,b,pilivr::canonicalizeMidpointPhase(a.key,b.key,t),0);
-        drawGuide(mid,pair,gw,gh,guide,shift,0,2);
-        const auto legacy=[&](GLuint program){
-            drawCamera(program,pair,w,h,guide,image,pilivr::LegacyLdiGuide);
-            return readCacheColor(image.tex,w,h);
-        };
-        exact(legacy(camera),legacy(originalCamera),"legacy LDI camera");
     }
     glDeleteProgram(originalCamera);
     glDeleteProgram(originalEye);
@@ -7912,7 +7904,116 @@ void testStructuralInvariants(const std::string& fs){
         require(bledPixels<=4,"INV-4 1-row stripe bled vertically into neighboring reveal rows");
     }
 
-    std::puts("PASS INV-1..INV-4 structural invariants (continuity, mirror symmetry, 1px line, fractional stripe)");
+    // INV-5: Background cache sub-pixel coverage continuity.
+    // Sweeping a bilinear footprint across a 2-valid-corner boundary must ramp
+    // tempW continuously from 0 (coverage<=0.25) to 1 (coverage>=0.50) with no
+    // binary 0->1 pop.
+    {
+        std::string probe=fs;
+        probe.replace(probe.rfind("void main(){"),std::string::npos,R"glsl(
+uniform vec2 filterWant,filterExt;
+void main(){
+    vec3 rgb;
+    float w;
+    bool ok=sampleBgCache(bgCacheCol,bgCacheGeom,filterWant+uv*1e-7,filterExt,
+                          -0.16,sourceRect,rgb,w);
+    color=ok?vec4(rgb,w):vec4(0.0,0.0,0.0,0.0);
+}
+)glsl");
+        const GLuint cacheProg=buildProgram(probe);
+        SurfacePixel geom[16]{};
+        uint8_t pixels[64]{};
+        auto setValid=[&](int x,int y,int trust){
+            const int idx=4*y+x;
+            geom[idx]={.34f,0.f,0.f,1.f};
+            pixels[4*idx+0]=186; pixels[4*idx+1]=189; pixels[4*idx+2]=199;
+            pixels[4*idx+3]=uint8_t(trust);
+        };
+        setValid(0,0,255);
+        setValid(2,1,0);
+        setValid(2,2,0);
+        const GLuint col=createTexture2D(4,4,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,pixels);
+        const GLuint geo=createTexture2D(4,4,GL_RGBA16F,GL_RGBA,GL_FLOAT,geom);
+        float prevW=0.f,maxStep=0.f,wLow=0.f,wHigh=0.f;
+        for(int step=0;step<=16;++step){
+            const float x=0.375f+0.25f*(float(step)/16.f);
+            glUseProgram(cacheProg);
+            glUniform2f(glGetUniformLocation(cacheProg,"filterWant"),x,0.5f);
+            glUniform2f(glGetUniformLocation(cacheProg,"filterExt"),0.125f,0.125f);
+            const auto out=renderStereo(cacheProg,1,1,1,col,geo,.05f,0,0,0,false,0,0,1,col,geo);
+            const float wVal=float(out[3])/255.f;
+            if(step==0)wLow=wVal;
+            if(step==16)wHigh=wVal;
+            if(step>0){
+                require(wVal+0.02f>=prevW,"INV-5 bgCache weight regressed during monotone coverage sweep");
+                maxStep=std::max(maxStep,std::fabs(wVal-prevW));
+            }
+            prevW=wVal;
+        }
+        glDeleteTextures(1,&col);
+        glDeleteTextures(1,&geo);
+        glDeleteProgram(cacheProg);
+        std::printf("INFO INV-5 bgCache coverage sweep wLow=%.3f wHigh=%.3f maxStep=%.3f\n",wLow,wHigh,maxStep);
+        require(wLow<=0.01f && wHigh>=0.99f,"INV-5 bgCache endpoints out of range");
+        require(maxStep<=0.35f,"INV-5 bgCache coverage boundary had a hard-cut jump");
+    }
+
+    // INV-6: Spatial donor confidence continuity across exterior-agreement boundary.
+    // Varying exterior wall luminance smoothly across err2(original-ext) must ramp
+    // donor confidence continuously without a binary step pop at extMatch==0.25.
+    {
+        constexpr int W=128,H=64;
+        const float shift=0.05f;
+        const int occX=56,occTop=26,occBot=38;
+        pilivr::StereoProjector donorProj;
+        const GLuint depth=layeredDepth(W,H,[&](int x,int y){
+            return (x>=occX && x<occX+14 && y>=occTop && y<=occBot)?0.82f:0.34f;
+        });
+        float prevC=0.f,maxJump=0.f,cLow=1.f,cHigh=0.f;
+        // Exterior wall at x<occX has original=190; above/below rows vary ext from 120->190
+        // while donor feature at x=occX+2 has luminance 115 (err2(color-original) > 0.04).
+        for(int step=0;step<=35;++step){
+            const uint8_t extVal=uint8_t(120+step*2);
+            const GLuint rgb=waveRgb(W,H,[&](int x,int y){
+                if(x>=occX && x<occX+14 && y>=occTop && y<=occBot)return std::array<uint8_t,4>{30,30,30,255};
+                if(x<occX && (y<occTop || y>occBot))return std::array<uint8_t,4>{extVal,extVal,extVal,255};
+                if(x>=occX && x<occX+14 && (y<occTop || y>occBot))return std::array<uint8_t,4>{115,115,115,255};
+                return std::array<uint8_t,4>{190,190,190,255};
+            });
+            const GLuint view=donorProj.resolve(depth,shift,0,0,0,0,1.f,rgb);
+            require(view!=0,"INV-6 donor continuity projection");
+            donorProj.resolveDonors(rgb);
+            const GLuint donorTex=donorProj.donorTexture(0);
+            require(donorTex!=0,"INV-6 donor texture missing");
+            std::vector<float> donorData(size_t(W)*size_t(H)*4);
+            GLuint fbo=0; glGenFramebuffers(1,&fbo);
+            glBindFramebuffer(GL_FRAMEBUFFER,fbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,donorTex,0);
+            glReadPixels(0,0,W,H,GL_RGBA,GL_FLOAT,donorData.data());
+            glBindFramebuffer(GL_FRAMEBUFFER,0);
+            glDeleteFramebuffers(1,&fbo);
+            // Sample mid-reveal pixel on the left of the pillar (eye 0 reveal).
+            float bestC=0.f;
+            for(int x=occX-10;x<occX;++x){
+                const float c=donorData[(size_t(32)*size_t(W)+size_t(x))*4+2];
+                bestC=std::max(bestC,c);
+            }
+            if(step==0)cLow=bestC;
+            if(step==35)cHigh=bestC;
+            if(step>0){
+                require(bestC+0.02f>=prevC,"INV-6 donor confidence regressed during monotone sweep");
+                maxJump=std::max(maxJump,std::fabs(bestC-prevC));
+            }
+            prevC=bestC;
+            glDeleteTextures(1,&rgb);
+        }
+        glDeleteTextures(1,&depth);
+        std::printf("INFO INV-6 donor confidence sweep cLow=%.3f cHigh=%.3f maxJump=%.3f\n",cLow,cHigh,maxJump);
+        require(cLow<=0.05f && cHigh>=0.50f,"INV-6 donor sweep endpoints out of range");
+        require(maxJump<=0.25f,"INV-6 donor confidence had a hard-cut jump");
+    }
+
+    std::puts("PASS INV-1..INV-6 structural invariants (continuity, mirror symmetry, 1px line, fractional stripe, bgCache, donor)");
 }
 
 }  // namespace

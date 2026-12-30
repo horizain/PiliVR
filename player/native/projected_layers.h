@@ -66,7 +66,7 @@ bool bgCacheFootprint(highp sampler2D geom,vec2 want,float dBg,ivec2 dims,
             coverage+=w;
         }
     }
-    return coverage>=0.50 && total>1e-4;
+    return coverage>0.25 && total>1e-4;
 }
 
 bool blendBgCache(highp sampler2D col,ivec2 dims,ivec2 i0,vec4 weights,float coverage,float total,
@@ -83,7 +83,8 @@ bool blendBgCache(highp sampler2D col,ivec2 dims,ivec2 i0,vec4 weights,float cov
     }
     tempCol=colSum/total;
     float extLock=smoothstep(0.20,0.65,trust);
-    tempW=clamp((total/max(coverage,1e-4))*extLock,0.0,1.0);
+    float covW=smoothstep(0.25,0.50,coverage);
+    tempW=clamp((total/max(coverage,1e-4))*extLock*covW,0.0,1.0);
     return true;
 }
 
@@ -195,9 +196,11 @@ vec3 correctExteriorFringe(highp sampler2D img,highp sampler2D surface,highp sam
 }
 
 #if !defined(PILI_PROJECTED_EYES) && !defined(PILI_GUIDED_EYES)
-bool donorColorSafe(vec3 value,vec3 exterior,vec3 foreground){
+float donorColorSafety(vec3 value,vec3 exterior,vec3 foreground){
     float contrast=err2(foreground-exterior);
-    return contrast<=0.04 || err2(value-foreground)>=min(0.035,0.16*contrast);
+    float thresh=min(0.035,0.16*contrast);
+    return mix(1.0,smoothstep(0.75*thresh,1.25*thresh,err2(value-foreground)),
+               smoothstep(0.025,0.055,contrast));
 }
 #endif
 
@@ -269,17 +272,19 @@ void sampleSpatialDonor(highp sampler2D img,vec4 donor,ivec2 at,ivec2 grid,vec2 
             vec3 upper=textureLod(img,vec2(want.x,rows.x),0.0).rgb;
             vec3 lower=textureLod(img,vec2(want.x,rows.y),0.0).rgb;
             float agreement=1.0-smoothstep(0.006,0.030,err2(upper-lower));
-            if(donorColorSafe(upper,donorExterior,donorForeground) &&
-               donorColorSafe(lower,donorExterior,donorForeground)){
+            float safe=min(donorColorSafety(upper,donorExterior,donorForeground),
+                           donorColorSafety(lower,donorExterior,donorForeground));
+            if(safe>1e-3){
                 spatialFill=mix(upper,lower,abs(donor.x)/(abs(donor.x)+abs(donor.y)));
-                spatialW=min(donor.z,agreement);
+                spatialW=min(donor.z,agreement)*safe;
             }
         }else{
             vec3 value=textureLod(img,vec2(want.x,donor.x!=0.0?rows.x:rows.y),0.0).rgb;
             float continuity=1.0-smoothstep(0.004,0.020,err2(value-donorExterior));
-            if(donorColorSafe(value,donorExterior,donorForeground)){
+            float safe=donorColorSafety(value,donorExterior,donorForeground);
+            if(safe>1e-3){
                 spatialFill=value;
-                spatialW=min(donor.z,0.55*continuity);
+                spatialW=min(donor.z,0.55*continuity)*safe;
             }
         }
     }
@@ -318,10 +323,11 @@ void scanBackgroundDonors(highp sampler2D img,highp sampler2D surface,highp samp
             float vDiff=err2(cs-cc);
             float extMatch=1.0-smoothstep(0.008,0.055,err2(c1-extAtDonor));
             vec3 sideColor=0.5*(cs+cc);
-            if(err2(sideColor-baseCol)>0.04 && extMatch<=0.25)continue;
+            float colorGate=mix(1.0-smoothstep(0.025,0.055,err2(sideColor-baseCol)),1.0,extMatch);
+            if(colorGate<=1e-3)continue;
             float vStable=1.0-smoothstep(0.002,0.025,vDiff);
             float dConf=1.0-smoothstep(0.010,0.035,abs(dm2-dBg));
-            float conf=vStable*dConf*(0.15+0.85*extMatch);
+            float conf=vStable*dConf*colorGate*(0.15+0.85*extMatch);
             if(conf<=0.05)continue;
             sideFound[si]=true;
             sideCol[si]=sideColor;

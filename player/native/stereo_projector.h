@@ -963,6 +963,7 @@ Candidate findDonor(ivec2 at,int e,int direction,float sideK,float wantX,float f
     Candidate result=Candidate(0.0,0.0,vec3(0.0),false);
     bool hasPathBg=false,hasPathExt=false;
     vec3 lastPathBg=vec3(0.0),lastPathExt=vec3(0.0);
+    float pathTrust=1.0;
     int cachedY=-1;
     float cachedPhys=0.0;
     vec3 cachedRgb=vec3(0.0);
@@ -975,9 +976,13 @@ Candidate findDonor(ivec2 at,int e,int direction,float sideK,float wantX,float f
         bool exteriorDepthOk=abs(physicalDisp(vec2(anchorX,float(y)))-bg)<=0.035;
         if(exteriorDepthOk){
             ext=rgbAt(anchorX,y);
-            if(hasPathExt && err2(ext-lastPathExt)>0.025){
-                result.blocked=true;
-                break;
+            if(hasPathExt){
+                float extStep=err2(ext-lastPathExt);
+                pathTrust*=1.0-smoothstep(0.010,0.055,extStep);
+                if(pathTrust<=1e-3){
+                    result.blocked=true;
+                    break;
+                }
             }
             hasPathExt=true;
             lastPathExt=ext;
@@ -990,10 +995,14 @@ Candidate findDonor(ivec2 at,int e,int direction,float sideK,float wantX,float f
         vec3 cs=cachedY==y?cachedRgb:rgbAt(wantX,y);
         vec3 cc=rgbAt(wantX,nextY);
         float vDiff=err2(cs-cc);
-        if((abs(phys2-bg)<=0.035 && vDiff>0.025) ||
-           (hasPathBg && err2(cs-lastPathBg)>0.025)){
-            result.blocked=true;
-            break;
+        float bgStep=max(abs(phys2-bg)<=0.035?vDiff:0.0,
+                         hasPathBg?err2(cs-lastPathBg):0.0);
+        if(bgStep>0.010){
+            pathTrust*=1.0-smoothstep(0.010,0.055,bgStep);
+            if(pathTrust<=1e-3){
+                result.blocked=true;
+                break;
+            }
         }
         hasPathBg=true;
         lastPathBg=cs;
@@ -1009,14 +1018,17 @@ Candidate findDonor(ivec2 at,int e,int direction,float sideK,float wantX,float f
                abs(physicalDisp(vec2(footprintX,float(nextY)))-bg)>0.035 ||
                !reprojectionOk(footprintX,y,e,sideK,endDepth))continue;
         }
-        if(contrast>0.04 &&
-           min(err2(cs-foreground),err2(cc-foreground))<min(0.035,0.16*contrast))continue;
+        float fgThresh=min(0.035,0.16*contrast);
+        float fgDist=min(err2(cs-foreground),err2(cc-foreground));
+        float fgGate=mix(1.0,smoothstep(0.75*fgThresh,1.25*fgThresh,fgDist),smoothstep(0.025,0.055,contrast));
+        if(fgGate<=1e-3)continue;
         vec3 color=0.5*(cs+cc);
         float extMatch=1.0-smoothstep(0.008,0.055,err2(original-ext));
-        if(err2(color-original)>0.04 && extMatch<=0.25)continue;
+        float colorGate=mix(1.0-smoothstep(0.025,0.055,err2(color-original)),1.0,extMatch);
+        if(colorGate<=1e-3)continue;
         float vStable=1.0-smoothstep(0.002,0.025,vDiff);
         float dConf=1.0-smoothstep(0.010,0.035,abs(phys1-bg));
-        float confidence=vStable*dConf*(0.15+0.85*extMatch);
+        float confidence=vStable*dConf*fgGate*colorGate*min(pathTrust,0.15+0.85*extMatch);
         if(confidence<=max(0.05,result.confidence))continue;
 
         result.dy=float(direction*j);
@@ -1029,18 +1041,20 @@ Candidate findDonor(ivec2 at,int e,int direction,float sideK,float wantX,float f
     return result;
 }
 
-bool stableOneSided(Candidate donor,ivec2 at,int eye,float sideK,float wantX,float bg){
-    if(donor.dy==0.0 || abs(donor.dy)>28.0)return false;
+float oneSidedStability(Candidate donor,ivec2 at,int eye,float sideK,float wantX,float bg){
+    if(donor.dy==0.0 || abs(donor.dy)>28.0)return 0.0;
     int direction=donor.dy<0.0?-1:1;
     int y=at.y+int(donor.dy);
-    if(y+4*direction<0 || y+4*direction>=dims.y)return false;
+    if(y+4*direction<0 || y+4*direction>=dims.y)return 0.0;
+    float stab=1.0;
     for(int k=2;k<=4;k+=2){
         int testY=y+k*direction;
         float d=physicalDisp(vec2(wantX,float(testY)));
-        if(abs(d-bg)>0.035 || !reprojectionOk(wantX,testY,eye,sideK,d) ||
-           err2(rgbAt(wantX,testY)-donor.rgb)>0.008)return false;
+        if(abs(d-bg)>0.035 || !reprojectionOk(wantX,testY,eye,sideK,d))return 0.0;
+        stab=min(stab,1.0-smoothstep(0.004,0.012,err2(rgbAt(wantX,testY)-donor.rgb)));
+        if(stab<=1e-3)return 0.0;
     }
-    return true;
+    return stab;
 }
 
 vec4 donorAt(ivec2 at,int e,float visible,float reach,float sideK){
@@ -1068,8 +1082,9 @@ vec4 donorAt(ivec2 at,int e,float visible,float reach,float sideK){
     }else if(!upper.blocked && !lower.blocked){
         Candidate single=upper.dy!=0.0?upper:lower;
         float edgeSafe=1.0-smoothstep(0.004,0.020,err2(single.rgb-original));
-        if(edgeSafe>0.0 && stableOneSided(single,at,e,sideK,wantX,bg))
-            confidence=0.55*single.confidence*edgeSafe;
+        float stab=edgeSafe>0.0?oneSidedStability(single,at,e,sideK,wantX,bg):0.0;
+        if(stab>0.0)
+            confidence=0.55*single.confidence*edgeSafe*stab;
     }
     return vec4(upper.dy,lower.dy,confidence,bg);
 }

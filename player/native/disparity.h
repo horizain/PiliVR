@@ -494,7 +494,6 @@ struct Disparity {
     // reject wide torsos while confirming narrow limb plateaus without vertical
     // shear or halo wobble.
     static constexpr float kNarrowLiftGain = 0.68f;
-    static constexpr float kNarrowLiftGainLdi = 0.96f;
     static void narrowProtectRadii(float dx,int w,int outR[4]){
         const float rLip=0.25f/std::max(dx,1.e-6f);
         constexpr float kMults[4]={1.00f,1.32f,1.65f,1.98f};
@@ -797,7 +796,7 @@ struct Disparity {
         // are lifted toward remCopy via LipUpper(P). Pointwise max of two (dx, dy)-
         // Lipschitz surfaces strictly preserves both slope bounds everywhere.
         narrowProtectStage(remCopy.data(),surface.data(),width,height,dx,dy,guide,
-                           skipWidthCap?kNarrowLiftGainLdi:kNarrowLiftGain);
+                           kNarrowLiftGain);
         return surface.data();
     }
 
