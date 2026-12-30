@@ -304,8 +304,8 @@ public:
 struct DepthTimeline {
     int64_t lastPts=0, submittedPts=0;
     uint64_t sequence=0;
-    bool discontinuity(int64_t pts) const {
-        return pts>0 && lastPts>0 && (pts<lastPts || pts-lastPts>200000000);
+    bool discontinuity(int64_t pts,bool epochTracked=false) const {
+        return pts>0 && lastPts>0 && (pts<lastPts || (!epochTracked && pts-lastPts>200000000));
     }
     bool due(int64_t pts,bool throttle,bool paused) const {
         if(!submittedPts || !pts || paused) return true;
@@ -324,6 +324,87 @@ struct DepthTimeline {
     }
 };
 
+// The decoder clock can skip several pictures without crossing a shot.
+// Use the encoded period for VOD. A moving average of callbacks can learn
+// a dropped-frame cadence and subsequently accept a non-adjacent pair.
+inline int64_t vodPeriodNs(float fps,bool normal){
+    return normal && fps>=23.f && fps<=30.1f ? int64_t(1.e9/fps+.5) : 0;
+}
+inline int64_t measuredPeriodNs(int64_t old,int64_t delta,int64_t nominal){
+    if(nominal)return nominal;
+    if(delta<1000000 || delta>200000000)return old;
+    return old?std::llround(.8*double(old)+.2*double(delta)):delta;
+}
+inline bool consecutivePictures(int64_t delta,int64_t period){
+    return delta>0 && delta<=200000000 && (!period || (delta>=period/2 && delta<=period*3/2));
+}
+
+// A generation alone identifies a shot, not an image. PTS can repeat
+// (pause, re-latch, decoder clock change), and sequence resets on seek.
+struct DepthTicket {
+    uint64_t generation=0,sequence=0;
+    int64_t pts=0,capturedNs=0,submittedNs=0;
+    explicit operator bool() const {return generation && sequence && pts>0;}
+    bool identifies(const DepthFrame& d) const {
+        return *this && generation==d.generation && sequence==d.sequence &&
+            pts==d.pts && capturedNs==d.capturedNs;
+    }
+    // At most one extra decoder interval. Neither a poll nor a late PBO
+    // restarts the deadline. The existing slot continues owning its RGB.
+    bool pending(int64_t now,int64_t incomingNs,int64_t period) const {
+        return *this && period>0 && submittedNs>0 && now>=submittedNs &&
+            now-submittedNs<2*period && now>=incomingNs && now-incomingNs<period;
+    }
+};
+enum class DepthMatch { Missing, Exact, Previous };
+struct DepthBinding {
+    DepthTicket output{},previous{};
+    const std::vector<uint8_t>* guide=nullptr;
+    int64_t period=0;
+    bool allowWarp=false;
+
+    // Previous only authorizes checking an adjacent warp. The renderer
+    // must still verify correspondence and actually run the two-way warp.
+    DepthMatch match(const DepthFrame& d,int w,int h,int64_t pts) const {
+        if(!output || output.pts!=pts || !d.ok || d.w!=w || d.h!=h ||
+           !guide || w<=0 || h<=0 || d.raw.size()!=size_t(w)*h ||
+           d.rgba.size()!=d.raw.size()*4 || guide->size()!=d.rgba.size())
+            return DepthMatch::Missing;
+        if(output.identifies(d) && *guide==d.rgba)return DepthMatch::Exact;
+        if(allowWarp && previous.identifies(d) && output.generation==d.generation &&
+           output.sequence==d.sequence+1 && output.capturedNs>d.capturedNs &&
+           period>0 && consecutivePictures(pts-d.pts,period))
+            return DepthMatch::Previous;
+        return DepthMatch::Missing;
+    }
+};
+
+// Verify flow at the mapped position using the original adjacent guides.
+// When FRC is off there is no motion readback. Require a close stationary
+// match before requesting direct forward/reverse flow on the GPU.
+template<class Flow>
+inline bool verifyDepthPair(const DepthFrame& old,const std::vector<uint8_t>& current,
+                            int x0,int y0,int x1,int y1,Flow flow){
+    const int w=old.w,h=old.h;
+    if(x0<0 || y0<0 || x1>w || y1>h || w<=0 || h<=0 ||
+       old.rgba.size()!=size_t(w)*h*4 || current.size()!=old.rgba.size())return false;
+    int total=0,good=0;
+    for(int y=y0+4;y<y1;y+=8)for(int x=x0+4;x<x1;x+=8){
+        ++total;
+        const auto f=flow(x,y,false);
+        if(!(std::abs(f.x)<=128.f && std::abs(f.y)<=128.f))continue;
+        const int xx=x+int(std::round(f.x*w/960.f)),yy=y+int(std::round(f.y*h/536.f));
+        if(xx<x0 || xx>=x1 || yy<y0 || yy>=y1)continue;
+        const auto b=flow(xx,yy,true);
+        const float dx=f.x+b.x,dy=f.y+b.y;
+        if(!(dx*dx+dy*dy<=9.f))continue;
+        const auto* a=old.rgba.data()+4*(y*w+x);
+        const auto* c=current.data()+4*(yy*w+xx);
+        if(std::max({std::abs(a[0]-c[0]),std::abs(a[1]-c[1]),std::abs(a[2]-c[2])})<=30)++good;
+    }
+    return total>=64 && good*10>=7*total;
+}
+
 enum class DepthRequest { Infer, Reproject };
 
 // Only the mailbox is shared. Timeline, anchor and counters belong to
@@ -335,6 +416,8 @@ struct DepthStream {
     DepthQueue depthQueue;
     DepthTimeline timeline;
     Packet anchor;
+    DepthTicket submitted{};
+    DepthMatch match=DepthMatch::Missing;
     bool anchorFresh=false;
     float ageMs=-1.f;
     struct DepthStats {
@@ -349,6 +432,8 @@ struct DepthStream {
         depthQueue.invalidate();
         anchor.ok=anchorFresh=false;
         timeline={};
+        submitted={};
+        match=DepthMatch::Missing;
         ageMs=-1.f;
     }
 
@@ -357,7 +442,7 @@ struct DepthStream {
     float sample(const std::vector<uint8_t>& rgba,int w,int h,int64_t pts,Clock::time_point started,
                  bool paused,bool throttle,bool inspect,bool redraw=false,
                  int64_t renderPts=0,bool cutBeforeSubmit=false,bool motion=false,
-                 DepthRequest request=DepthRequest::Infer){
+                 DepthRequest request=DepthRequest::Infer,const DepthBinding* binding=nullptr){
         const auto ns=[](Clock::time_point t){
             return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
         };
@@ -367,16 +452,23 @@ struct DepthStream {
             if(anchor.ok) ++stats.received;
             else ++stats.failed;
         }
+        const int64_t outputPts=renderPts>0?renderPts:pts;
+        const auto selectTime=ns(Clock::now());
+        match=DepthMatch::Missing;
+        if(binding && depthQueue.current(binding->output.generation))
+            match=binding->match(anchor,w,h,outputPts);
         // A buffered frame still belongs to the preceding shot. Consume its
         // completed depth before resetting the worker for this new input.
         if(cutBeforeSubmit) depthQueue.invalidate();
-        if(request!=DepthRequest::Reproject && !redraw && timeline.due(pts,throttle,paused)){
+        if(!redraw)submitted={};
+        if(request!=DepthRequest::Reproject && !redraw && (binding || timeline.due(pts,throttle,paused))){
             const auto result=depthQueue.submit([&](Packet& job){
                 job.sequence=++timeline.sequence;
                 job.w=w; job.h=h;
                 job.pts=pts; job.capturedNs=ns(started);
                 job.inspect=inspect; job.paused=paused; job.motion=motion;
                 job.rgba=rgba;
+                submitted={job.generation,job.sequence,job.pts,job.capturedNs,ns(Clock::now())};
             });
             if(result==DepthQueue::Submitted::Dropped) ++stats.dropped;
             else {
@@ -386,11 +478,17 @@ struct DepthStream {
             }
         }
         timeline.lastPts=pts;
-        const float weight=DepthTimeline::weight(anchor,w,h,renderPts>0?renderPts:pts,ns(Clock::now()),paused,ageMs);
+        // A verified frame has binary validity. Wall age stays observable
+        // but cannot animate convergence or attenuate a matched disparity.
+        float weight;
+        if(binding){
+            ageMs=anchor.ok?float(std::max<int64_t>(0,selectTime-anchor.capturedNs))*1e-6f:-1.f;
+            weight=match==DepthMatch::Missing?0.f:1.f;
+        }else weight=DepthTimeline::weight(anchor,w,h,outputPts,selectTime,paused,ageMs);
         if(weight>0.f){
             if(!anchorFresh) ++stats.reused;
             stats.maxAgeMs=std::max(stats.maxAgeMs,ageMs);
-        }else if(anchor.ok) ++stats.expired;
+        }else if(anchor.ok && (!binding || binding->output)) ++stats.expired;
         return weight;
     }
 };

@@ -40,7 +40,7 @@ def main():
             env.pop("PILIVR_XRAY_DIR", None)
         cxx = os.getenv("CXX", "c++")
         for name in ("StageBQualityTest", "SpaceDepthTest", "CommercialDepthAuditTest",
-                     "DepthCadenceTest", "StereoPlaybackTraceTest", "StereoJbuTest"):
+                     "DepthCadenceTest", "StereoPlaybackTraceTest", "CameraSchedulingTest", "StereoJbuTest"):
             print(f"Building {name}", flush=True)
             exe = Path(tmp) / name
             gpu = name in ("DepthCadenceTest", "StereoJbuTest")
