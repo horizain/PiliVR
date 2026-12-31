@@ -33,6 +33,7 @@ class CameraLayers {
     int64_t lastPts=-1;
     uint64_t version=0;
     GLuint source=0,map=0;
+    std::array<float,4> activeRect{0.f,0.f,1.f,1.f};
 
     static GLuint compile(GLenum type,const char* src){
         GLuint shader=glCreateShader(type);
@@ -270,6 +271,14 @@ public:
         for(int unit=5;unit>=0;--unit)bind(unit,0);
         lastPts=frame.pts;
         source=frame.rgb;map=frame.depth;version=frame.version;
+        // Detection samples the depth grid. Only the detected bar edges
+        // need a half-cell guard against rounding into the original bars.
+        activeRect=frame.active;
+        for(int axis=0;axis<2;++axis){
+            const float guard=.5f/float(axis?h:w);
+            if(activeRect[axis]>0.f)activeRect[axis]+=guard;
+            if(activeRect[axis+2]<1.f)activeRect[axis+2]-=guard;
+        }
         return true;
     }
 
@@ -279,9 +288,10 @@ public:
               const std::array<float,4>& crop,float shift,float conv,
               float hpX=0.f,float hpY=0.f,int edgeMode=0,float fadeStrength=.16f)const{
         glUseProgram(pEyes);
-        bind(0,rgb);bind(1,field);bind(2,front);bind(3,image[0].up);
+        bind(0,rgb);bind(1,field);bind(2,front);bind(3,image[0].up);bind(4,source);
         glBindBufferBase(GL_UNIFORM_BUFFER,1,fit);
         glUniform4fv(0,1,crop.data());
+        glUniform4fv(5,1,activeRect.data());
         glUniform2f(2,hpX,std::clamp(hpY,-.25f*shift,.25f*shift));
         const float fade=edgeMode==1?std::clamp(fadeStrength/.16f,0.f,8.f):0.f;
         glUniform2f(3,std::max(.025f*fade,1.e-5f),std::max(.03f*fade,1.e-5f));
@@ -293,7 +303,7 @@ public:
             glDrawArrays(GL_TRIANGLES,0,3);
         }
         glBindBufferBase(GL_UNIFORM_BUFFER,1,0);
-        for(int unit=3;unit>=0;--unit)bind(unit,0);
+        for(int unit=4;unit>=0;--unit)bind(unit,0);
     }
 };
 

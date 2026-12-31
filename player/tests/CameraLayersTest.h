@@ -5,10 +5,11 @@
 namespace cameraTest {
 using pilivr::CameraLayers;
 inline std::vector<uint8_t> draw(CameraLayers& renderer,GLuint rgb,int width,int height,
-                                 float shift,float conv,float headY=0.f){
+                                 float shift,float conv,float headY=0.f,
+                                 std::array<float,4> crop={0,0,1,1},int edgeMode=0){
     Target target(width*2,height);
     glDisable(GL_BLEND);
-    renderer.draw(rgb,width,height,width,height,{0,0,1,1},shift,conv,0.f,headY);
+    renderer.draw(rgb,width,height,width,height,crop,shift,conv,0.f,headY,edgeMode);
     std::vector<uint8_t> rows(width*height*8);
     glReadPixels(0,0,width*2,height,GL_RGBA,GL_UNSIGNED_BYTE,rows.data());
     checkGl("camera eye readback");
@@ -18,6 +19,65 @@ inline std::vector<uint8_t> draw(CameraLayers& renderer,GLuint rgb,int width,int
                          rows.begin()+(height-1-y)*stride);
     }
     return rows;
+}
+
+inline void activeFrame(){
+    // Depth extends across the bars at a bright vertical occlusion. The
+    // detector sees one sample per four source pixels, missing the last
+    // black row. Keep the dim bar and the embedded caption at zero disparity.
+    constexpr int W=512,H=288,w=W/4,h=H/4;
+    CameraLayers layers;
+    const auto depth=layeredDepth(w,h,[](int x,int){return x<w/2?.50f:.94f;});
+    for(bool pillar:{false,true}){
+        const int bar=(pillar?W:H)/8+1;
+        const int cut=pillar?W/16:0,outW=W-2*cut;
+        const std::array<float,4> crop{float(cut)/W,0.f,float(outW)/W,1.f};
+        const std::array<float,4> active=pillar?std::array<float,4>{.125f,0,.875f,1}
+                                               :std::array<float,4>{0,.125f,1,.875f};
+        auto outside=[&](int x,int y){return pillar?(x<bar || x>=W-bar):(y<bar || y>=H-bar);};
+        std::vector<uint8_t> src(W*H*4,255);
+        for(int y=0;y<H;++y)for(int x=0;x<W;++x){
+            const bool caption=x>W/2-5 && x<W/2+6 && y>H-22 && y<H-15;
+            const int shade=(pillar?x<W/2:y<H/2)?0:12;
+            const int v=outside(x,y)?(caption?212:shade):(x<W/2?230:80);
+            for(int c=0;c<3;++c)src[4*(y*W+x)+c]=uint8_t(v);
+        }
+        const auto rgb=createTexture2D(W,H,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,src.data());
+        require(layers.prepare({rgb,depth,W,H,w,h,0,1,true,0,active}),"bar prepare");
+        for(float headY:{-.012f,.012f}){
+            const auto out=draw(layers,rgb,outW,H,.0625f,.125f,headY,crop);
+            int worst=0,count=0;
+            for(int eye:{0,1})for(int y=0;y<H;++y)for(int x=cut;x<W-cut;++x){
+                if(!outside(x,y))continue;
+                auto px=wavePixel(out,outW,eye,x-cut,y);
+                int error=0;
+                for(int c=0;c<3;++c)error=std::max(error,std::abs(px[c]-src[4*(y*W+x)+c]));
+                worst=std::max(worst,error);
+                count+=error>1;
+            }
+            require(count==0,"bar leakage pixels="+std::to_string(count)+" max="+std::to_string(worst));
+            require(wavePixel(out,outW,0,outW/2,H/2)[0]>wavePixel(out,outW,1,outW/2,H/2)[0]+80,
+                    "active frame lost stereo separation");
+        }
+        // draw() can receive a separate sharpened texture. Its edge ringing
+        // must not replace the decoded pixels, even with edge fading enabled.
+        std::fill(src.begin(),src.end(),255);
+        const auto sharp=createTexture2D(W,H,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,src.data());
+        const auto faded=draw(layers,sharp,outW,H,.0625f,.125f,0.f,crop,1);
+        for(int eye:{0,1}){
+            const int x=pillar?outW-6:outW/2,y=pillar?H/2:H-4;
+            const int a=faded[4*(y*2*outW+eye*outW+x)+3];
+            const int grey=wavePixel(faded,outW,eye,x,y)[1];
+            require(a>0 && a<255 && std::abs(grey*255-12*a)<=255,"bar fade or raw RGB lost");
+        }
+        require(layers.prepare({rgb,depth,W,H,w,h,33333333,2,false}),"full frame after bars");
+        const auto full=draw(layers,sharp,W,H,.0625f,.125f);
+        require(wavePixel(full,W,0,W/12,8)[0]>=254,"stale bar mask after the detector returned full");
+        glDeleteTextures(1,&sharp);
+        glDeleteTextures(1,&rgb);
+    }
+    glDeleteTextures(1,&depth);
+    std::puts("PASS camera letterbox, caption, crop, pillarbox, vertical head motion, raw RGB and fade");
 }
 
 inline void registeredMotion(){
@@ -557,6 +617,7 @@ inline void observationReplacement(){
 
 
 inline void unit(){
+    activeFrame();
     registeredMotion();
     independentMotion();
     horizontalContour();

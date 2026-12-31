@@ -711,14 +711,16 @@ layout(binding=0) uniform highp sampler2D movie;
 layout(binding=1) uniform highp sampler2D field;
 layout(binding=2) uniform highp sampler2D front;
 layout(binding=3) uniform highp sampler2D clean;
+layout(binding=4) uniform highp sampler2D original;
 layout(std140,binding=1) uniform Fit {vec4 phase;};
 layout(location=0) uniform vec4 rect;
 layout(location=1) uniform vec4 uProjection;
 layout(location=2) uniform vec2 parallax;
 layout(location=3) uniform vec2 edgeFade;
 layout(location=4) uniform vec2 origin;
+layout(location=5) uniform vec4 activeRect;
 // PILI PROJECTION MATH
-vec2 bound(vec2 p){return clamp(p,rect.xy,rect.xy+rect.zw);}
+vec2 bound(vec2 p){return clamp(p,max(rect.xy,activeRect.xy),min(rect.xy+rect.zw,activeRect.zw));}
 float colourDistance(vec3 a,vec3 b){
     vec3 d=abs(a-b);
     return max(d.r,max(d.g,d.b));
@@ -757,6 +759,14 @@ vec3 resolvedBackground(vec2 p,vec2 f,vec2 b,vec3 visible,vec4 wall){
 }
 void main(){
     vec2 p=rect.xy+uv*rect.zw;
+    vec2 fade=smoothstep(vec2(0.),edgeFade,min(uv,1.-uv));
+    float alpha=fade.x*fade.y;
+    // Bars are part of the decoded picture, including burned-in captions.
+    // Keep them at zero disparity and out of the background fill path.
+    if(any(lessThan(p,activeRect.xy)) || any(greaterThanEqual(p,activeRect.zw))){
+        color=vec4(textureLod(original,p,0.).rgb*alpha,alpha);
+        return;
+    }
     float offset=uProjection.x;
     vec2 ray=vec2(offset+parallax.x,-parallax.y)*rect.zw;
     vec4 g=textureLod(field,p,0.);
@@ -811,8 +821,6 @@ void main(){
     float mask=1.-smoothstep(.0,.008,max(outside,margin-distanceToEdge));
     float noise=fract(52.9829189*fract(dot(floor(gl_FragCoord.xy-origin),vec2(.06711056,.00583715))))-.5;
     rgb=clamp(mask*(rgb+noise/255.),0.,1.);
-    vec2 fade=smoothstep(vec2(0.),edgeFade,min(uv,1.-uv));
-    float alpha=fade.x*fade.y;
     color=vec4(rgb*alpha,alpha);
 }
 )glsl";
