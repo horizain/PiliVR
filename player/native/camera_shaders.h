@@ -15,11 +15,63 @@ layout(binding=0) uniform highp sampler2D depthMap;
 layout(binding=1) uniform highp sampler2D movie;
 layout(rgba16f,binding=0) writeonly uniform highp image2D field;
 layout(location=0) uniform int radius;
-const int pad=32;
+const int pad=32+2; // maximum radius and the two neighbours for sectionDepth
+const float fullEdgeSpan=.14;
 // A depth sample and three luma observations on the same camera column.
 shared vec4 strip[64+2*pad];
+shared float sectionDepth[64+2*pad];
 float luma(vec2 p){
     return dot(textureLod(movie,p,0.).rgb,vec3(.25,.5,.25));
+}
+// Reject an isolated reversal inside a ramp when finding the support
+// interval. Neither a thin feature nor its physical depth is removed
+// from the range, slope measurements or the actual plateau fit.
+float medianDepth(int i){
+    vec2 a=vec2(strip[i-2].x,strip[i+1].x);
+    vec2 b=vec2(strip[i-1].x,strip[i+2].x);
+    vec2 low=min(a,b),high=max(a,b);
+    float l=max(low.x,low.y),h=min(high.x,high.y);
+    return clamp(strip[i].x,min(l,h),max(l,h));
+}
+// A single edge has one orientation. In a trough both directions may
+// climb, even though neither starts with a descent. Use the first
+// resolved excursion on either side to orient the section. Stop before
+// the return slope on each side, including a return across a thin ridge.
+ivec2 connectedSection(int center){
+    vec2 low=vec2(sectionDepth[center]),high=low;
+    vec2 relief=vec2(0.);
+    ivec2 up=ivec2(radius+1),down=up;
+    for(int k=1;k<=radius;k++){
+        vec2 v=vec2(sectionDepth[center-k],sectionDepth[center+k]);
+        low=min(low,v);
+        high=max(high,v);
+        // Largest ordered rise and fall along increasing camera X.
+        // Walking left reverses the order of the two samples.
+        relief=max(relief,max(high-v,v.yx-low.yx));
+        up=mix(up,min(up,ivec2(k)),greaterThan(v-low,vec2(.055)));
+        down=mix(down,min(down,ivec2(k)),greaterThan(high-v,vec2(.055)));
+    }
+    // The extremal samples can straddle the centre. A small ripple on
+    // one lip must not cut off the other lip. Confirm a return across
+    // the midpoint, or an independently resolved edge, before using the
+    // original onset distances to exclude an intervening surface.
+    relief=max(relief,high.yx-low);
+    if(min(relief.x,relief.y)<min(.5*max(relief.x,relief.y),fullEdgeSpan))
+        return ivec2(-radius,radius);
+    // A positive slope falls to the left and rises to the right.
+    int positive=min(down.x,up.y),negative=min(up.x,down.y);
+    if(positive==negative){
+        if(positive>radius)return ivec2(-radius,radius);
+        float diff=sectionDepth[center+positive]-sectionDepth[center-positive];
+        // In the middle of a thin slot (or strip), accept both lips,
+        // but still stop at the next reversal beyond each lip.
+        if(abs(diff)<.055){
+            ivec2 stop=up.x==positive?down:up;
+            return ivec2(1-stop.x,stop.y-1);
+        }
+        if(diff>0.)negative++;else positive++;
+    }
+    return positive<negative?ivec2(1-up.x,down.y-1):ivec2(1-down.x,up.y-1);
 }
 void main(){
     ivec2 p=ivec2(gl_GlobalInvocationID.xy),size=imageSize(field);
@@ -32,19 +84,22 @@ void main(){
                       luma(q-dy),luma(q),luma(q+dy));
     }
     barrier();
+    for(int i=lane+2;i<64+2*pad-2;i+=64)sectionDepth[i]=medianDepth(i);
+    barrier();
     if(p.x>=size.x)return;
     int center=lane+pad;
     float z=strip[center].x,lo=z,hi=z,rise=0.;
-    // Fit the plateaux over the full projection radius. Judge continuity
-    // closer to this ray so a distant return edge cannot split a ramp.
+    // The same support must determine the range, ramp test and both
+    // weighted plateaux. A hidden third surface must not move the pivot.
+    ivec2 section=connectedSection(center);
     float step2=0.,localStep=0.,line=0.;
     vec2 travel=vec2(0.);
-    float prev=strip[center-radius].x;
-    for(int k=-radius;k<=radius;k++){
+    float prev=strip[center+section.x].x;
+    for(int k=section.x;k<=section.y;k++){
         vec4 current=strip[center+k];
         float v=current.x,delta=v-prev;
         float radiusFraction=abs(float(k))/float(radius);
-        if(k>=2-radius){
+        if(k>=section.x+2){
             // Use the same centred two-texel footprint for RGB and depth.
             // A subpixel shift can split a contrast over adjacent samples.
             float local=1.-smoothstep(.40,.75,abs(float(k)-1.)/float(radius));
@@ -88,7 +143,7 @@ void main(){
     lo=min(lo,mix(z,min(extrema.x,other.x),across));
     hi=max(hi,mix(z,max(extrema.y,other.y),across));
     rise=max(rise,.54*vertical);
-    float edge=smoothstep(.065,.14,hi-lo)*smoothstep(.024,.058,rise);
+    float edge=smoothstep(.065,fullEdgeSpan,hi-lo)*smoothstep(.024,.058,rise);
     if(edge>0.){
         // Reconstruct BOTH surfaces in the camera. A categorical choice
         // of a winning link here would change the depth of the entire
@@ -99,7 +154,7 @@ void main(){
         // towards the middle. Prefer support on the flat side of each lip.
         float span=hi-lo;
         vec2 total=vec2(0.),weight=vec2(0.);
-        for(int k=-radius;k<=radius;k++){
+        for(int k=section.x;k<=section.y;k++){
             float d=strip[center+k].x;
             float t=float(k)/float(radius);
             float spatial=(1.-t*t)/(1.+.13*float(k*k));
@@ -190,20 +245,32 @@ void main(){
     if(resolveSlope!=0)v=resolveSurface(v,i,size);
     if(v.a<.95){
         vec2 sums=vec2(0.),weights=vec2(0.);
+        float evidence=0.;
         for(int j=-1;j<=1;j++)for(int k=-1;k<=1;k++){
             if(k==0 && j==0)continue;
             ivec2 q=clamp(i+ivec2(k,j)*stride,ivec2(0),size-1);
             vec4 n=texelFetch(field,q,0);
             float span=max(n.g-n.r,0.);
             vec2 diff=abs(n.gr-v.b);
-            vec2 weight=1.-smoothstep(vec2(.025),vec2(.04+.18*span),diff);
-            weight*=smoothstep(.055,.125,span)/(k*k+j*j==1?1.:2.);
+            float limit=.04+.18*span;
+            vec2 weight=1.-smoothstep(vec2(.025),vec2(limit),diff);
+            // A path may already have crossed to the other lip of this
+            // pair. Reject an intervening surface unrelated to either lip
+            // or the local material, even if the endpoints agree.
+            float mid=texelFetch(field,i+(q-i)/2,0).b;
+            vec2 lip=abs(n.rg-mid);
+            float mismatch=min(abs(mid-v.b),min(lip.x,lip.y));
+            weight*=(1.-smoothstep(.025,limit,mismatch))*smoothstep(.055,.125,span);
+            evidence+=weight.r+weight.g;
+            if(k*k+j*j==2)weight*=.5;
             sums+=n.rg*weight;
             weights+=weight;
         }
-        vec2 pair=v.bb;
-        if(weights.r>weights.g && weights.r>.01)pair.r=min(v.b,sums.r/weights.r);
-        else if(weights.g>.01)pair.g=max(v.b,sums.g/weights.g);
+        // Normalize the two roles together. Supply missing evidence from
+        // the local plane up to one full vote. Distance only ranks votes:
+        // a lone exact diagonal match can still carry its complete pair.
+        vec2 delta=(sums-v.b*weights)*(min(1.,evidence)/max(.01,weights.r+weights.g));
+        vec2 pair=v.bb+vec2(min(0.,delta.r),max(0.,delta.g));
         v.rg=mix(pair,v.rg,smoothstep(.0,.85,v.a));
     }
     imageStore(result,i,v);
@@ -322,9 +389,10 @@ void main(){
 }
 )glsl";
 
-// Score integer translations using only last frame's observed, unoccluded
-// samples. Search +/-24 native pixels on a four-pixel lattice, then
-// refine at native resolution. Each cost uses the same 128 anchors.
+// Score integer translations between consecutive source frames. The
+// 128 anchors live on a fixed source lattice, independent of the colour
+// cache, its phase and the inferred layers. Search +/-24 native pixels on
+// a four-pixel lattice, then refine at native resolution.
 // Keep the residual half-resolution phase on the GPU. An odd-pixel pan
 // must not apply a half-texel blur to carried colour every frame.
 inline constexpr char search[]=R"glsl(#version 310 es
@@ -332,32 +400,33 @@ precision highp float;
 precision highp int;
 layout(local_size_x=128) in;
 layout(binding=0) uniform highp sampler2D movie;
-layout(binding=1) uniform highp sampler2D previous;
-layout(binding=2) uniform highp sampler2D front;
-layout(binding=3) uniform highp sampler2D field;
+layout(binding=1) uniform highp sampler2D depthMap;
+layout(binding=4) uniform highp sampler2D overlay;
 layout(location=0) uniform int coarse;
-layout(std430,binding=0) buffer Fit {vec4 phase;ivec4 grid;vec2 scores[];};
+layout(location=2) uniform vec4 activeRect;
+layout(location=3) uniform int hasOverlay;
+struct Anchor {vec4 position;vec4 colour;};
+layout(std430,binding=0) buffer Fit {vec4 phase;ivec4 grid;Anchor anchors[128];vec2 scores[];};
 shared vec2 scratch[128];
 void main(){
     int i=int(gl_LocalInvocationIndex);
-    ivec2 j=ivec2(gl_WorkGroupID.xy),size=textureSize(previous,0);
-    vec2 st=(vec2(i%16,i/16)+vec2(.18,.21)+.61*fract(vec2(29.731,11.179)*float(i)))/vec2(16.,8.);
-    ivec2 q=ivec2(st*vec2(size));
-    vec4 old=texelFetch(previous,q,0);
+    ivec2 j=ivec2(gl_WorkGroupID.xy);
+    vec4 old=anchors[i].position;
     ivec2 offset=coarse!=0?(j-6)*4:grid.zw+j-3;
     vec2 rc=1./vec2(textureSize(movie,0));
-    vec2 p=(vec2(q)+.5)/vec2(size)+phase.xy+vec2(offset)*rc;
-    vec4 z=textureLod(field,p,0.);
-    float weight=old.a>.999 && textureLod(front,p,0.).a<.025 &&
-                 z.b-z.r<.012+.12*(z.g-z.r) &&
-                 all(greaterThan(p,vec2(0.))) && all(lessThan(p,vec2(1.)))?1.:0.;
+    vec2 p=old.xy+vec2(offset)*rc;
+    // A newly covering object must not vote for the motion of the wall.
+    float weight=old.w>0. && all(greaterThanEqual(p,activeRect.xy)) &&
+                 all(lessThan(p,activeRect.zw)) &&
+                 (hasOverlay==0 || textureLod(overlay,p,0.).r<.01) &&
+                 abs(textureLod(depthMap,p,0.).b-old.z)<.012?1.:0.;
     vec3 now;
     if(coarse!=0){
         vec2 d=rc*1.2;
         now=.25*(textureLod(movie,p-d,0.).rgb+textureLod(movie,p+d,0.).rgb+
                  textureLod(movie,p+vec2(d.x,-d.y),0.).rgb+textureLod(movie,p+vec2(-d.x,d.y),0.).rgb);
     }else now=textureLod(movie,p,0.).rgb;
-    vec3 diff=abs(old.rgb-now);
+    vec3 diff=abs(anchors[i].colour.rgb-now);
     float error=min(.120,dot(diff,vec3(.25,.50,.25)));
     scratch[i]=weight*vec2(error,1.);
     for(int stride=64;stride>0;stride/=2){
@@ -371,15 +440,22 @@ void main(){
 inline constexpr char registration[]=R"glsl(#version 310 es
 precision highp float;
 precision highp int;
-layout(local_size_x=1) in;
-layout(std430,binding=0) buffer Fit {vec4 phase;ivec4 grid;vec2 scores[];};
+layout(local_size_x=128) in;
+layout(binding=0) uniform highp sampler2D movie;
+layout(binding=1) uniform highp sampler2D depthMap;
+layout(binding=4) uniform highp sampler2D overlay;
+struct Anchor {vec4 position;vec4 colour;};
+layout(std430,binding=0) buffer Fit {vec4 phase;ivec4 grid;Anchor anchors[128];vec2 scores[];};
 layout(location=0) uniform vec4 dims;
 layout(location=1) uniform int passIndex;
+layout(location=2) uniform vec4 activeRect;
+layout(location=3) uniform int hasOverlay;
+shared float depths[128];
 float cost(int j){
     vec2 c=scores[j];
     return c.y>=12.?c.x/c.y:1.;
 }
-void main(){
+void solve(){
     ivec2 shift=ivec2(0),motion=ivec2(0);
     vec2 frac=vec2(0.);
     bool valid=false;
@@ -417,6 +493,31 @@ void main(){
     }
     grid=ivec4(shift,motion);
     phase=vec4(frac,valid?1.:0.,best);
+}
+void main(){
+    int i=int(gl_LocalInvocationIndex);
+    if(i==0)solve();
+    if(passIndex==1)return; // fine search still needs the previous frame
+
+    vec2 st=(vec2(i%16,i/16)+vec2(.18,.21)+.61*fract(vec2(29.731,11.179)*float(i)))/vec2(16.,8.);
+    vec2 p=(floor(st*dims.zw)+.5)/dims.zw;
+    bool inside=all(greaterThanEqual(p,activeRect.xy)) && all(lessThan(p,activeRect.zw)) &&
+                (hasOverlay==0 || textureLod(overlay,p,0.).r<.01);
+    float z=textureLod(depthMap,p,0.).b;
+    depths[i]=inside?z:-1.;
+    barrier();
+    // Prefer the farther half of the visible scene. Keep all ties on a
+    // flat wall, allowing the same physical depth tolerance as search.
+    int visible=0,farther=0;
+    for(int j=0;j<128;++j){
+        if(depths[j]>=0.){
+            ++visible;
+            if(depths[j]+.012<z)++farther;
+        }
+    }
+    bool usePoint=inside && 2*farther<visible;
+    anchors[i].position=vec4(p,z,usePoint?1.:0.);
+    anchors[i].colour=textureLod(movie,p,0.);
 }
 )glsl";
 

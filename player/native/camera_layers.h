@@ -140,8 +140,9 @@ class CameraLayers {
             x=(x+1)/2;y=(y+1)/2;
         }
         bind(0,0);
-        // std430 Fit: vec4 phase, ivec4 texel offset, 13x13 pairs.
-        DisparityGpu::allocBuf(fit,32+13*13*8);
+        // std430 Fit: phase and offset, 128 source anchors (position
+        // and colour), then 13x13 score pairs. Draw reads the prefix.
+        DisparityGpu::allocBuf(fit,32+128*32+13*13*8);
         glBindBuffer(GL_SHADER_STORAGE_BUFFER,0);
         const auto error=glGetError();
         failed=error!=GL_NO_ERROR || !fit || !field || !front || !pending[0] || !pending[1];
@@ -230,13 +231,14 @@ public:
         store(front,W,H);
 
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,fit);
-        bind(1,observations[slot]);
-        bind(2,front);
-        bind(3,field);
+        bind(1,frame.depth);
+        bind(4,frame.overlay?frame.overlay:frame.depth);
         for(int pass=reuse?1:0;pass<=(reuse?2:0);++pass){
             if(pass){
                 glUseProgram(pSearch);
                 glUniform1i(0,pass==1);
+                glUniform4fv(2,1,frame.active.data());
+                glUniform1i(3,frame.overlay?1:0);
                 const int side=pass==1?13:7;
                 glDispatchCompute(side,side,1);
                 glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
@@ -244,15 +246,19 @@ public:
             glUseProgram(pRegister);
             glUniform4f(0,float(W),float(H),float(bg.w),float(bg.h));
             glUniform1i(1,pass);
+            glUniform4fv(2,1,frame.active.data());
+            glUniform1i(3,frame.overlay?1:0);
             glDispatchCompute(1,1,1);
             glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT|GL_UNIFORM_BARRIER_BIT);
         }
 
         glUseProgram(pObserve);
+        bind(1,observations[slot]);
+        bind(2,front);
+        bind(3,field);
         glUniform4fv(0,1,frame.active.data());
         glUniform1f(1,std::max(1.f/255.f,elapsed));
         glUniform1i(2,frame.overlay?1:0);
-        bind(4,frame.overlay?frame.overlay:field);
         bind(5,pending[slot]);
         slot^=1;
         glBindImageTexture(1,pending[slot],0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA8);

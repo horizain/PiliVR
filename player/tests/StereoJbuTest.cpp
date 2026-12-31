@@ -24,6 +24,7 @@ void trackStorageBinding(GLenum target,GLuint index,GLuint buffer){
 #define glBindBufferBase trackStorageBinding
 #include "../native/projected_bg_cache.h"
 #include "../native/stereo_projector.h"
+#include "../native/camera_layers.h"
 #undef glBindBufferBase
 #include "../native/motion_surface.h"
 #include "../native/motion_pacer.h"

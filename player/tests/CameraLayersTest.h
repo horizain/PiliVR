@@ -105,6 +105,50 @@ inline void registeredMotion(){
     std::printf("PASS camera layers, static wall, 2D pans to 21 px, relative depth, dropped input, observed stripe, cut and original RGB\n");
 }
 
+// A plane supplies no disocclusion band and no fresh colour cache samples.
+// It must still be possible to register it, and a failed fit, a cut or a
+// time discontinuity must not reapply any older transform.
+inline void independentMotion(){
+    constexpr int W=512,H=192,w=W/4,h=H/4;
+    const auto depth=layeredDepth(w,h,[](int,int){return .71875f;});
+    CameraLayers layers;
+    std::vector<uint8_t> src(W*H*4,255);
+    auto frame=[&](int ms,int value,bool cut,bool masked,bool want){
+        std::fill(src.begin(),src.end(),uint8_t(value));
+        auto rgb=createTexture2D(W,H,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,src.data());
+        pilivr::CameraInput in{rgb,depth,W,H,w,h,ms*1000000LL,uint64_t(ms),cut};
+        if(masked)in.overlay=rgb;
+        lastStorage0=0;
+        require(layers.prepare(in) && lastStorage0,"camera motion reference");
+        glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER,lastStorage0);
+        auto* fit=static_cast<const float*>(glMapBufferRange(GL_SHADER_STORAGE_BUFFER,0,32,GL_MAP_READ_BIT));
+        require(fit!=nullptr,"camera fit readback");
+        const bool valid=fit[2]>.5f;
+        const bool phase=fit[0]==0.f && fit[1]==0.f;
+        glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER,0);
+        glDeleteTextures(1,&rgb);
+        require(valid==want && phase,"camera flat motion/reset at "+std::to_string(ms));
+    };
+    frame(0,188,true,false,false);
+    frame(33,188,false,false,true);
+    frame(66,13,false,false,false);    // no credible translation
+    frame(99,13,false,false,true);     // use the new reference
+    frame(132,13,true,false,false);
+    frame(165,13,false,false,true);
+    frame(616,13,false,false,false);   // >450 ms
+    frame(600,13,false,false,false);   // seek backwards
+    frame(633,13,false,true,false);    // current picture masked
+    frame(666,13,false,false,false);   // previous picture masked
+    frame(699,13,false,false,true);
+    layers.reset();
+    frame(732,13,false,false,false);
+    glDeleteTextures(1,&depth);
+    checkGl("independent camera motion");
+    std::puts("PASS camera registration on a flat plane, bad fit, cut, seek, gap, overlays and reset");
+}
+
 inline void horizontalContour(){
     constexpr int W=768,H=384,w=192,h=96;
     constexpr float shift=.0625f,conv=.125f;
@@ -270,6 +314,161 @@ inline void spatialSupport(){
     std::puts("PASS camera spatial support, isolated rows, matched gaps and incompatible plateaux");
 }
 
+// A moving object across a trough must not pull the stationary edge
+// towards it, even when the ray starts on the floor of the trough. Use
+// both polarities, a mirrored layout and a slot spanning a group boundary.
+inline void connectedSurfaces(){
+    constexpr int w=131,h=9,c=64,row=h/2,at=row*w+c;
+    GLuint result=0;
+    glActiveTexture(GL_TEXTURE0);
+    glGenTextures(1,&result);
+    glBindTexture(GL_TEXTURE_2D,result);
+    glTexStorage2D(GL_TEXTURE_2D,1,GL_RGBA16F,w,h);
+    glBindImageTexture(0,result,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA16F);
+    GLuint bounds=DisparityGpu::compileCompute(pilivr::camera::bounds,"camera connected fit");
+    GLuint extend=DisparityGpu::compileCompute(pilivr::camera::extend,"camera extension continuity");
+    require(bounds && extend,"camera connectivity programs");
+    glUseProgram(bounds);
+    glUniform1i(0,22);
+    glActiveTexture(GL_TEXTURE1);
+    const std::vector<uint8_t> plain(w*h*4,127);
+    GLuint rgb=createTexture2D(w,h,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,plain.data());
+    glActiveTexture(GL_TEXTURE0);
+    float worst=0;
+    for(int sign:{-1,1})for(bool inverse:{false,true})for(int reach:{32,18,9,0}){
+        const auto depth=layeredDepth(w,h,[&](int x,int){
+            int j=(x-c)*sign;
+            float d=j>0?.75f:j<=-reach?.9375f:.5f;
+            if(!reach){
+                // The two immediate lips agree. A third surface behind
+                // another valley still must not enter at the symmetry axis.
+                int r=std::abs(j);
+                d=r>=10?.9375f:r>=7?.5f:r>=2?.75f:.5f;
+            }
+            return inverse?1.f-d:d;
+        });
+        glDispatchCompute((w+63)/64,h,1);
+        const auto v=readSurface(result,w,h);
+        for(int j=-3;j<=5;++j){
+            const auto& s=v[at+sign*j];
+            worst=std::max({worst,std::abs(s[0]-(inverse?.25f:.5f)),
+                            std::abs(s[1]-(inverse?.5f:.75f)),1.f-s[3]});
+        }
+        glDeleteTextures(1,&depth);
+    }
+    // A depth overshoot in a sloped silhouette must not disconnect the
+    // two actual plateaux. A true single-column feature must still
+    // participate in the fit even if it cannot define the scan direction.
+    for(int sign:{-1,1})for(bool inverse:{false,true})for(bool thin:{false,true}){
+        auto depth=layeredDepth(w,h,[&](int x,int){
+            const int j=(x-c)*sign;
+            const float ramp=j<0?.5f:j==0?.8125f:j==1?.6875f:j==2?.75f:.875f;
+            const float d=thin?(j==0?.875f:.5f):ramp;
+            return inverse?1.f-d:d;
+        });
+        glDispatchCompute((w+63)/64,h,1);
+        const auto p=readSurface(result,w,h)[at+(thin?0:4*sign)];
+        glDeleteTextures(1,&depth);
+        const float lo=inverse?1.f-p[1]:p[0],hi=inverse?1.f-p[0]:p[1];
+        require(lo<.56f && hi>.82f && p[2]==(inverse?.125f:.875f),
+                "camera lost an actual plateau or filtered physical depth");
+    }
+    // A sustained dip within one lip can cross the onset before the
+    // actual edge. A real return across the centre must still hide the
+    // third surface, also when the overall scene has lower contrast.
+    for(int sign:{-1,1})for(bool inverse:{false,true}){
+        auto fit=[&](auto profile){
+            auto depth=layeredDepth(w,h,[&](int x,int){
+                float z=profile((x-c)*sign);
+                return inverse?1.f-z:z;
+            });
+            glDispatchCompute((w+63)/64,h,1);
+            auto p=readSurface(result,w,h)[at];
+            glDeleteTextures(1,&depth);
+            if(inverse)p={1.f-p[1],1.f-p[0],1.f-p[2],p[3]};
+            return p;
+        };
+        auto dip=fit([](int j){
+            return j<=-5?.5f:j<2?.8125f:j<7?.75f:.875f;
+        });
+        require(dip[0]<.56f && dip[1]>.79f && dip[2]==.8125f && dip[3]>.9f,
+                "shallow dip excluded the background");
+        for(float step:{.125f,.25f}){
+            auto edge=[&](int reach){
+                return fit([&](int j){
+                    return j<=-reach?.5f+1.75f*step:j<=-2?.5f:
+                           j>=2?.5f+step:.5f+.5f*step;
+                });
+            };
+            auto control=edge(32),occluded=edge(14);
+            require(control[3]>.5f && control==occluded,
+                    "camera lost a return spanning the centre");
+        }
+    }
+    glUseProgram(extend);
+    glUniform2i(0,6,2);
+    glUniform1i(1,0);
+    const SurfacePixel flat{.625f,.625f,.625f,0.f};
+    const SurfacePixel paired{.4375f,.625f,.625f,1.f};
+    auto sample=[&](SurfacePixel left,SurfacePixel right,bool intervening=false){
+        std::vector<SurfacePixel> input(w*h,flat);
+        input[at-6]=left;
+        input[at+6]=right;
+        if(intervening)input[at-3]={.25f,.25f,.25f,0.f};
+        GLuint src=createTexture2D(w,h,GL_RGBA16F,GL_RGBA,GL_FLOAT,input.data());
+        glDispatchCompute((w+7)/8,(h+7)/8,1);
+        const auto v=readSurface(result,w,h);
+        glDeleteTextures(1,&src);
+        return v[at];
+    };
+    auto competing=[&](float e){
+        return sample({.4375f,.675f+e,.675f+e,1.f},{.575f,.8125f,.575f,1.f});
+    };
+    auto a=competing(-.001f),b=competing(.001f);
+    float jump=std::max(std::abs(a[0]-b[0]),std::abs(a[1]-b[1]));
+    auto weak=sample({.4375f,.70f,.70f,1.f},flat);
+    bool clear=sample(paired,flat)[0]==paired[0] && sample(flat,paired)[0]==paired[0];
+    bool blocked=sample(paired,flat,true)==flat;
+    // At the midpoint the visible material may have already crossed to the
+    // other lip. Keep that link in both directions, including a diagonal,
+    // but never allow a third depth (outside or between the two lips).
+    bool connected=true;
+    for(int sign:{-1,1})for(bool inverse:{false,true})for(int dy:{0,2}){
+        auto z=[&](float x){return inverse?1.f-x:x;};
+        const float centre=z(.625f),other=z(.4375f);
+        const SurfacePixel plane{centre,centre,centre,0.f};
+        const SurfacePixel donor{std::min(centre,other),std::max(centre,other),other,1.f};
+        const int dx=sign*6;
+        for(float middle:{other,z(.25f),z(.53125f)}){
+            std::vector<SurfacePixel> input(w*h,plane);
+            input[at+dx+dy*w]=donor;
+            input[at+dx/2+(dy/2)*w]={middle,middle,middle,0.f};
+            GLuint src=createTexture2D(w,h,GL_RGBA16F,GL_RGBA,GL_FLOAT,input.data());
+            glDispatchCompute((w+7)/8,(h+7)/8,1);
+            auto v=readSurface(result,w,h)[at];
+            glDeleteTextures(1,&src);
+            auto want=plane;
+            if(middle==other){want[0]=donor[0];want[1]=donor[1];}
+            connected=connected && v==want;
+        }
+    }
+    glBindImageTexture(0,0,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA16F);
+    glDeleteTextures(1,&rgb);
+    glDeleteTextures(1,&result);
+    glUseProgram(0);
+    glDeleteProgram(bounds);
+    glDeleteProgram(extend);
+    checkGl("camera connectivity");
+    std::printf("camera connected fit max=%.5f, vote step=%.5f, weak=%.5f, clear=%d, blocked=%d\n",
+                worst,jump,weak[0],int(clear),int(blocked));
+    require(worst<.002f,"disconnected depth affected a local plateau");
+    require(jump<.01f && weak[0]>.59f,"camera flank flipped or weak evidence took over");
+    require(clear && blocked,"camera flank crossed a third surface or lost a clear match");
+    require(connected,"camera lost the opposite lip or crossed an unrelated surface");
+    std::puts("PASS camera connected surfaces, reversed depth, slots and conflicting flank votes");
+}
+
+
 // Calibrated rays for both counterexamples. A 1024-wide eye at 1/16
 // shift and 1/8 convergence samples the near and far planes 24 px apart.
 template<class Near, class Colour>
@@ -359,10 +558,12 @@ inline void observationReplacement(){
 
 inline void unit(){
     registeredMotion();
+    independentMotion();
     horizontalContour();
     coldContact();
     singleSurface();
     spatialSupport();
+    connectedSurfaces();
     enclosedMaterial();
     observationReplacement();
 }
