@@ -258,7 +258,9 @@ python3 tests/stereo_quality.py
 PILIVR_XRAY_DIR=/path/to/capture python3 tests/stereo_quality.py --quality
 ```
 
-快速检查覆盖平滑面与真实台阶、单列边界、墙线原位与露出区、分数缩放横纹、镜像追踪和插帧端点。完整验收用 `--quality`，要求同一份 518×294 采集的 `xray_real_smooth.bin`、`xray_real_raw.bin`、`xray_real_bggeom.bin`、`xray_real_bgcol.rgba` 和 1920×1080 的 `xray_real_src.rgba`。这些文件不随仓库分发。真实帧检查两档的轮廓、暗线、小腿、膝盖和立体分离，合成测试另查单像素分布扰动与延迟切镜。修改边缘判断时，同时检查应当露出的台阶和不应露出的斜坡。
+[连续播放与固定负载回放](tests/stereo_motion.md)单独检查真实提交节奏、退平、投影成本和轮廓折线。运行 `python3 -m unittest discover -s tests -p 'stereo_*_test.py'` 可复测离线反例。R57 的常规回归锁住 v18 的表现，边缘修复放行还要求 `StereoJbuTest` 的 `--reveal-accept` 达到 0/864，并通过真机检查。
+
+快速检查覆盖平滑面与真实台阶、单列边界、墙线原位与露出区、分数缩放横纹、镜像追踪和插帧端点。完整静态回归用 `--quality`，要求同一份 518×294 采集的 `xray_real_smooth.bin`、`xray_real_raw.bin`、`xray_real_bggeom.bin`、`xray_real_bgcol.rgba` 和 1920×1080 的 `xray_real_src.rgba`。这些文件不随仓库分发。真实帧检查两档的轮廓、暗线、小腿、膝盖和立体分离，合成测试另查单像素分布扰动与延迟切镜。修改边缘判断时，同时检查应当露出的台阶和不应露出的斜坡。
 
 发包前还要实际编译 Android 版本并检查 APK。并行安装版可运行 `python3 build.py --side-by-side` 和 `python3 verify.py --side-by-side --pc`。
 

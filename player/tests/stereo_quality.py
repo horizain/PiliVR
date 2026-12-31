@@ -29,6 +29,7 @@ def main():
     # Test the motion audit on synthetic controls. Real headset logs and
     # uncompressed eye crops are checked separately with stereo_motion.py.
     subprocess.run([sys.executable, root / "tests" / "stereo_motion_test.py"], check=True)
+    subprocess.run([sys.executable, root / "tests" / "stereo_replay_test.py"], check=True)
     if glsl_lint.main():
         return 1
     with tempfile.TemporaryDirectory(prefix="pilivr_stereo_") as tmp:
@@ -39,7 +40,7 @@ def main():
             env.pop("PILIVR_XRAY_DIR", None)
         cxx = os.getenv("CXX", "c++")
         for name in ("StageBQualityTest", "SpaceDepthTest", "CommercialDepthAuditTest",
-                     "DepthCadenceTest", "StereoJbuTest"):
+                     "DepthCadenceTest", "StereoPlaybackTraceTest", "StereoJbuTest"):
             print(f"Building {name}", flush=True)
             exe = Path(tmp) / name
             gpu = name in ("DepthCadenceTest", "StereoJbuTest")

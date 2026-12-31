@@ -8220,6 +8220,8 @@ void main(){
 
 }  // namespace
 
+#include "StereoRevealCases.h"
+
 int main(int argc, char** argv) {
     try {
         std::setvbuf(stdout,nullptr,_IOLBF,0);
@@ -8256,6 +8258,10 @@ int main(int argc, char** argv) {
         initEgl();
         const std::string jbuFs = extractShader(videoText, "stereo2d");
         const std::string midFs = extractShader(videoText, "intermediate");
+        if(mode=="--reveal" || mode=="--reveal-accept"){
+            revealCases::run(jbuFs,mode=="--reveal-accept");
+            return 0;
+        }
         if(mode=="--quality"){
             const char* dir=std::getenv("PILIVR_XRAY_DIR");
             require(dir && *dir,"--quality requires PILIVR_XRAY_DIR for the real-frame regression");
@@ -8361,6 +8367,7 @@ int main(int argc, char** argv) {
         glDeleteProgram(probe);
         r55::testEqualGradients();
         r55::testMaterialHistory();
+        revealCases::run(jbuFs,false);
         if(std::getenv("PILIVR_XRAY_DIR"))
             testLiveXrayProjection(jbuFs,videoText);
         else std::puts("SKIP real-camera capture: set PILIVR_XRAY_DIR or use --quality");
