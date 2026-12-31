@@ -609,7 +609,8 @@ void main(){
     if(uncovered){
         vec4 current=vec4(textureLod(movie,p,0.).rgb,1.);
         // A large colour jump over recent evidence needs two consecutive
-        // visible samples. The tentative colour must never reach fill().
+        // visible samples. A tentative colour may be displayed at its
+        // own location but must not propagate into a hole or into history.
         if(value.a>.5 && change(current.rgb,value.rgb)>.12){
             vec4 trial=texelFetch(pending,q,0);
             if(trial.a>.5 && change(current.rgb,trial.rgb)<.06)value=current;
@@ -654,6 +655,7 @@ layout(binding=1) uniform highp sampler2D coarse;
 layout(binding=2) uniform highp sampler2D field;
 layout(std430,binding=0) readonly buffer Fit {vec4 phase;ivec4 grid;};
 layout(rgba16f,binding=0) writeonly uniform highp image2D result;
+layout(binding=3) uniform highp sampler2D exposed;
 layout(location=0) uniform int finalLevel;
 // Stage availability, not colours, for 12 texels to the left and right
 // and two rows above and below an 8x8 group. A zero-valued colour may
@@ -710,6 +712,14 @@ void main(){
     barrier();
     if(any(greaterThanEqual(i,imageSize(result))))return;
     vec4 v=texelFetch(fine,i,0);
+    // Observation replacement can take two frames. A pending sample was
+    // already verified as visible *now*. Keep its old colour for future
+    // holes, but never paint that old colour over the exposed surface.
+    // Do this only after the pull, outside the history and donor paths.
+    if(finalLevel!=0 && v.a>0. && v.a<.999){
+        vec4 now=texelFetch(exposed,i,0);
+        if(now.a>.5)v=now;
+    }
     if(v.a<.001){
         vec2 p=(vec2(i)+.5)*.5/vec2(textureSize(coarse,0));
         v=textureLod(coarse,p,0.);

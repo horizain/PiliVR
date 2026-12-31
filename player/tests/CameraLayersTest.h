@@ -729,6 +729,37 @@ inline void observationReplacement(){
 }
 
 
+// A motion-blurred hand briefly changes the colour of a visible wall.
+// Display this frame immediately, but do not reuse its colour in the
+// disocclusion when a different object crosses it on the following frame.
+inline void visibleReplacement(){
+    for(int sign:{-1,1})for(int previous:{30,200}){
+        CameraLayers camera;
+        auto pos=[&](int x){return sign>0?x:1023-x;};
+        auto frame=[&](int n,int colour,bool hidden,bool midpoint=false){
+            auto near=[&](int x){return pos(x)<(hidden?524:476);};
+            return historyFrame(camera,n,n==0,near,[&](int x,int y){
+                if(near(x))return 84;
+                return std::abs(pos(x)-512)<6 && std::abs(y-96)<8?colour:128;
+            },midpoint);
+        };
+        const int current=230-previous;
+        frame(0,previous,false);
+        for(bool midpoint:{true,false}){
+            const auto changed=frame(midpoint?1:2,current,false,midpoint);
+            for(int eye:{0,1}){
+                int x=(eye?520:504);
+                require(std::abs(wavePixel(changed,1024,eye,x,96)[1]-current)<=3,
+                        "old colour painted onto an exposed background");
+            }
+        }
+        const auto covered=frame(3,84,true);
+        require(std::abs(wavePixel(covered,1024,sign>0?1:0,pos(520),96)[1]-previous)<=3,
+                "unconfirmed colour persisted behind a new occluder");
+    }
+    std::puts("PASS camera visible changes are immediate, occluded history needs confirmation");
+}
+
 inline void unit(){
     smallSubject();
     midpointHistory();
@@ -743,6 +774,7 @@ inline void unit(){
     connectedSurfaces();
     enclosedMaterial();
     observationReplacement();
+    visibleReplacement();
 }
 
 inline void captured(const std::string& video){

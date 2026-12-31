@@ -178,6 +178,7 @@ class CameraLayers {
             store(image[i].down,image[i].w,image[i].h);
         }
         glUseProgram(pPush);
+        bind(3,pending[slot]);
         bind(2,field);
         for(int i=levels-2;i>=0;--i){
             bind(0,i?image[i].down:observations[slot]);
