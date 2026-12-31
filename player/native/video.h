@@ -465,9 +465,13 @@ struct Movie {
     pilivr::StereoProjector projector;
     pilivr::ProjectedBgCache bgCache{true};
     pilivr::CameraLayers cameraLayers;
-    int cameraFrames=0;
+    pilivr::CameraInput cameraSource{};
+    GLuint cameraDepth=0;
+    int cameraDepthW=0,cameraDepthH=0;
+    int cameraFrames=0,cameraMidFrames=0;
     int64_t bgLastRenderPts=-1,bgClockNs=0,bgLastWallNs=0,bgCacheFramePts=-1;
     void resetBgCache(){
+        cameraSource={};
         cameraLayers.reset();
         bgCache.reset();
         bgLastRenderPts=-1;bgClockNs=0;bgLastWallNs=0;bgCacheFramePts=-1;
@@ -712,6 +716,9 @@ struct Movie {
         motionLeft=0;
         glDeleteTextures(1,&cameraColor);
         cameraColor=0;
+        glDeleteTextures(1,&cameraDepth);
+        cameraDepth=0;
+        cameraDepthW=cameraDepthH=0;
         cameraUnavailable=false;
         glDeleteTextures(1,&sharpColor);
         sharpColor=0;
@@ -1758,7 +1765,7 @@ vec3 visibleMotion(vec2 q){
     m.z=visibleWeight(c,m.xy,m.z);
     float time=phase();
     float diff=energy(colorA-colorB);
-    if((mid==2 || mid==4) && time>0.0 && time<1.0 && diff>=.004){
+    if((mid==2 || mid==4 || mid==5) && time>0.0 && time<1.0 && diff>=.004){
         float best=min(cameraDepth(DA,pA),cameraDepth(DB,pB))-min(1.,4.*diff);
         // Each flow block covers 8 by 8 pixels of the shared guide.
         vec2 flowSize=8.*vec2(textureSize(F,0));
@@ -1853,7 +1860,7 @@ void main(){
         color=vec4(m,depth);
         return;
     }
-    if(mid==4){
+    if(mid==4 || mid==5){
         vec3 m=visibleMotion(uv);
         float t=phase();
         vec2 c=sampleCenter(uv,m.xy);
@@ -1862,7 +1869,9 @@ void main(){
         if(!va && !vb)m=vec3(0.,0.,t);
         bool two=va && vb && abs(m.z-t)<=.001;
         float code=two ? -1. : quantizeWeight(m.z);
-        float depth=midDepth(uv,depthDelta(uv),offset+abs(hpX));
+        // Camera layers warp physical depth with this same guide. Only
+        // the legacy inverse path needs a reconstructed scalar in alpha.
+        float depth=mid==5?0.:midDepth(uv,depthDelta(uv),offset+abs(hpX));
         color=vec4(m.xy,code,depth);
         return;
     }
@@ -2120,12 +2129,14 @@ void main(){
             if(frame.fence)glDeleteSync(frame.fence);
             if(frame.consumerFence)glDeleteSync(frame.consumerFence);
             if(frame.tex)glDeleteTextures(1,&frame.tex);
+            if(frame.inset.tex)glDeleteTextures(1,&frame.inset.tex);
         }
         glUseProgram(0);
         if(sharpenProgram)glDeleteProgram(sharpenProgram);
         glDeleteTextures(1,&sharpColor);
         if(cameraProgram)glDeleteProgram(cameraProgram);
         glDeleteTextures(1,&cameraColor);
+        glDeleteTextures(1,&cameraDepth);
         glDeleteTextures(1,&motionLeft);
         glDeleteTextures(2,heldFlow);
         glDeleteTextures(1,&anchorGuide);
@@ -2155,6 +2166,7 @@ void main(){
     }
     void ensureFrame(Frame& frame,int W){
         const int H=videoHeight(W);
+        frame.inset.valid=false;
         if(frame.width==W&&frame.tex)return;
         if(frame.tex)glDeleteTextures(1,&frame.tex);
         frame.tex=0;
@@ -2219,7 +2231,7 @@ void main(){
     }
     int64_t vodPeriod(float fps) const {
         return pilivr::vodPeriodNs(fps,Zip::isDa2 && app.normalRate.load() && !app.isLiveStream &&
-            !app.captionMode && !ecoPeriod && !app.inspection);
+            !app.captionMode && !ecoPeriod && !app.depthLayout());
     }
     bool verifyAdjacent(const Zip& zip,bool hasPair) const {
         const auto a=detectActiveFrameRGBA(zip.rgba.data(),zip.w,zip.h);
@@ -2317,7 +2329,7 @@ void main(){
         const int64_t period=vodPeriod(fps);
         const auto timing=pilivr::motionTiming(fps,app.orderedSurface.load(),app.normalRate.load(),ecoPeriod!=0);
         const bool motionHold=canHold && interpolation && timing &&
-            app.playing.load() && !app.inspection && ensureMotionHold();
+            app.playing.load() && !app.depthLayout() && ensureMotionHold();
         bool staged=motionHold || (canHold && !paused && !interpolation && !pending.reproject &&
             pending.timestamp>0 && (period || (fps<=32.f && delta>=29000000 && delta<=46000000)));
         if(staged && !zip.heldSmall){
@@ -2486,7 +2498,7 @@ void main(){
         if(useMotion || (pending.outputIndex>=0 && pending.temporalCandidate)) zip.rotateDepthTexture();
         const auto tDisp=Clock::now();
         const float frameScale=pending.boundDepth?zip.framing.scale:zip.framing.scale*confidence;
-        const bool tracked=app.headParallax.load() && !app.inspection.load();
+        const bool tracked=app.headParallax.load() && !app.depthLayout();
         const float effectiveShift=sceneShift(shift,frameScale,tracked);
         const bool runGpuTemp=gpuTemporal && effectiveShift>0.f && zip.lastTempParams.enabled;
 #if PILI_TEST
@@ -2499,16 +2511,18 @@ void main(){
         if (!runGpuTemp) disparityGpu.resetTemporal();
         const bool curFlowOk = (pending.reproject || (useMotion && interpolation)) && !cut;
         zip.depthWritten();
-        // Only direct DA2 VOD uses the new pass. Preserve the existing
-        // stereo pair, preview, live stream and midpoint paths.
+        // Pick one representation for the whole interval. Do not commit
+        // to material-only depth unless both draws have their resources.
         pilivr::CameraInput camera{target.rgbTex,zip.depth,rgbW,rgbH,zip.w,zip.h,
             renderPts,zip.depthVersion,boundary.cacheCut(cut),overlayMaskPtr?zip.overlayMaskTex:0};
         const auto& bounds=zip.lastActiveRect;
         if(bounds.valid())camera.active={float(bounds.x0)/zip.w,float(bounds.y0)/zip.h,
                                          float(bounds.x1)/zip.w,float(bounds.y1)/zip.h};
-        const bool direct=zip.isDa2 && !app.interpolate && !interpolation && !app.inspection &&
+        const bool direct=zip.isDa2 && !app.depthLayout() &&
             !app.isLiveStream && !app.videoSbs && app.videoStereoMode==0 &&
-            effectiveShift>0.f && cameraLayers.available(camera);
+            effectiveShift>0.f && cameraLayers.available(camera) &&
+            (!interpolation || reserveCameraMotion(camera));
+        cameraSource={};
         if(!direct)cameraLayers.reset();
         const bool gpuOk = disparityGpu.run(zip.smooth.data(),zip.small,zip.depth,zip.w,zip.h,effectiveShift,aspect,
                              runGpuTemp ? &zip.lastTempParams : nullptr,
@@ -2519,7 +2533,9 @@ void main(){
             resetBgCache();
         }else if(direct){
             if(bgCache.valid())bgCache.reset();
-            cameraLayers.prepare(camera);
+            // Process A -> midpoint(s) -> B in presentation order. The
+            // real B always sees A's history, even on an output grid.
+            cameraSource=camera;
         }else if(!noDepth){
             const int64_t wallNowNs=std::chrono::duration_cast<std::chrono::nanoseconds>(
                 Clock::now().time_since_epoch()).count();
@@ -2701,6 +2717,26 @@ void main(){
         LOGI("STEREO camera frame=%d size=%dx%d",int(!cameraUnavailable),rgbW,rgbH);
         return !cameraUnavailable;
     }
+    bool reserveCameraMotion(const pilivr::CameraInput& frame){
+        ensureStereoGuide();
+        if(!stereoGuide || !cameraProgram || cameraUnavailable)return false;
+        if(!cameraColor && !bindCameraColor(frame.rgb))return false;
+        if(cameraDepthW==frame.depthW && cameraDepthH==frame.depthH)
+            return cameraDepth && cameraLayers.reserveMidpoint();
+        glDeleteTextures(1,&cameraDepth);
+        cameraDepthW=frame.depthW;cameraDepthH=frame.depthH;
+        cameraDepth=tryMakeTexture(cameraDepthW,cameraDepthH,GL_RGBA16F);
+        if(cameraDepth){
+            glBindFramebuffer(GL_FRAMEBUFFER,fbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,cameraDepth,0);
+            if(glCheckFramebufferStatus(GL_FRAMEBUFFER)==GL_FRAMEBUFFER_COMPLETE &&
+               cameraLayers.reserveMidpoint())return true;
+            glDeleteTextures(1,&cameraDepth);
+            cameraDepth=0;
+        }
+        LOGI("STEREO camera midpoint unavailable at %dx%d",cameraDepthW,cameraDepthH);
+        return false;
+    }
     bool sharpenSource(GLuint source,int texW,int texH){
         if(texW<=0 || texH<=0)return false;
         // Remember a failed allocation until the source size changes.
@@ -2731,6 +2767,19 @@ void main(){
         glDrawArrays(GL_TRIANGLES,0,3);
         return true;
     }
+    void drawCamera(Frame& frame,const pilivr::CameraInput& input,int W,int H,int w,int h,
+                    const std::array<float,4>& crop,const PreparedProjection& pose,
+                    int edgeMode,float fadeStrength,const CaptionBox& cap){
+        const auto [shift,conv,referenceShift]=pose.optics;
+        const bool sharpened=sharpenProgram && sharpenSource(input.rgb,rgbW,rgbH);
+        attach(fbo,frame.tex);
+        glClearColor(0,0,0,edgeMode==1?0.f:1.f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        cameraLayers.draw(sharpened?sharpColor:input.rgb,W,H,w,h,crop,shift,conv,
+                          pose.clampedHpX(),pose.hpRawY,edgeMode,fadeStrength);
+        if(cap)captions.protect(input.rgb,cap,input.depthW,input.depthH,shift,W,H,w,h);
+        drawTextLayers(W,H,w,h,referenceShift);
+    }
     void draw2d(Frame& frame,GLuint source,GLuint depthTex,int W,float aspect,int strength,
                 int baseline,int inspection,int spaceDepth=100,int sbs=0,float convBase=0.06f,float sceneScale=1.f,
                 const Zip* captured=nullptr,bool coverFit=false,int edgeMode=0,float fadeStrength=0.16f,
@@ -2757,16 +2806,9 @@ void main(){
         const float hpXClamped=pose.clampedHpX();
         if(!prepared && !inspection && !sbs && shift>0.f && captured &&
            cameraLayers.matches(source,depthTex,captured->depthVersion)){
-            const bool sharpened=sharpenProgram && sharpenSource(source,rgbW,rgbH);
-            attach(fbo,frame.tex);
-            glClearColor(0,0,0,edgeMode==1?0.f:1.f);
-            glClear(GL_COLOR_BUFFER_BIT);
-            cameraLayers.draw(sharpened?sharpColor:source,W,H,w,h,crop,shift,safeConv,
-                              hpXClamped,pose.hpRawY,edgeMode,fadeStrength);
+            drawCamera(frame,cameraSource,W,H,w,h,crop,pose,edgeMode,fadeStrength,
+                       capOverride?*capOverride:captionBox);
             ++cameraFrames;
-            const CaptionBox activeCap=capOverride?*capOverride:captionBox;
-            if(activeCap)captions.protect(source,activeCap,captured->w,captured->h,shift,W,H,w,h);
-            drawTextLayers(W,H,w,h,referenceShift);
             return;
         }
         GLuint reachTex=preparedReach;
@@ -2910,24 +2952,52 @@ void main(){
             }
             drawTextLayers(W,H,w,h,referenceShift);
         }
-        if(inspection&&!sbs&&depthTex!=0){
-            const float size=inspection==1?1.f:std::min(.298f*W/w,.342f*H/h);
-            const int dw=std::max(1,int(std::lround(w*size))),dh=std::max(1,int(std::lround(h*size)));
-            const int dx=inspection==1?slot+(slot-dw)/2:W-dw-W/55,dy=inspection==1?(H-dh)/2:H-dh-H/32;
-            glActiveTexture(GL_TEXTURE1);glBindTexture(GL_TEXTURE_2D,depthTex);
-            glUseProgram(gray);glUniform1i(grayDepth,1);
-            glUniform2f(grayPx,float(dw),float(dh));
-            glUniform1f(grayInverse,shift>0.f?1.f/Disparity::Exponent:0.f);
-            glUniform1f(grayFpsReal,app.realFps.load());
-            glUniform1f(grayFpsInterp,app.interpFps.load());
-            glUniform1i(grayInterpOn,app.interpActive.load()?1:0);
-            glUniform4f(grayTimings,app.trackFps>0.f?app.trackFps.load():-1.f,signalFps,graphMs,processMs);
-            glUniform4f(grayHtp,htpNpu,htpWait,htpRpc,htpVtcm);
-            glUniform2f(grayIo,htpP95,float(htpIo));
+        glActiveTexture(GL_TEXTURE0);
+        glcheck("stereo2d frame");
+    }
+    // Keep the inset separate from the stereo pair. A thumbnail is made
+    // once per published pair (also when hidden), so a paused toggle never
+    // reruns inference or reads a depth texture that has since been reused.
+    void depthPreview(Frame& frame,GLuint depthTex,float aspect,bool coverFit,int layout,bool stereoDepth){
+        if(!depthTex || (!layout && !stereoDepth))return;
+        const int W=frame.width,H=videoHeight(W);
+        const int slot=layout==1?W/2:W;
+        const bool cover=coverFit && layout!=1;
+        const int w=cover?W:std::clamp(int(std::lround(H*aspect)),1,slot);
+        const int h=cover?H:std::clamp(int(std::lround(slot/aspect)),1,H);
+        const float scale=layout==1?1.f:std::min(.298f*W/w,.342f*H/h);
+        const int dw=std::max(1,int(std::lround(w*scale))),dh=std::max(1,int(std::lround(h*scale)));
+        if(!layout){
+            auto& inset=frame.inset;
+            if(inset.w!=dw || inset.h!=dh){
+                if(inset.tex)glDeleteTextures(1,&inset.tex);
+                inset={tryMakeTexture(dw,dh,GL_RGBA8),dw,dh,false};
+                if(!inset.tex)LOGE("Depth preview texture unavailable");
+            }
+            if(!inset.tex)return;
+            attach(fbo,inset.tex);
+        }else attach(fbo,frame.tex);
+        glActiveTexture(GL_TEXTURE1);glBindTexture(GL_TEXTURE_2D,depthTex);
+        glUseProgram(gray);glUniform1i(grayDepth,1);
+        glUniform2f(grayPx,float(dw),float(dh));
+        glUniform1f(grayInverse,stereoDepth?1.f/Disparity::Exponent:0.f);
+        glUniform1f(grayFpsReal,app.realFps.load());
+        glUniform1f(grayFpsInterp,app.interpFps.load());
+        glUniform1i(grayInterpOn,app.interpActive.load()?1:0);
+        glUniform4f(grayTimings,app.trackFps>0.f?app.trackFps.load():-1.f,signalFps,graphMs,processMs);
+        glUniform4f(grayHtp,htpNpu,htpWait,htpRpc,htpVtcm);
+        glUniform2f(grayIo,htpP95,float(htpIo));
+        if(!layout){
+            glViewport(0,0,dw,dh);
+            glDrawArrays(GL_TRIANGLES,0,3);
+            frame.inset.valid=true;
+        }else{
+            const int dx=layout==1?slot+(slot-dw)/2:W-dw-W/55;
+            const int dy=layout==1?(H-dh)/2:H-dh-H/32;
             for(int i=0;i<2;i++){glViewport(i*W+dx,dy,dw,dh);glDrawArrays(GL_TRIANGLES,0,3);}
         }
         glActiveTexture(GL_TEXTURE0);
-        glcheck("stereo2d frame");
+        glcheck("depth preview");
     }
     void drawTextLayers(int W,int H,int w,int h,float referenceShift){
         // Use a fixed plane for each text layer. A cut or a temporarily
@@ -2990,7 +3060,7 @@ void main(){
         GLuint rgb,depth,flow,pointBorder; // Flow from this frame to the other endpoint.
         pilivr::StereoSample stereo;
     };
-    void drawMid(Frame& frame,MidEndpoint left,MidEndpoint right,pilivr::MotionStep step,double samplePhase,
+    GLuint drawMid(Frame& frame,MidEndpoint left,MidEndpoint right,pilivr::MotionStep step,double samplePhase,
                  int W,float aspect,int strength,int baseline,int inspection,int spaceDepth,
                  bool coverFit,int edgeMode,float fadeStrength,pilivr::Pan pan,
                  bool layeredPair,GLuint bgColor,GLuint bgGeom,
@@ -3037,6 +3107,7 @@ void main(){
         const float hpXClamped=pose.clampedHpX();
         glUniform2f(intermediateHeadParallax,pose.hpRawX,pose.hpRawY);
         const bool cached=stereoGuide && shift>0.f;
+        const bool cameraPair=cached && cameraSource.rgb && !inspection && DA && DB;
         glUniform1i(intermediateGuide,6);
         const auto encoding=predict?pilivr::PredictionGuide:pilivr::EncodedGuide;
         {
@@ -3049,11 +3120,34 @@ void main(){
                     glUseProgram(predictionGuide);
                     glUniform1f(predictionBias,bias);
                 }
-                else glUniform1i(intermediateMid,4);
+                else glUniform1i(intermediateMid,cameraPair?5:4);
                 glDrawArrays(GL_TRIANGLES,0,3);
                 if(predict)glUseProgram(intermediate);
                 glBindTexture(GL_TEXTURE_2D,stereoGuide);
             }
+        }
+        if(cameraPair){
+            // Decode the same visibility and subpixel motion for colour
+            // and physical depth, each at its native sampling density.
+            glUseProgram(cameraProgram);
+            glUniform1f(cameraPhase,phase);
+            glUniform1i(cameraEncoding,encoding);
+            attach(fbo,cameraColor);
+            glViewport(0,0,rgbW,rgbH);
+            glDrawArrays(GL_TRIANGLES,0,3);
+            glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,DA);
+            glActiveTexture(GL_TEXTURE1);glBindTexture(GL_TEXTURE_2D,DB);
+            attach(fbo,cameraDepth);
+            glViewport(0,0,cameraDepthW,cameraDepthH);
+            glDrawArrays(GL_TRIANGLES,0,3);
+            auto sample=cameraSource;
+            sample.rgb=cameraColor;
+            sample.depth=cameraDepth;
+            sample.pts=samplePts.value_or(cameraSource.pts);
+            cameraLayers.prepare(sample,true);
+            drawCamera(frame,sample,W,H,w,h,crop,pose,edgeMode,fadeStrength,captionBox);
+            ++cameraMidFrames;
+            return cameraDepth;
         }
         if(cached && layeredPair && !inspection && !predict && cameraProgram && !cameraUnavailable){
             // Resolve both material and colour in camera space. Real and
@@ -3070,7 +3164,7 @@ void main(){
                 projector.resolveDonors(cameraColor);
                 draw2d(frame,cameraColor,view,W,aspect,strength,baseline,0,spaceDepth,0,convBase,sceneScale,
                        nullptr,coverFit,edgeMode,fadeStrength,&captionBox,&pose,projector.reachTexture(),bgColor,bgGeom);
-                return;
+                return DB;
             }
             glUseProgram(intermediate);
         }
@@ -3097,25 +3191,10 @@ void main(){
                 captions.protect(B,captionBox,captionBoxW,captionBoxH,shift,W,H,w,h);
             }
         }
-        if(inspection){
-            const float size=inspection==1?1.f:std::min(.298f*W/w,.342f*H/h);
-            const int dw=std::max(1,int(std::lround(w*size))),dh=std::max(1,int(std::lround(h*size)));
-            const int dx=inspection==1?slot+(slot-dw)/2:W-dw-W/55,dy=inspection==1?(H-dh)/2:H-dh-H/32;
-            glActiveTexture(GL_TEXTURE1);glBindTexture(GL_TEXTURE_2D,DB);
-            glUseProgram(gray);glUniform1i(grayDepth,1);
-            glUniform2f(grayPx,float(dw),float(dh));
-            glUniform1f(grayInverse,shift>0.f?1.f/Disparity::Exponent:0.f);
-            glUniform1f(grayFpsReal,app.realFps.load());
-            glUniform1f(grayFpsInterp,app.interpFps.load());
-            glUniform1i(grayInterpOn,app.interpActive.load()?1:0);
-            glUniform4f(grayTimings,app.trackFps>0.f?app.trackFps.load():-1.f,signalFps,graphMs,processMs);
-            glUniform4f(grayHtp,htpNpu,htpWait,htpRpc,htpVtcm);
-            glUniform2f(grayIo,htpP95,float(htpIo));
-            for(int i=0;i<2;i++){glViewport(i*W+dx,dy,dw,dh);glDrawArrays(GL_TRIANGLES,0,3);}
-        }
         if(!inspection)drawTextLayers(W,H,w,h,referenceShift);
         glActiveTexture(GL_TEXTURE0);
         glcheck("interpolated midpoint");
+        return DB;
     }
     int reserveFrame(){
         if(app.frames.empty())return -1;
@@ -3332,7 +3411,7 @@ void main(){
             int convBias=app.convBias.load();
             int stereoModeNow=std::clamp(app.videoStereoMode.load(),0,3);
             if(stereoModeNow==0&&app.videoSbs.load())stereoModeNow=1;
-            const int inspect=app.inspection;
+            const int inspect=pilivr::depthLayout(app.inspection.load(),strength);
             const float fps=app.trackFps.load();
             const bool economy=app.ecoMotion.load();
             const bool eligible=pilivr::EcoCadence::eligible(fps,app.isLiveStream,app.normalRate,inspect!=0);
@@ -3390,7 +3469,7 @@ void main(){
                 resetZip(z320); resetZip(z384); resetZip(z512); resetZip(z448); resetZip(z518);
                 disparityGpu.resetTemporal();
                 depthStats={};
-                cameraFrames=frames=captures=skips=pboMiss=pboWaits=0;inferTotal=ncnnTotal=motionTotal=dispTotal=work=maxMs=0;stats=Clock::now();
+                cameraMidFrames=cameraFrames=frames=captures=skips=pboMiss=pboWaits=0;inferTotal=ncnnTotal=motionTotal=dispTotal=work=maxMs=0;stats=Clock::now();
                 fpsRealCnt=fpsOutCnt=graphCount=0;fpsWin=Clock::now();
                 graphTotal=processTotal=0;signalBase=signal;
                 signalFps=graphMs=processMs=-1.f;
@@ -3485,7 +3564,7 @@ void main(){
                 if(depthStream.anchorFresh && anchor.ok)++app.acceptedDepthFrames;
                 if(depthStream.anchorFresh && anchor.ok && anchor.executeMs>=0.){
                     graphTotal+=anchor.executeMs;++graphCount;
-                    if(inspect) htp.add(anchor.sample,anchor.executeMs,anchor.sharedIo);
+                    if(app.inspection.load()) htp.add(anchor.sample,anchor.executeMs,anchor.sharedIo);
                 }
                 if(!renderTarget.emitReady){
                     // On entry from a pause or a drained pipeline, protect
@@ -3545,10 +3624,11 @@ void main(){
                         predict?left:renderTarget.rgbTex,leftOnly?leftMap:pzip.depth,flow[1],
                         leftOnly?leftPoint:pzip.pointBorderTex,
                         {renderTarget.convState,renderTarget.sceneScale}};
-                    drawMid(frame,endpointA,endpointB,step,sample.phase,W,aspect,strength,baseline,inspect,spaceDepth,
+                    const GLuint preview=drawMid(frame,endpointA,endpointB,step,sample.phase,W,aspect,strength,baseline,inspect,spaceDepth,
                         coverFit,edgeMode,fadeStrength,pan,
                         step==Step::Blend && pzip.layered && pzip.priorLayered,
                         bgColor,bgGeom,sample.pts);
+                    depthPreview(frame,preview,aspect,coverFit,inspect,strength>0);
 #if PILI_TEST
                     diag.end();
 #endif
@@ -3572,6 +3652,7 @@ void main(){
                     }
                 }
                 if(interrupted)continue;
+                if(cameraSource.rgb)cameraLayers.prepare(cameraSource);
                 if(cut&&lastOutputPts>=0&&interpolation)
                     LOGI("INTERPOLATE cut=1 motion=1 boundary=%d predicted=%d recovery=%d adjacent=%d deltaUs=%lld pts=%lld",
                         boundary,predict,recover,temporal,(long long)((videoPts-lastOutputPts)/1000),(long long)videoPts);
@@ -3600,6 +3681,7 @@ void main(){
                     draw2d(frame,renderTarget.rgbTex,flat?0:pzip.depth,W,aspect,strength,baseline,flat?0:inspect,spaceDepth,stereoModeNow,
                            renderTarget.convState,renderTarget.sceneScale,&pzip,coverFit,edgeMode,fadeStrength,&renderTarget.capBox,
                            nullptr,0,bgColor,bgGeom);
+                    if(!flat && !stereoModeNow)depthPreview(frame,pzip.depth,aspect,coverFit,inspect,strength>0);
 #if PILI_TEST
                     diag.end();
 #endif
@@ -3633,22 +3715,22 @@ void main(){
                 }
                 previousIndex=pi;previousPts=ppts;havePrevious=true;
                 if(reset)
-                    LOGI("DEPTH rendered=%d view=%d source=%dx%d",strength!=0||inspect,inspect,pzip.w,pzip.h);
+                    LOGI("DEPTH rendered=%d view=%d source=%dx%d",strength!=0||inspect,app.inspection.load(),pzip.w,pzip.h);
                 flushFps(interpolation);
                 if(millis(stats)>3000){
                     const double rate=1000.0/millis(stats);
-                    LOGI("VIDEO stream=%d mode=%d level=%d frames=%d inferred=%d skipped=%d fps=%.2f avg=%.2f max=%.2f infer=%.2f ncnn=%.2f mot=%.2f dispHostMs=%.2f pts=%lld inputPts=%lld leadUs=%d eye=%dx%d pbo=async misses=%d scale=%.2f waits=%d prefetched=0 trackFps=%.3f signalFps=%.2f graphMs=%.2f asyncDepth=1 acceptedDepthFps=%.2f exact=%d submitted=%d replaced=%d dropped=%d failed=%d reused=%d expired=%d flat=%d warped=%d maxAgeMs=%.1f cameraFrames=%d dm=%d/%d/%llu/%llu/%d/%d/%d",
+                    LOGI("VIDEO stream=%d mode=%d level=%d frames=%d inferred=%d skipped=%d fps=%.2f avg=%.2f max=%.2f infer=%.2f ncnn=%.2f mot=%.2f dispHostMs=%.2f pts=%lld inputPts=%lld leadUs=%d eye=%dx%d pbo=async misses=%d scale=%.2f waits=%d prefetched=0 trackFps=%.3f signalFps=%.2f graphMs=%.2f asyncDepth=1 acceptedDepthFps=%.2f exact=%d submitted=%d replaced=%d dropped=%d failed=%d reused=%d expired=%d flat=%d warped=%d maxAgeMs=%.1f cameraFrames=%d cameraMidFrames=%d dm=%d/%d/%llu/%llu/%d/%d/%d",
                         stream,mode,strength,frames,depthStats.received,skips,rate*frames,work/std::max(1,frames),maxMs,
                         inferTotal/captures,ncnnTotal/std::max(1,depthStats.received),motionTotal/captures,dispTotal/captures,
                         (long long)videoPts,(long long)ppts,app.motionLeadUs.load(),W,videoHeight(W),pboMiss,pzip.framing.scale,pboWaits,app.trackFps.load(),signalFps,graphMs,
                         rate*depthStats.received,depthStats.exact,depthStats.submitted,depthStats.replaced,depthStats.dropped,depthStats.failed,depthStats.reused,
-                        depthStats.expired,depthStats.flat,depthStats.warped,depthStats.maxAgeMs,cameraFrames,
+                        depthStats.expired,depthStats.flat,depthStats.warped,depthStats.maxAgeMs,cameraFrames,cameraMidFrames,
                         danmakuTexture!=nullptr?1:0,app.danmakuEnabled.load()?1:0,(unsigned long long)app.danmakuSerial.load(),(unsigned long long)lastDanmaku,hasDanmaku?1:0,inspect,lastDanmakuRc);
                     if(clockBridges){
                         LOGI("INTERPOLATE clockBridges=%d",clockBridges);
                         clockBridges=0;
                     }
-                    stats=Clock::now();cameraFrames=frames=captures=skips=pboMiss=pboWaits=0;depthStats={};
+                    stats=Clock::now();cameraMidFrames=cameraFrames=frames=captures=skips=pboMiss=pboWaits=0;depthStats={};
                     inferTotal=ncnnTotal=motionTotal=dispTotal=work=maxMs=0;
                 }
             }

@@ -50,6 +50,23 @@ class Playback(unittest.TestCase):
             with self.assertRaises(ValueError):
                 audit.playback(sample, 2)
 
+    def test_renderer_fallback_at_full_rate(self):
+        with self.assertRaises(ValueError):
+            audit.playback(log(), 2, require_camera=True)
+        for factor in (1, 2):
+            sample = log(30 * factor, factor=factor)
+            for i in (4, 6):
+                sample[i] += (f" frames={90 * factor} cameraFrames=90 "
+                              f"cameraMidFrames={90 * (factor - 1)}")
+            report, failures = audit.playback(sample, factor, require_camera=True)
+            self.assertFalse(failures)
+            self.assertEqual(report["cameraMidFrames"], 180 * (factor - 1))
+            sample[4] = sample[4].replace("cameraFrames=90", "cameraFrames=89")
+            self.assertEqual(audit.playback(sample, factor, require_camera=True)[1], ["cameraPath"])
+        sample[4] = sample[4].replace("cameraFrames=89", "cameraFrames=180").replace(
+            "cameraMidFrames=90", "cameraMidFrames=0")
+        self.assertEqual(audit.playback(sample, 2, require_camera=True)[1], ["cameraPath"])
+
 
 @unittest.skipIf(np is None, "NumPy is required for RGB comparisons")
 class Geometry(unittest.TestCase):

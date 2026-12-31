@@ -8,6 +8,12 @@
 
 namespace pilivr {
 
+// Only the side-by-side inspector changes the movie layout. In 2D the
+// inspector still has to request depth, which is otherwise never produced.
+inline constexpr int depthLayout(int inspection,int strength){
+    return inspection==2 && strength>0 ? 0 : inspection;
+}
+
 // Quantize only after choosing a common orientation for the interval.
 inline constexpr int kCanonicalPhaseTicks = 1 << 20;
 inline int canonicalPhaseTick(double phase) {
@@ -68,6 +74,7 @@ inline CanonicalMidpoint canonicalizeMidpointPhase(
 struct FilmPicture {
     uint64_t id=0;
     int presentation=0;
+    bool depthInset=false;
     void retain(int current){
         if(!current||presentation!=current)*this={};
     }

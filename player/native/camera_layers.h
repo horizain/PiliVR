@@ -25,7 +25,11 @@ class CameraLayers {
     struct Level {int w=0,h=0;GLuint down=0,up=0;};
     std::array<Level,maxLevels> image{};
     int levels=0;
-    GLuint observations[2]{},pending[2]{},field=0,coarse=0,front=0,fit=0;
+    GLuint observations[2]{},pending[2]{},field=0,coarse=0,interior=0,front=0,fit=0;
+    // Registration is the only persistent state besides the ping-pong
+    // observation textures. A midpoint can borrow the spare texture slot.
+    static constexpr GLsizeiptr referenceBytes=32+128*32,fitBytes=referenceBytes+13*13*8;
+    GLuint scratchFit=0,drawFit=0;
     GLuint pBounds=0,pExtend=0,pStabilize=0,pMatte=0,pSearch=0,pRegister=0,pObserve=0,pPull=0,pPush=0,pEyes=0;
     int slot=0;
     int W=0,H=0,w=0,h=0;
@@ -111,14 +115,17 @@ class CameraLayers {
         glDeleteTextures(2,pending);
         glDeleteTextures(1,&field);
         glDeleteTextures(1,&coarse);
+        glDeleteTextures(1,&interior);
         glDeleteTextures(1,&front);
         glDeleteBuffers(1,&fit);
+        glDeleteBuffers(1,&scratchFit);
+        scratchFit=drawFit=0;
         for(auto& level:image){
             if(level.down)glDeleteTextures(1,&level.down);
             if(level.up)glDeleteTextures(1,&level.up);
             level={};
         }
-        fit=field=coarse=front=observations[0]=observations[1]=0;
+        fit=field=coarse=interior=front=observations[0]=observations[1]=0;
         pending[0]=pending[1]=0;
         W=H=w=h=slot=levels=0;
     }
@@ -129,6 +136,7 @@ class CameraLayers {
         W=frame.width;H=frame.height;w=frame.depthW;h=frame.depthH;
         field=make(w,h,GL_RGBA16F);
         coarse=make(w,h,GL_RGBA16F);
+        interior=make(w,h,GL_RGBA16F);
         front=make(W,H);
         int x=std::min(960,(W+1)/2),y=std::min(540,(H+1)/2);
         for(GLuint& t:observations)t=make(x,y);
@@ -143,10 +151,10 @@ class CameraLayers {
         bind(0,0);
         // std430 Fit: phase and offset, 128 source anchors (position
         // and colour), then 13x13 score pairs. Draw reads the prefix.
-        DisparityGpu::allocBuf(fit,32+128*32+13*13*8);
+        DisparityGpu::allocBuf(fit,fitBytes);
         glBindBuffer(GL_SHADER_STORAGE_BUFFER,0);
         const auto error=glGetError();
-        failed=error!=GL_NO_ERROR || !fit || !field || !front || !pending[0] || !pending[1];
+        failed=error!=GL_NO_ERROR || !fit || !field || !interior || !front || !pending[0] || !pending[1];
         if(failed){
             LOGE("CameraLayers allocation %dx%d failed 0x%x",W,H,error);
             clearImages();
@@ -200,8 +208,17 @@ public:
         return frame.rgb && frame.depth && frame.width>=4 && frame.height>=4 &&
                frame.depthW>=4 && frame.depthH>=4 && allocate(frame);
     }
-    bool prepare(const CameraInput& frame){
-        if(!available(frame)){reset();return false;}
+    bool reserveMidpoint(){
+        if(scratchFit)return true;
+        DisparityGpu::allocBuf(scratchFit,fitBytes);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER,0);
+        if(glGetError()==GL_NO_ERROR && scratchFit)return true;
+        glDeleteBuffers(1,&scratchFit);
+        scratchFit=0;
+        return false;
+    }
+    bool prepare(const CameraInput& frame,bool midpoint=false){
+        if(!available(frame) || (midpoint && !reserveMidpoint())){reset();return false;}
         const bool reuse=!frame.cut && lastPts>=0 && frame.pts>lastPts && frame.pts-lastPts<=450000000;
         const float elapsed=reuse?float(frame.pts-lastPts)*1.e-9f:0.f;
         const auto& bg=image[0];
@@ -225,13 +242,28 @@ public:
         write(coarse,(w+7)/8,(h+7)/8,GL_RGBA16F);
         bind(0,coarse);
         glUseProgram(pStabilize);
+        glBindImageTexture(1,interior,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA16F);
+        glUniform1i(0,radius);
         write(field,(w+7)/8,(h+7)/8,GL_RGBA16F);
+        glBindImageTexture(1,0,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA16F);
         glUseProgram(pMatte);
         bind(0,frame.rgb);
         bind(1,field);
         store(front,W,H);
 
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,fit);
+        // Synthetic pictures can use the preceding real observations, but
+        // their colours, motion anchors and age must never reach the next
+        // source frame. Keep the registered reference at source cadence.
+        drawFit=midpoint?scratchFit:fit;
+        if(midpoint && reuse){
+            glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+            glBindBuffer(GL_COPY_READ_BUFFER,fit);
+            glBindBuffer(GL_COPY_WRITE_BUFFER,drawFit);
+            glCopyBufferSubData(GL_COPY_READ_BUFFER,GL_COPY_WRITE_BUFFER,0,0,referenceBytes);
+            glBindBuffer(GL_COPY_READ_BUFFER,0);
+            glBindBuffer(GL_COPY_WRITE_BUFFER,0);
+        }
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,drawFit);
         bind(1,frame.depth);
         bind(4,frame.overlay?frame.overlay:frame.depth);
         for(int pass=reuse?1:0;pass<=(reuse?2:0);++pass){
@@ -269,7 +301,8 @@ public:
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,0);
         glBindImageTexture(0,0,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA8);
         for(int unit=5;unit>=0;--unit)bind(unit,0);
-        lastPts=frame.pts;
+        if(midpoint)slot^=1;
+        else lastPts=frame.pts;
         source=frame.rgb;map=frame.depth;version=frame.version;
         // Detection samples the depth grid. Only the detected bar edges
         // need a half-cell guard against rounding into the original bars.
@@ -288,8 +321,8 @@ public:
               const std::array<float,4>& crop,float shift,float conv,
               float hpX=0.f,float hpY=0.f,int edgeMode=0,float fadeStrength=.16f)const{
         glUseProgram(pEyes);
-        bind(0,rgb);bind(1,field);bind(2,front);bind(3,image[0].up);bind(4,source);
-        glBindBufferBase(GL_UNIFORM_BUFFER,1,fit);
+        bind(0,rgb);bind(1,field);bind(2,front);bind(3,image[0].up);bind(4,source);bind(5,interior);
+        glBindBufferBase(GL_UNIFORM_BUFFER,1,drawFit);
         glUniform4fv(0,1,crop.data());
         glUniform4fv(5,1,activeRect.data());
         glUniform2f(2,hpX,std::clamp(hpY,-.25f*shift,.25f*shift));
@@ -303,7 +336,7 @@ public:
             glDrawArrays(GL_TRIANGLES,0,3);
         }
         glBindBufferBase(GL_UNIFORM_BUFFER,1,0);
-        for(int unit=4;unit>=0;--unit)bind(unit,0);
+        for(int unit=5;unit>=0;--unit)bind(unit,0);
     }
 };
 

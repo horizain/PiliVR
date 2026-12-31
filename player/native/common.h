@@ -196,6 +196,13 @@ inline void attach(GLuint fbo,GLuint tex,GLenum target=GL_FRAMEBUFFER) {
 #include "motion_pacer.h"
 struct Frame {
     GLuint tex=0;
+    // Screen-space overlay, protected by exactly the same producer and
+    // consumer fences as tex. The depth estimator can reuse its texture.
+    struct DepthInset {
+        GLuint tex=0;
+        int w=0,h=0;
+        bool valid=false;
+    } inset;
     GLsync fence=nullptr;
     GLsync consumerFence=nullptr;
     int stream=0,mode=0,strength=0,width=0;
@@ -235,6 +242,7 @@ struct App {
     std::atomic<int> renderWidth{2400};
     std::atomic<int> playbackHz{0};
     std::atomic<int> inspection{0};
+    int depthLayout()const{return pilivr::depthLayout(inspection.load(),strength.load());}
     int windowMm=2050,windowWidthMm=2895;
     std::atomic<float> aspect{16.f/9};
     std::atomic<uint64_t> signaled{0},revision{0},produced{0},consumed{0};

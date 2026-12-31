@@ -24,11 +24,15 @@ python3 tests/stereo_motion_test.py -v
   test -n "$pid"
   adb logcat -d --pid="$pid" -v raw -s PiliXR:I PiliPlayer:I |
     grep -E '^(CADENCE|VIDEO) stream=' > build/stereo-motion.log
-  python3 tests/stereo_motion.py --log build/stereo-motion.log --factor 2
+  python3 tests/stereo_motion.py --log build/stereo-motion.log --factor 2 --require-camera
 )
 ```
 
 关插帧用 `--factor 1`，开双倍插帧用 `--factor 2`。不适用于省电插帧、深度预览、直播或切镜。两个报告时钟各自排除首尾窗口，至少各留下两个窗口。对照 `latchFps`、`acceptedDepthFps`、`outputFps` 和 `presentFps` 的中位数。后两项的目标乘以插帧倍数。默认允许 5% 的统计误差，可用 `--minimum` 调整。连续镜头中出现 `flat` 即报错。`expired` 单独报告。不要把这两个数相加，也不要用含插帧的总数作为源帧分母。
+
+在 DA2 普通点播中，`--require-camera` 逐窗检查真实帧和中间帧是否都由 CameraLayers 绘制。这样即使帧率正常，也能发现切换插帧时退回另一套立体投影的情况。旧版本没有 `cameraMidFrames` 计数，复查旧日志时省略这个选项。
+
+另测暂停时的深度画中画。固定同一帧、眼位和光学参数，分别在 1× 和 2× 下打开再关闭画中画。主画面应复用同一对眼图，不能重新估深。用画中画以外的人脸和肢体特征作对照。并排预览会重新布局，需单独验证。实机截图会随头动和合成器重投影发生微移，不能当作未经过变换的眼纹理。
 
 ## 固定门框片段的像素
 

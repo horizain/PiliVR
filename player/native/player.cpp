@@ -226,7 +226,9 @@ JNI_FN(interpolation)(JNIEnv* env,jobject self,jboolean enabled,jboolean eco){
 JNI_FN(inspectDepth)(JNIEnv* env,jobject self,jint presentation){
     if(auto app=get(env,self)){
         int view=std::clamp(int(presentation),0,2);
-        if(app->inspection.exchange(view)!=view)app->refresh();
+        const int old=app->inspection.exchange(view);
+        const int strength=app->strength.load();
+        if(pilivr::depthLayout(old,strength)!=pilivr::depthLayout(view,strength))app->refresh();
         LOGI("DEPTH view=%d",view);
     }
 }

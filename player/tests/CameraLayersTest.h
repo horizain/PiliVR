@@ -315,6 +315,52 @@ inline void singleSurface(){
     std::puts("PASS camera no background evidence and textured ramp through convergence");
 }
 
+// Two photographic features on a small foreground card. Local relief
+// should not resize the card differently in the two eyes. A flat result
+// would also have equal widths, so check the mean displacement as well.
+inline void smallSubject(){
+    constexpr int W=1024,H=128,w=W/4,h=H/4;
+    constexpr float shift=.05f,conv=.125f,nearZ=.84375f;
+    std::vector<uint8_t> src(W*H*4,255);
+    for(int y=0;y<H;y++)for(int x=0;x<W;x++){
+        const int dx=std::abs(2*x+1-W);
+        auto* c=src.data()+4*(y*W+x);
+        c[0]=c[1]=c[2]=dx<112?80:185;
+        if(std::abs(dx-32)<6)c[0]=235;
+    }
+    const GLuint rgb=createTexture2D(W,H,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,src.data());
+    CameraLayers layers;
+    for(int sign:{-1,1}){
+        GLuint map=layeredDepth(w,h,[&](int x,int){
+            const float p=x+.5f-w/2;
+            return std::abs(p)<14.f?nearZ+sign*.024f*std::sin(p*.39269908f):.5f;
+        });
+        require(layers.prepare({rgb,map,W,H,w,h,0,1,true}),"small subject prepare");
+        const auto out=draw(layers,rgb,W,H,shift,conv);
+        double widths[2]{},centres[2]{};
+        for(int eye:{0,1})for(int side:{-1,1}){
+            const int expected=W/2+side*16+(eye?-11:11);
+            double total=0.,sum=0.;
+            for(int x=expected-8;x<=expected+8;x++){
+                auto c=wavePixel(out,W,eye,x,H/2);
+                const double t=std::max(0,int(c[0])-int(c[1]));
+                sum+=t*(x+.5);
+                total+=t;
+            }
+            require(total>700,"missing feature on narrow foreground");
+            widths[eye]+=side*sum/total;
+            centres[eye]+=.5*sum/total;
+        }
+        const double disparity=centres[0]-centres[1];
+        std::printf("camera small subject widths %.3f / %.3f disparity %.3f\n",widths[0],widths[1],disparity);
+        require(std::abs(widths[0]-widths[1])<1.,"narrow subject stretched between eyes");
+        require(std::abs(disparity-2.*W*shift*(nearZ-.5f-conv))<1.,"lost small subject depth");
+        glDeleteTextures(1,&map);
+    }
+    glDeleteTextures(1,&rgb);
+    checkGl("small subject");
+}
+
 // Feed the first extension pass a camera field with known plateau fits.
 // A single bad row used to generate five horizontal teeth. The reverse
 // failure was a split in a coherent silhouette halfway between good rows.
@@ -332,10 +378,7 @@ inline void spatialSupport(){
         else p[0]=.25f; // Only the near plateau agrees with the centre.
     }
     glActiveTexture(GL_TEXTURE0);
-    GLuint result=0;
-    glGenTextures(1,&result);
-    glBindTexture(GL_TEXTURE_2D,result);
-    glTexStorage2D(GL_TEXTURE_2D,1,GL_RGBA16F,w,h);
+    const GLuint result=cameraMap(w,h),interior=cameraMap(w,h);
     auto run=[&](const char* shader,bool extend){
         GLuint program=DisparityGpu::compileCompute(shader,"camera spatial support");
         require(program!=0,"camera spatial shader");
@@ -344,8 +387,12 @@ inline void spatialSupport(){
         if(extend){
             glUniform2i(0,22,5);
             glUniform1i(1,1);
+        }else{
+            glUniform1i(0,22);
+            glBindImageTexture(1,interior,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA16F);
         }
         glBindImageTexture(0,result,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA16F);
+        checkGl("spatial support images");
         glDispatchCompute((w+7)/8,(h+7)/8,1);
         auto out=readSurface(result,w,h);
         glBindImageTexture(0,0,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA16F);
@@ -369,6 +416,32 @@ inline void spatialSupport(){
     out=run(pilivr::camera::stabilize,false);
     require(out[mid*w]==input[mid*w],"zero span reopened during stabilization");
     for(const auto& p:out)require(p[0]<=p[1],"camera depth order inverted");
+    // A ripple on a foreground card should alter the interior lookup
+    // without shifting either contour or modifying the coverage field.
+    for(int y=0;y<h;y++)for(int x=0;x<w;x++){
+        const float fg=x==20?.84375f:.8125f;
+        input[y*w+x]={.5f,fg,x>=10 && x<=30?fg:.5f,1.f};
+    }
+    out=run(pilivr::camera::stabilize,false);
+    auto offset=readSurface(interior,w,h);
+    require(offset[mid*w+20][0]<-.01f,"missing interior correction");
+    for(int x:{9,10,30,31}){
+        require(offset[mid*w+x]==SurfacePixel{},"interior correction crossed a silhouette");
+        require(out[mid*w+x]==input[mid*w+x],"interior correction changed a silhouette");
+    }
+    // Remove one boundary, then put an incompatible surface inside it.
+    // Neither configuration is a compact subject on a single plateau.
+    for(int y=0;y<h;y++)for(int x=31;x<w;x++)input[y*w+x][2]=.8125f;
+    run(pilivr::camera::stabilize,false);
+    require(readSurface(interior,w,h)[mid*w+20]==SurfacePixel{},"open slope flattened");
+    for(int y=0;y<h;y++){
+        for(int x=31;x<w;x++)input[y*w+x][2]=.5f;
+        input[y*w+25]={.5f,.96875f,.96875f,1.f};
+    }
+    run(pilivr::camera::stabilize,false);
+    require(readSurface(interior,w,h)[mid*w+20]==SurfacePixel{},"unrelated foreground joined");
+    glBindImageTexture(1,0,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA16F);
+    glDeleteTextures(1,&interior);
     glDeleteTextures(1,&result);
     checkGl("spatial support");
     std::puts("PASS camera spatial support, isolated rows, matched gaps and incompatible plateaux");
@@ -532,7 +605,8 @@ inline void connectedSurfaces(){
 // Calibrated rays for both counterexamples. A 1024-wide eye at 1/16
 // shift and 1/8 convergence samples the near and far planes 24 px apart.
 template<class Near, class Colour>
-std::vector<uint8_t> historyFrame(CameraLayers& camera,int frame,bool cut,Near nearPlane,Colour colour){
+std::vector<uint8_t> historyFrame(CameraLayers& camera,int frame,bool cut,Near nearPlane,Colour colour,
+                                  bool midpoint=false){
     constexpr int W=1024,H=192;
     // Additional stationary edges supply independent registration anchors.
     auto fixed=[](int x){return x%128<48;};
@@ -550,12 +624,51 @@ std::vector<uint8_t> historyFrame(CameraLayers& camera,int frame,bool cut,Near n
         for(int c=0;c<3;++c)src[4*(y*W+x)+c]=uint8_t(v);
     }
     auto rgb=createTexture2D(W,H,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,src.data());
-    require(camera.prepare({rgb,depth,W,H,W/4,H/4,33333333LL*(frame+1),uint64_t(frame+1),cut}),
+    require(camera.prepare({rgb,depth,W,H,W/4,H/4,33333333LL*(frame+1),uint64_t(frame+1),cut},midpoint),
             "background evidence prepare");
     auto out=draw(camera,rgb,W,H,.0625f,.125f);
     glDeleteTextures(1,&depth);
     glDeleteTextures(1,&rgb);
     return out;
+}
+
+inline void midpointHistory(){
+    auto sequence=[](bool motion){
+        CameraLayers camera;
+        auto wall=[](int x,int){return std::abs(x-512)<6?35:185;};
+        auto occluder=[](int x){return x<524;};
+        historyFrame(camera,0,true,[](int x){return x<476;},wall);
+        if(motion){
+            // Two grid samples between the same pair of real frames.
+            // They must not overwrite either the wall or its reference.
+            for(int i:{1,2})
+                historyFrame(camera,i,false,[](int x){return x<480;},
+                             [](int,int){return 220;},true);
+        }
+        return historyFrame(camera,3,false,occluder,[&](int x,int y){
+            return occluder(x)?70:wall(x,y);
+        });
+    };
+    const auto plain=sequence(false),motion=sequence(true);
+    require(wavePixel(plain,1024,1,520,96)[1]<50,"missing reference stripe");
+    require(plain==motion,"synthetic samples altered the next source frame");
+    std::puts("PASS camera real-frame history independent of interpolation");
+}
+
+inline void materialNotch(){
+    for(int sign:{-1,1})for(bool continuous:{false,true}){
+        CameraLayers camera;
+        auto pos=[&](int x){return sign>0?x:1023-x;};
+        auto nearPlane=[&](int x){return pos(x)>=520;};
+        historyFrame(camera,0,true,[](int){return false;},[](int,int){return 180;});
+        auto out=historyFrame(camera,1,false,nearPlane,[&](int x,int){
+            return pos(x)>=(continuous?504:520)?24:180;
+        });
+        int eye=sign>0?0:1;
+        auto c=wavePixel(out,1024,eye,pos(528),96);
+        require(std::abs(c[1]-(continuous?24:180))<4,"material notch or real disocclusion");
+    }
+    std::puts("PASS camera mirrored material notches and open edges");
 }
 
 // The same apparent dip can be a real opening or a depth error. A visible
@@ -617,6 +730,9 @@ inline void observationReplacement(){
 
 
 inline void unit(){
+    smallSubject();
+    midpointHistory();
+    materialNotch();
     activeFrame();
     registeredMotion();
     independentMotion();

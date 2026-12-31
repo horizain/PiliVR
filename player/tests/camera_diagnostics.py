@@ -38,17 +38,18 @@ def instrument(destination):
     queue = "async_depth.h"
     after(video, "struct Movie {", "    CameraTiming timer;")
     before(video, "        const bool gpuOk = disparityGpu.run(zip.smooth.data(),", """
-        if(direct)timer.start(renderPts);""")
-    replace(video, "            cameraLayers.prepare(camera);", "            cameraLayers.prepare(camera,timer);")
-    replace(layers, "bool prepare(const CameraInput& frame){",
-            "bool prepare(const CameraInput& frame,CameraTiming& timer){")
-    after(layers, "        if(!available(frame)){reset();return false;}", "        timer.point(1);")
+        if(direct && !interpolation)timer.start(renderPts);""")
+    replace(video, "cameraLayers.prepare(cameraSource);", "cameraLayers.prepare(cameraSource,timer);")
+    replace(video, "cameraLayers.prepare(sample,true);", "cameraLayers.prepare(sample,timer,true);")
+    replace(layers, "bool prepare(const CameraInput& frame,bool midpoint=false){",
+            "bool prepare(const CameraInput& frame,CameraTiming& timer,bool midpoint=false){")
+    after(layers, "        if(!available(frame) || (midpoint && !reserveMidpoint())){reset();return false;}", "        timer.point(1);")
     after(layers, "        store(front,W,H);", "        timer.point(2);")
     after(layers, "        store(observations[slot],bg.w,bg.h);", "        timer.point(3);")
     after(layers, "        fill();", "        timer.point(4);")
     after(video, "           cameraLayers.matches(source,depthTex,captured->depthVersion)){", "            timer.point(5);")
-    before(video, "            cameraLayers.draw(sharpened?", "            timer.point(6);")
-    before(video, "            ++cameraFrames;", "            timer.point(7);")
+    before(video, "        cameraLayers.draw(sharpened?", "        timer.point(6);")
+    after(video, "                          pose.clampedHpX(),pose.hpRawY,edgeMode,fadeStrength);", "        timer.point(7);")
     after(video, "                           nullptr,0,bgColor,bgGeom);", "                    timer.cancel();")
 
     # Sequence resets on seek. The capture time, generation and PTS must
@@ -88,7 +89,7 @@ def instrument(destination):
         if(earlyCamera)LOGI("PROBE depth t=%lld gpuStart=%lld gpuReady=%d pts=%lld cap=%lld match=%d staged=%d bound=%d pairGap=%d cut=%d confidence=%.2f history=%d flat=%d",
             CameraTiming::tick(),beforeGPU,int(gpuTemporal),(long long)renderPts,CameraTiming::tick(pending.outputStarted),
             int(depthStream.match),int(staged),int(pending.boundDepth),int(pending.pairGap),int(cut),double(confidence),int(zip.history),int(noDepth));""")
-    before(video, "        const bool direct=zip.isDa2 && !app.interpolate", """
+    before(video, "        const bool direct=zip.isDa2 && !app.depthLayout()", """
         const auto allocStart=CameraTiming::tick();""")
     after(video, "        if(!direct)cameraLayers.reset();", """
         if(earlyCamera)LOGI("PROBE renderer t=%lld start=%lld pts=%lld direct=%d",

@@ -19,7 +19,7 @@ class Frame(NamedTuple):
     curvature: object
 
 
-def playback(lines, factor, minimum=0.95):
+def playback(lines, factor, minimum=0.95, *, require_camera=False):
     """VIDEO and CADENCE use independent clocks. Never zip their windows."""
     windows = {"VIDEO": [], "CADENCE": []}
     for line in lines:
@@ -57,9 +57,25 @@ def playback(lines, factor, minimum=0.95):
     # Counts are not fractions. A VIDEO window can include intermediate frames.
     if sum(counts["flat"]):
         failures.append("flat")
-    return dict(videoWindows=len(video), cadenceWindows=len(cadence), factor=factor,
-                flat=sum(counts["flat"]), expired=sum(counts["expired"]),
-                medianFps={k: round(v, 3) for k, v in medians.items()}), failures
+    report = dict(videoWindows=len(video), cadenceWindows=len(cadence), factor=factor,
+                  flat=sum(counts["flat"]), expired=sum(counts["expired"]),
+                  medianFps={k: round(v, 3) for k, v in medians.items()})
+    if require_camera:
+        # A fast fallback can pass every cadence test while distorting the
+        # source pictures or the midpoints. Check each VIDEO window alone.
+        try:
+            rows = [(int(w["frames"]), int(w["cameraFrames"]), int(w["cameraMidFrames"]))
+                    for w in video]
+        except (KeyError, ValueError) as error:
+            raise ValueError("Missing camera path counters in VIDEO") from error
+        if any(n <= 0 or real < 0 or mid < 0 for n, real, mid in rows):
+            raise ValueError("Invalid camera path counters in VIDEO")
+        if any(real + mid != n or not real or bool(mid) != (factor == 2)
+               for n, real, mid in rows):
+            failures.append("cameraPath")
+        report["cameraFrames"] = sum(real for _, real, _ in rows)
+        report["cameraMidFrames"] = sum(mid for _, _, mid in rows)
+    return report, failures
 
 
 def door(view):
@@ -167,6 +183,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--log", type=Path, help="raw release VIDEO and CADENCE log")
     parser.add_argument("--factor", type=int, choices=(1, 2), help="expected output per source frame")
+    parser.add_argument("--require-camera", action="store_true",
+                        help="verify DA2 camera rendering for both real and interpolated frames")
     parser.add_argument("--minimum", type=float, default=0.95)
     parser.add_argument("--views", type=Path, help="decoded, left and right RGB crops in a .npy file")
     parser.add_argument("--reference", type=Path, help="same shot, same optics and strength")
@@ -178,10 +196,13 @@ def main():
         parser.error("Supply --log or --views. A reference requires --views.")
     if bool(args.log) != bool(args.factor):
         parser.error("Specify --log and --factor together")
+    if args.require_camera and not args.log:
+        parser.error("--require-camera needs --log")
     reports, failures = {}, []
     if args.log:
         with args.log.open(errors="replace") as lines:
-            reports["playback"], problems = playback(lines, args.factor, args.minimum)
+            reports["playback"], problems = playback(lines, args.factor, args.minimum,
+                                                     require_camera=args.require_camera)
         failures.extend(problems)
     if args.views:
         import numpy as np

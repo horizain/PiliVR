@@ -307,7 +307,8 @@ float roundedSdf(vec2 p, vec2 center, vec2 halfSize, float radius){
     return length(max(q,vec2(0.)))+min(max(q.x,q.y),0.)-radius;
 }
 void main(){
-    vec2 coord=panelKind>0?vec2(uv.x,1.-uv.y):vec2((float(eye)+uv.x)*.5,uv.y);
+    vec2 coord=panelKind>0?vec2(uv.x,1.-uv.y):
+        (panelKind<0?uv:vec2((float(eye)+uv.x)*.5,uv.y));
     vec4 c=texture(tex,coord);
     if(panelKind>0){
         vec2 p=coord*panelSize;
@@ -368,7 +369,7 @@ void main(){
             float feather=fx*fy;
             c=vec4(c.rgb*feather,c.a*feather);
         }
-    }else if(edgeMode==0){
+    }else if(panelKind==0 && edgeMode==0){
         vec2 fp=vec2(uv.x,1.-uv.y)*panelSize;
         float d=roundedSdf(fp,panelSize*.5,panelSize*.5,36.);
         float inside=1.-smoothstep(-.5,.5,d);
@@ -574,7 +575,7 @@ void main(){
             const float fps=app.trackFps.load();
             if(motion&&period<=0&&fps>1.f)period=std::llround(5.e8/fps);
             const bool buffered=motion&&app.orderedSurface&&app.normalRate&&
-                !app.isLiveStream&&!app.inspection&&fps>=23.f&&fps<=30.1f;
+                !app.isLiveStream&&!app.depthLayout()&&fps>=23.f&&fps<=30.1f;
             const bool fastDirect=!motion&&!app.interpolate&&!app.isLiveStream&&app.strength>0;
             const pilivr::MovieTick tick{when,displayPeriod,period,motion,buffered,fastDirect};
             const bool selected=movie.latch(app,tick,delivery,waitFence,[&](const Frame& next){
@@ -682,6 +683,20 @@ void main(){
             glUniform1i(sceneHoverStyle,0);
             glUniform1i(sceneLensCount,0);
             glDrawArrays(GL_TRIANGLES,0,3);
+        }
+        // Draw only within the inset. A paused toggle reuses the immutable
+        // pair, including its pose, history and source/midpoint identity.
+        if(cur.inset.valid){
+            if(copied)sw.bind(dest);
+            const auto& v=cur.inset;
+            const int w=std::max(1,v.w*sw.w/cur.width);
+            const int h=std::max(1,v.h*sw.h/videoHeight(cur.width));
+            glViewport(sw.w-w-sw.w/55,sw.h-h-sw.h/32,w,h);
+            glBindTexture(GL_TEXTURE_2D,v.tex);
+            glUseProgram(scene);
+            glUniform1i(scenePanelKind,-1);
+            glDrawArrays(GL_TRIANGLES,0,3);
+            glBindTexture(GL_TEXTURE_2D,cur.tex);
         }
 #if PILI_TEST
         if(copied&&!sample.empty())sw.bind(dest);
@@ -891,6 +906,7 @@ void main(){
                         const auto& cur=app.frames[slot];
                         snap.id=cur.id;
                         snap.tex=cur.tex;
+                        if(app.inspection.load()==2)snap.inset=cur.inset;
                         snap.width=cur.width;
                         snap.stream=cur.stream;
                         snap.epoch=cur.epoch;
@@ -902,7 +918,8 @@ void main(){
                         snap.stream==app.stream.load()&&snap.epoch==app.epoch.load()&&requestedFilm==app.presentation.load();
                     if(!validSnap)movie.slot=app.reading=-1;
                     submitSnap=validSnap&&room(2);
-                    copy=submitSnap&&(r.picture.id!=snap.id||edgeChanged||!sample.empty());
+                    copy=submitSnap&&(r.picture.id!=snap.id||r.picture.depthInset!=snap.inset.valid||
+                                     edgeChanged||!sample.empty());
                     if(copy)app.frameCopyInFlight=true;
                 }
                 if(submitSnap){
@@ -926,7 +943,7 @@ void main(){
                         glBindFramebuffer(GL_FRAMEBUFFER,0);
                         fenceFilmRead();
                         for(auto& sw:r.film)sw.release();
-                        r.picture={snap.id,requestedFilm};
+                        r.picture={snap.id,requestedFilm,snap.inset.valid};
                     }
                     // Closing may have raced a failed fence during swapchain release.
                     if(consumerFence.pending()&&movie.slot<0)

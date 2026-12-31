@@ -1658,6 +1658,16 @@ void testTrackOwnership(const std::string& midFs){
     constexpr float near=.74f,far=.33f,shift=.08f;
     const GLuint da=layeredDepth(w,h,[](int,int){return near;});
     const GLuint db=layeredDepth(w,h,[](int,int){return far;});
+    // The camera renderer evaluates the same guide a second time on
+    // physical depths. A mixed footprint must pick the same source as RGB.
+    const GLuint material=cameraMap(w,h);
+    glBindFramebuffer(GL_FRAMEBUFFER,target.fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,material,0);
+    glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,da);
+    glActiveTexture(GL_TEXTURE1);glBindTexture(GL_TEXTURE_2D,db);
+    glActiveTexture(GL_TEXTURE2);glBindTexture(GL_TEXTURE_2D,guide);
+    glDrawArrays(GL_TRIANGLES,0,3);
+    const auto midDepth=readSurface(material,w,h);
     pilivr::StereoProjector projector;
     const auto view=projector.resolve(da,shift,0,db,guide,.5f);
     require(view,"R21 interval ownership projection");
@@ -1665,11 +1675,12 @@ void testTrackOwnership(const std::string& midFs){
     for(int x=w/2-3;x<=w/2+2;++x){
         const auto* expected=x<w/2?aColor:bColor;
         for(int c=0;c<3;++c)require(pixels[4*(4*w+x)+c]==expected[c],"R21 midpoint RGB blended opposite ownership");
+        require(std::abs(midDepth[4*w+x][2]-(x<w/2?near:far))<.001f,"R21 camera material and RGB diverged");
         require(std::abs(geom[4*w+x][2]-(x<w/2?near:far))<.001f,"R21 midpoint camera geometry ownership");
     }
     glDeleteProgram(program);
-    const GLuint textures[]={a,b,guide,da,db};
-    glDeleteTextures(5,textures);
+    const GLuint textures[]={a,b,guide,da,db,material};
+    glDeleteTextures(6,textures);
     std::puts("PASS R21 shared guide color and geometry ownership");
 
     // Supply deterministic tracks to the real visibleMotion function. The
@@ -1705,9 +1716,9 @@ vec3 visibleMotion(vec2 q){
     }
     glUniform1f(glGetUniformLocation(neighborProgram,"phaseBias"),.20f);
     glViewport(0,0,1,1);
-    // This probe returns visibleMotion before packing. Both guide producers
+    // This probe returns visibleMotion before packing. All guide producers
     // must score the neighboring track using this pixel's own weight.
-    for(int mode:{2,4}){
+    for(int mode:{2,4,5}){
         glBindFramebuffer(GL_FRAMEBUFFER,target.fbo);
         glUniform1i(glGetUniformLocation(neighborProgram,"mid"),mode);
         glDrawArrays(GL_TRIANGLES,0,3);
@@ -2967,8 +2978,14 @@ vec3 estimatedVisibleMotion(vec2 q){
             glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
             glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
             drawGuide(mid,pair,w,h,guide,shift,input);
-            glDeleteTextures(1,&input);
             const auto encoded=readSurface(guide,w,h);
+            drawGuide(mid,pair,w,h,guide,shift,input,5);
+            glDeleteTextures(1,&input);
+            const auto materialGuide=readSurface(guide,w,h);
+            for(int i=0;i<w*h;++i){
+                require(std::equal(encoded[i].begin(),encoded[i].begin()+3,materialGuide[i].begin()) &&
+                        materialGuide[i][3]==0.f,"camera guide changed visibility or retained scalar depth");
+            }
             for(int y=0;y<h;++y){
                 for(int i:{y*w+q-1,y*w+q})
                     require(encoded[i][0]==direct[i][0] && encoded[i][2]==direct[i][2],

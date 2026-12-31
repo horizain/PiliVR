@@ -284,7 +284,46 @@ precision highp float;
 precision highp int;
 layout(local_size_x=8,local_size_y=8) in;
 layout(binding=0) uniform highp sampler2D field;
+layout(location=0) uniform int radius;
 layout(rgba16f,binding=0) writeonly uniform highp image2D result;
+layout(rgba16f,binding=1) writeonly uniform highp image2D interiorMap;
+// Both eyes need the same local reference on a small, rounded foreground.
+// Keep it separate from geometry. This correction can move texture inside
+// an opaque surface but never its silhouette, registration or visibility.
+vec2 interiorOffset(ivec2 i,ivec2 size,vec4 v){
+    float span=v.g-v.r;
+    if(span<=.055)return vec2(0.);
+    float interior=smoothstep(.055,.125,span)*smoothstep(.60,.90,(v.b-v.r)/span);
+    if(interior<=0.)return vec2(0.);
+    float total=v.g,weight=1.,lo=v.g,hi=v.g;
+    for(int signX=-1;signX<=1;signX+=2){
+        float link=1.,side=0.,edge=0.;
+        // A bounded subject has a background on both sides. The full
+        // fitting band is also the maximum extent of this search.
+        for(int k=1;k<=2*radius;k++){
+            int x=i.x+signX*k;
+            if(x<0 || x>=size.x)break;
+            vec2 n=texelFetch(field,ivec2(x,i.y),0).gb;
+            float a=smoothstep(.28,.52,(n.y-v.r)/span);
+            float taper=1.-smoothstep(1.5*float(radius),2.*float(radius),float(k));
+            edge=max(edge,link*(1.-a)*taper);
+            link=min(link,a);
+            if(link<=0.)break;
+            float z=mix(v.g,n.x,link);
+            lo=min(lo,z);
+            hi=max(hi,z);
+            if(hi-lo>=.09)return vec2(0.);
+            total+=link*n.x;
+            side+=link;
+        }
+        // Fade the correction out at either side of the subject. Leave
+        // the outer two depth texels and thin features untouched.
+        interior*=edge*smoothstep(2.,4.,side);
+        if(interior<=0.)return vec2(0.);
+        weight+=side;
+    }
+    return (total/weight-v.gb)*interior*(1.-smoothstep(.04,.09,hi-lo));
+}
 void main(){
     ivec2 i=ivec2(gl_GlobalInvocationID.xy),size=imageSize(result);
     if(any(greaterThanEqual(i,size)))return;
@@ -303,6 +342,7 @@ void main(){
         v.rg=z/weight;
     }
     imageStore(result,i,v);
+    imageStore(interiorMap,i,vec4(interiorOffset(i,size,v),0.,0.));
 }
 )glsl";
 
@@ -712,6 +752,7 @@ layout(binding=1) uniform highp sampler2D field;
 layout(binding=2) uniform highp sampler2D front;
 layout(binding=3) uniform highp sampler2D clean;
 layout(binding=4) uniform highp sampler2D original;
+layout(binding=5) uniform highp sampler2D interiorMap;
 layout(std140,binding=1) uniform Fit {vec4 phase;};
 layout(location=0) uniform vec4 rect;
 layout(location=1) uniform vec4 uProjection;
@@ -740,8 +781,8 @@ float flank(vec2 p,vec2 stepUV,vec3 c){
 }
 vec3 resolvedBackground(vec2 p,vec2 f,vec2 b,vec3 visible,vec4 wall){
     vec3 saved=wall.rgb/wall.a;
-    // Leave cold fills, observed wall texture and true disocclusions alone.
-    if(phase.z<.5 || wall.a>=.99)return saved;
+    // Do not replace a fresh observation.
+    if(wall.a>=.99)return saved;
     float conflict=smoothstep(.06,.14,colourDistance(visible,saved));
     if(conflict<=0.)return saved;
     vec3 here=textureLod(movie,f,0.).rgb;
@@ -751,11 +792,14 @@ vec3 resolvedBackground(vec2 p,vec2 f,vec2 b,vec3 visible,vec4 wall){
     variation=max(variation,colourDistance(here,textureLod(movie,.5*(f+b),0.).rgb));
     float continuous=1.-smoothstep(.035,.09,variation);
     if(continuous<=0.)return saved;
-    // Probe in camera space, in units of the depth map. An open edge
-    // has only one side and must still reveal the registered background.
+    // In a depth notch the far ray can hit the opaque part of the very
+    // same material as the near ray. With no image edge between the rays
+    // the fill would cut a hole through it, even on a cold frame.
+    float supported=sameMaterial(b,here);
     vec2 dx=vec2(3./float(textureSize(field,0).x),0.);
-    float both=min(flank(f,-dx,here),flank(f,dx,here));
-    return mix(saved,here,conflict*continuous*both);
+    if(phase.z>.5 && supported<1.)
+        supported=max(supported,min(flank(f,-dx,here),flank(f,dx,here)));
+    return mix(saved,here,conflict*continuous*supported);
 }
 void main(){
     vec2 p=rect.xy+uv*rect.zw;
@@ -771,10 +815,13 @@ void main(){
     vec2 ray=vec2(offset+parallax.x,-parallax.y)*rect.zw;
     vec4 g=textureLod(field,p,0.);
     float z=projectComfort(g.b);
+    // The map checks the source. Check the other end of the inverse
+    // too: an opaque hit across a contour is not an interior reprojection.
+    float inside=smoothstep(.60,.90,(g.b-g.r)/max(.001,g.g-g.r));
     vec3 rgb;
     if(g.a<=.01 || g.g-g.r<.04){
         vec2 q=bound(p+ray*z);
-        z=projectComfort(textureLod(field,q,0.).b);
+        z=projectComfort(textureLod(field,q,0.).b+inside*textureLod(interiorMap,q,0.).g);
         rgb=textureLod(movie,bound(p+ray*z),0.).rgb;
     }else{
         // Each layer refines its own inverse at its own source position.
@@ -800,7 +847,9 @@ void main(){
             fore=mix(plateau,fore,smoothstep(.01,.30,df.a));
         }
         if(fore.a>.999){
-            rgb=textureLod(movie,f,0.).rgb;
+            float dz=inside*textureLod(interiorMap,f,0.).r;
+            vec2 sampleAt=bound(p+ray*projectComfort(pair.g+trust.y*dz));
+            rgb=textureLod(movie,sampleAt,0.).rgb;
         }else{
             vec3 back=textureLod(movie,b,0.).rgb;
             vec4 db=textureLod(field,b,0.);

@@ -419,6 +419,16 @@ static void testSurfaceClock(){
 }
 
 int main(){
+    for(int strength=0;strength<=3;++strength){
+        check(depthLayout(0,strength)==0,"normal playback layout");
+        check(depthLayout(1,strength)==1,"split inspector lost its own layout");
+        check(depthLayout(2,strength)==(strength?0:2),"inset changed stereo scheduling or lost 2D depth");
+    }
+    FilmPicture shown{12,3,true};
+    shown.retain(3);
+    check(shown.depthInset,"paused frame forgot its inset");
+    shown.retain(4);
+    check(!shown.depthInset && !shown.id,"a new movie inherited the prior inset");
     for(bool motion:{false,true})
         for(int delayMs:{0,5,10,14,25,40})testFenceDelay(motion,delayMs);
     testFenceTransitions();
