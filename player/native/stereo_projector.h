@@ -40,6 +40,8 @@ class StereoProjector {
     int recentEndpoint=1;
     uint64_t endpointBuilds=0;
 
+public:
+    // Physical depth must have identical units on both rendering paths.
     static constexpr const char* projectionMath=R"glsl(
 float projectComfort(float z){
     float t=z-.5-uProjection.y;
@@ -55,6 +57,7 @@ float projectComfort(float z){
     return t;
 }
 )glsl";
+private:
     static constexpr const char* kernel=R"glsl(#version 310 es
 layout(local_size_x=64,local_size_y=2) in;
 layout(binding=7) uniform highp sampler2D first;

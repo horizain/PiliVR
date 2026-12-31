@@ -10,6 +10,7 @@
 #include "projected_layers.h"
 #include "stereo_projector.h"
 #include "projected_bg_cache.h"
+#include "camera_layers.h"
 #include "motion_surface.h"
 #include "video_source_sizing.h"
 #include "depth_cadence.h"
@@ -463,8 +464,11 @@ struct Movie {
     bool guideUnavailable=false;
     pilivr::StereoProjector projector;
     pilivr::ProjectedBgCache bgCache{true};
+    pilivr::CameraLayers cameraLayers;
+    int cameraFrames=0;
     int64_t bgLastRenderPts=-1,bgClockNs=0,bgLastWallNs=0,bgCacheFramePts=-1;
     void resetBgCache(){
+        cameraLayers.reset();
         bgCache.reset();
         bgLastRenderPts=-1;bgClockNs=0;bgLastWallNs=0;bgCacheFramePts=-1;
     }
@@ -2495,13 +2499,27 @@ void main(){
         if (!runGpuTemp) disparityGpu.resetTemporal();
         const bool curFlowOk = (pending.reproject || (useMotion && interpolation)) && !cut;
         zip.depthWritten();
+        // Only direct DA2 VOD uses the new pass. Preserve the existing
+        // stereo pair, preview, live stream and midpoint paths.
+        pilivr::CameraInput camera{target.rgbTex,zip.depth,rgbW,rgbH,zip.w,zip.h,
+            renderPts,zip.depthVersion,boundary.cacheCut(cut),overlayMaskPtr?zip.overlayMaskTex:0};
+        const auto& bounds=zip.lastActiveRect;
+        if(bounds.valid())camera.active={float(bounds.x0)/zip.w,float(bounds.y0)/zip.h,
+                                         float(bounds.x1)/zip.w,float(bounds.y1)/zip.h};
+        const bool direct=zip.isDa2 && !app.interpolate && !interpolation && !app.inspection &&
+            !app.isLiveStream && !app.videoSbs && app.videoStereoMode==0 &&
+            effectiveShift>0.f && cameraLayers.available(camera);
+        if(!direct)cameraLayers.reset();
         const bool gpuOk = disparityGpu.run(zip.smooth.data(),zip.small,zip.depth,zip.w,zip.h,effectiveShift,aspect,
                              runGpuTemp ? &zip.lastTempParams : nullptr,
                              curFlowOk ? motionMap[0] : 0, curFlowOk ? motionMap[1] : 0, true,preset,
-                             overlayMaskPtr ? zip.overlayMaskTex : 0, anchorFwd, anchorRev, zip.pointBorderTex);
+                             overlayMaskPtr ? zip.overlayMaskTex : 0, anchorFwd, anchorRev, direct?0:zip.pointBorderTex,direct);
         zip.layered=gpuOk && effectiveShift>0.f;
         if(!gpuOk || !zip.layered){
             resetBgCache();
+        }else if(direct){
+            if(bgCache.valid())bgCache.reset();
+            cameraLayers.prepare(camera);
         }else if(!noDepth){
             const int64_t wallNowNs=std::chrono::duration_cast<std::chrono::nanoseconds>(
                 Clock::now().time_since_epoch()).count();
@@ -2737,6 +2755,20 @@ void main(){
         // projected real frames and the scalar fallback on midpoints.
         const bool compatible=!app.interpolate || (stereoGuide && cameraProgram && !cameraUnavailable);
         const float hpXClamped=pose.clampedHpX();
+        if(!prepared && !inspection && !sbs && shift>0.f && captured &&
+           cameraLayers.matches(source,depthTex,captured->depthVersion)){
+            const bool sharpened=sharpenProgram && sharpenSource(source,rgbW,rgbH);
+            attach(fbo,frame.tex);
+            glClearColor(0,0,0,edgeMode==1?0.f:1.f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            cameraLayers.draw(sharpened?sharpColor:source,W,H,w,h,crop,shift,safeConv,
+                              hpXClamped,pose.hpRawY,edgeMode,fadeStrength);
+            ++cameraFrames;
+            const CaptionBox activeCap=capOverride?*capOverride:captionBox;
+            if(activeCap)captions.protect(source,activeCap,captured->w,captured->h,shift,W,H,w,h);
+            drawTextLayers(W,H,w,h,referenceShift);
+            return;
+        }
         GLuint reachTex=preparedReach;
         bool projected=prepared && preparedReach;
         if(!prepared && compatible && !inspection && !sbs && depthTex && shift>0.f &&
@@ -3358,7 +3390,7 @@ void main(){
                 resetZip(z320); resetZip(z384); resetZip(z512); resetZip(z448); resetZip(z518);
                 disparityGpu.resetTemporal();
                 depthStats={};
-                frames=captures=skips=pboMiss=pboWaits=0;inferTotal=ncnnTotal=motionTotal=dispTotal=work=maxMs=0;stats=Clock::now();
+                cameraFrames=frames=captures=skips=pboMiss=pboWaits=0;inferTotal=ncnnTotal=motionTotal=dispTotal=work=maxMs=0;stats=Clock::now();
                 fpsRealCnt=fpsOutCnt=graphCount=0;fpsWin=Clock::now();
                 graphTotal=processTotal=0;signalBase=signal;
                 signalFps=graphMs=processMs=-1.f;
@@ -3605,18 +3637,18 @@ void main(){
                 flushFps(interpolation);
                 if(millis(stats)>3000){
                     const double rate=1000.0/millis(stats);
-                    LOGI("VIDEO stream=%d mode=%d level=%d frames=%d inferred=%d skipped=%d fps=%.2f avg=%.2f max=%.2f infer=%.2f ncnn=%.2f mot=%.2f dispHostMs=%.2f pts=%lld inputPts=%lld leadUs=%d eye=%dx%d pbo=async misses=%d scale=%.2f waits=%d prefetched=0 trackFps=%.3f signalFps=%.2f graphMs=%.2f asyncDepth=1 acceptedDepthFps=%.2f exact=%d submitted=%d replaced=%d dropped=%d failed=%d reused=%d expired=%d flat=%d warped=%d maxAgeMs=%.1f dm=%d/%d/%llu/%llu/%d/%d/%d",
+                    LOGI("VIDEO stream=%d mode=%d level=%d frames=%d inferred=%d skipped=%d fps=%.2f avg=%.2f max=%.2f infer=%.2f ncnn=%.2f mot=%.2f dispHostMs=%.2f pts=%lld inputPts=%lld leadUs=%d eye=%dx%d pbo=async misses=%d scale=%.2f waits=%d prefetched=0 trackFps=%.3f signalFps=%.2f graphMs=%.2f asyncDepth=1 acceptedDepthFps=%.2f exact=%d submitted=%d replaced=%d dropped=%d failed=%d reused=%d expired=%d flat=%d warped=%d maxAgeMs=%.1f cameraFrames=%d dm=%d/%d/%llu/%llu/%d/%d/%d",
                         stream,mode,strength,frames,depthStats.received,skips,rate*frames,work/std::max(1,frames),maxMs,
                         inferTotal/captures,ncnnTotal/std::max(1,depthStats.received),motionTotal/captures,dispTotal/captures,
                         (long long)videoPts,(long long)ppts,app.motionLeadUs.load(),W,videoHeight(W),pboMiss,pzip.framing.scale,pboWaits,app.trackFps.load(),signalFps,graphMs,
                         rate*depthStats.received,depthStats.exact,depthStats.submitted,depthStats.replaced,depthStats.dropped,depthStats.failed,depthStats.reused,
-                        depthStats.expired,depthStats.flat,depthStats.warped,depthStats.maxAgeMs,
+                        depthStats.expired,depthStats.flat,depthStats.warped,depthStats.maxAgeMs,cameraFrames,
                         danmakuTexture!=nullptr?1:0,app.danmakuEnabled.load()?1:0,(unsigned long long)app.danmakuSerial.load(),(unsigned long long)lastDanmaku,hasDanmaku?1:0,inspect,lastDanmakuRc);
                     if(clockBridges){
                         LOGI("INTERPOLATE clockBridges=%d",clockBridges);
                         clockBridges=0;
                     }
-                    stats=Clock::now();frames=captures=skips=pboMiss=pboWaits=0;depthStats={};
+                    stats=Clock::now();cameraFrames=frames=captures=skips=pboMiss=pboWaits=0;depthStats={};
                     inferTotal=ncnnTotal=motionTotal=dispTotal=work=maxMs=0;
                 }
             }

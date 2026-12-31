@@ -8220,6 +8220,7 @@ void main(){
 
 }  // namespace
 
+#include "CameraLayersTest.h"
 #include "StereoRevealCases.h"
 
 int main(int argc, char** argv) {
@@ -8258,6 +8259,16 @@ int main(int argc, char** argv) {
         initEgl();
         const std::string jbuFs = extractShader(videoText, "stereo2d");
         const std::string midFs = extractShader(videoText, "intermediate");
+        if(mode=="--camera-unit"){
+            cameraTest::unit();
+            return 0;
+        }
+        if(mode=="--camera-accept"){
+            cameraTest::unit();
+            revealCases::cameraAcceptance();
+            cameraTest::captured(videoText);
+            return 0;
+        }
         if(mode=="--reveal" || mode=="--reveal-accept"){
             revealCases::run(jbuFs,mode=="--reveal-accept");
             return 0;
