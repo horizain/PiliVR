@@ -745,10 +745,13 @@ int main(){
             };
             const float f1=peak(s1),f3=peak(s3),fBig=peak(big);
             assert(f3>.64f && f1>f3 && f1<fBig-.01f && fBig>.88f);
-            // On the LDI path (skipWidthCap=true), narrow dancers preserve full un-flattened depth.
-            const float f3Ldi=d.prepare(s3.data(),FW,FH,.034f,16.f/9,1.f,nullptr,
-                                        DisparityPreset::standard(),true)[FH/2*FW+FW/2];
-            assert(f3Ldi>fBig-.02f && f3Ldi>f3+.05f);
+            // All three figures must retain separation from the background
+            // after the active width limit, independent of their position.
+            const auto* layer=d.prepare(s3.data(),FW,FH,.034f);
+            for(int x:{FW/4,FW/2,3*FW/4}){
+                const int i=FH/2*FW+x;
+                assert(layer[i]>.80f && layer[i]-layer[i+FW/10]>.15f);
+            }
             std::fill(s1.begin()+(FH*72)/100*FW,s1.end(),.20f);
             assert(peak(s1)==f1);
             std::cout<<"PASS [13b] floor-independent depth: 1-dancer="<<f1

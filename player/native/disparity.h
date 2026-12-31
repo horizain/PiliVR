@@ -673,7 +673,7 @@ struct Disparity {
         for(int x=1;x<w;++x) dst[x]=std::max(marker[x],std::min(mask[x],dst[x-1]));
         for(int x=w-2;x>=0;--x) dst[x]=std::max(dst[x],std::min(mask[x],dst[x+1]));
     }
-    const float* prepare(const float* depth,int width,int height,float shift,float aspect=16.f/9,float space=1.f,const unsigned char* guide=nullptr,DisparityPreset preset=DisparityPreset::standard(),bool skipWidthCap=false){
+    const float* prepare(const float* depth,int width,int height,float shift,float aspect=16.f/9,float space=1.f,const unsigned char* guide=nullptr,DisparityPreset preset=DisparityPreset::standard()){
         if(!depth||width<=0||height<=0||!std::isfinite(shift)||shift<=0.f) return depth;
         if(!std::isfinite(aspect)||aspect<=0.f) aspect=float(width)/float(std::max(1,height));
         const size_t nPix=size_t(width)*size_t(height);
@@ -727,36 +727,23 @@ struct Disparity {
         const float halfLimit=std::min(.5f,.068f/std::max(shift,1.e-6f));
 
         remCopy.resize(nPix);
-        if(skipWidthCap){
-            for(int y=0;y<height;y++){
-                const size_t row=size_t(y)*size_t(width);
-                for(int x=0;x<width;x++){
-                    const size_t i=row+size_t(x);
-                    float d=remap(source[i],space);
-                    if(d>0.5f) d=0.5f+(d-0.5f)*preset.depthScale;
-                    d=std::clamp(d,.5f-halfLimit,.5f+halfLimit);
-                    remCopy[i]=upper[i]=surface[i]=d;
-                }
+        const float support=projectedSupportShift(shift);
+        for(int y=0;y<height;y++){
+            const size_t row=size_t(y)*size_t(width);
+            for(int x=0;x<width;x++){
+                const size_t i=row+size_t(x);
+                float d=remap(source[i],space);
+                if(d>0.5f) d=0.5f+(d-0.5f)*preset.depthScale;
+                d=std::clamp(d,.5f-halfLimit,.5f+halfLimit);
+                surface[i]=d;
             }
-        }else{
-            const float support=projectedSupportShift(shift);
-            for(int y=0;y<height;y++){
-                const size_t row=size_t(y)*size_t(width);
-                for(int x=0;x<width;x++){
-                    const size_t i=row+size_t(x);
-                    float d=remap(source[i],space);
-                    if(d>0.5f) d=0.5f+(d-0.5f)*preset.depthScale;
-                    d=std::clamp(d,.5f-halfLimit,.5f+halfLimit);
-                    surface[i]=d;
-                }
-                seedRow(surface.data()+row,upper.data()+row,width,kWidthFraction/(support*width));
-            }
-            regularizeRows(surface.data(),upper.data(),width,height,kShapeSlope/(support*height*aspect));
-            for(int y=0;y<height;++y){
-                const size_t row=size_t(y)*size_t(width);
-                reconstructRow(surface.data()+row,upper.data()+row,remCopy.data()+row,width);
-                for(int x=0;x<width;++x) upper[row+x]=surface[row+x]=remCopy[row+x];
-            }
+            seedRow(surface.data()+row,upper.data()+row,width,kWidthFraction/(support*width));
+        }
+        regularizeRows(surface.data(),upper.data(),width,height,kShapeSlope/(support*height*aspect));
+        for(int y=0;y<height;++y){
+            const size_t row=size_t(y)*size_t(width);
+            reconstructRow(surface.data()+row,upper.data()+row,remCopy.data()+row,width);
+            for(int x=0;x<width;++x) upper[row+x]=surface[row+x]=remCopy[row+x];
         }
         for(int y=0;y<height;++y){
             const size_t row=size_t(y)*size_t(width);

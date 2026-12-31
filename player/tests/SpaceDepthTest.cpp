@@ -101,10 +101,10 @@ static void testFramingAndSmallSubject(){
     assert(depth(distant,.014f)>depth(distant,.023f));
     const float smallEnh=depth(distant,.036f);
     assert(smallEnh>.80f && smallEnh<=depth(distant,.023f)+1e-5f);
-    // On the LDI path (skipWidthCap=true), even a narrow 5% subject preserves strong depth.
-    const float distantLdi=disp.prepare(distant.data(),W,H,eyeShift(3,10000),16.f/9,1.f,nullptr,
-                                        DisparityPreset::standard(),true)[H/2*W+W/2];
-    assert(distantLdi>.88f && distantLdi>smallEnh+.05f);
+    // The active fallback must still gain visible separation in Enhanced,
+    // even after limiting the slope on a narrow subject.
+    const float smallStd=depth(distant,.023f);
+    assert(.036f*(smallEnh-.5f)>1.25f*.023f*(smallStd-.5f));
     // A small isolated subject can be width-limited on the single-layer fallback.
     // Measure projected separation, not the unscaled value in the map.
     auto separation=[&](float shift){
@@ -169,7 +169,72 @@ static void testNormalization(){
     std::cout<<"PASS pan continuity, equal-luma edit, explicit cut and invalid prediction\n";
 }
 
+static void testBimodalNormalization(){
+    // Perturb the foreground by one sample around both quartiles and
+    // across the whole shoulder. Test cold starts and streaming separately.
+    for(int w:{448,518}){
+        const int h=w==448?252:294,n=w*h;
+        pilivr::DepthNormalization z(w,h);
+        std::vector<float> raw(n);
+        for(int i=0;i<n;++i){
+            std::fill_n(&z.rgba[4*i],3,((i%w/3+i/w/11)%2)?155:110);
+            z.rgba[4*i+3]=255;
+        }
+        float worst=0;
+        for(int percent=18;percent<=32;++percent)for(int count:{n*percent/100,n-n*percent/100}){
+            std::fill_n(raw.begin(),count,.89f);
+            std::fill(raw.begin()+count,raw.end(),.34f);
+            for(bool reset:{true,false}){
+                float prev=0;
+                StereoScene previous;
+                for(int t=0;t<4;++t){
+                    raw[count-1]=t==0?.34f:.89f;
+                    raw[count]=t==2?.89f:.34f;
+                    z.normalize(raw.data(),false,reset || !t,true,false);
+                    const float current=z.smooth[w];
+                    assert(std::isfinite(current) && current>.70f);
+                    if(t){
+                        worst=std::max(worst,std::abs(current-prev));
+                        assert(std::abs(z.framing.scale-previous.scale)<.001f);
+                        assert(std::abs(z.framing.conv-previous.conv)<.001f);
+                    }
+                    prev=current;
+                    previous=z.framing;
+                }
+            }
+        }
+        assert(worst<.001f);
+        std::cout<<"PASS "<<w<<" one-pixel quartile sweep, max depth change "<<worst<<"\n";
+    }
+    // A late chroma cut must seed the same upper bound as an explicit cut.
+    constexpr int w=448,h=252;
+    pilivr::DepthNormalization z(w,h),cold(w,h);
+    std::vector<float> raw(w*h);
+    for(int i=0;i<w*h;++i){
+        const int x=i%w,y=i/w;
+        std::fill_n(&z.rgba[4*i],3,(x<100 || x>=340) && (x/3+y/11)%2?155:110);
+        z.rgba[4*i+3]=255;
+        raw[i]=x<64?.30f:.34f;
+    }
+    for(int i=0;i<4;++i)z.normalize(raw.data(),false,!i,true,false);
+    for(int i=0;i<w*h;++i){
+        const int x=i%w;
+        if(x>=134 && x<310){
+            z.rgba[4*i]=250;
+            z.rgba[4*i+1]=z.rgba[4*i+2]=67;
+            if(x<218)raw[i]=.89f;
+        }
+    }
+    cold.rgba=z.rgba;
+    cold.normalize(raw.data(),false,true,true,false);
+    assert(z.normalize(raw.data(),false,false,true,false));
+    assert(cold.smooth[150]>.73f && cold.smooth[150]<.76f);
+    assert(z.smooth==cold.smooth && z.hiState==cold.hiState);
+    std::cout<<"PASS bimodal one-pixel continuity and late-cut parity\n";
+}
+
 int main(){
+  testBimodalNormalization();
   testProjection();
   testFramingAndSmallSubject();
   testNormalization();

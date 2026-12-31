@@ -248,7 +248,19 @@ ffmpeg -v error -i build/demo-clock.mp4 -an -vf scale=518:294 -pix_fmt rgba -f r
 
 ## 开发者复测
 
-[双眼回归测试](tests/StereoJbuTest.cpp)用合成画面直接检查 GPU 投影。编译后从仓库根目录执行 `./StereoJbuTest player/native/video.h --surface` 可检查前景接触、分离、细小轮廓连接、背景缝隙、切镜与跳转。测试还会用 3 种宽度、3 种运动和 2 种边缘方向生成独立的中间帧参照，检查轮廓分裂、宽度跳动、取样顺序和落点误差。改用 `--fusion` 可追加侧墙或人物平移一格后 60 帧内的视差、左右眼半脸宽度、头动、静止原帧与插帧的一致性、遮挡显露和连续斜面测试。省略选项可运行完整套件。
+[双眼回归测试](tests/StereoJbuTest.cpp)用合成画面直接检查 GPU 投影。编译后从仓库根目录执行 `./StereoJbuTest player/native/video.h --surface` 可检查前景接触、分离、细小轮廓连接、背景缝隙、切镜与跳转。测试还会用 3 种宽度、3 种运动和 2 种边缘方向生成独立的中间帧参照，检查轮廓分裂、宽度跳动、取样顺序和落点误差。改用 `--fusion` 可追加侧墙或人物平移一格后 60 帧内的视差、左右眼半脸宽度、头动、静止原帧与插帧的一致性、遮挡显露和连续斜面测试。用 `--invariants` 检查连续性、镜像和边界反例，用 `--border` 单独复测 R56。省略选项运行所有合成测试，有采集文件时也会回放真实帧。
+
+在 `player` 目录下可用[统一入口](tests/stereo_quality.py)重新编译当前源码，依次验证 GLSL、播放器接线、深度归一化、视差、CPU/GPU 一致性和双眼输出。需要 C++17、EGL 和 GLES 3.1。Linux 或 WSL 可用 Mesa，macOS 沿用 `glsl_lint.py` 的本地 NDK 头文件和 VS Code 内置 ANGLE。
+
+```bash
+python3 tests/stereo_quality.py --quick
+python3 tests/stereo_quality.py
+PILIVR_XRAY_DIR=/path/to/capture python3 tests/stereo_quality.py --quality
+```
+
+快速检查覆盖平滑面与真实台阶、单列边界、墙线原位与露出区、分数缩放横纹、镜像追踪和插帧端点。完整验收用 `--quality`，要求同一份 518×294 采集的 `xray_real_smooth.bin`、`xray_real_raw.bin`、`xray_real_bggeom.bin`、`xray_real_bgcol.rgba` 和 1920×1080 的 `xray_real_src.rgba`。这些文件不随仓库分发。真实帧检查两档的轮廓、暗线、小腿、膝盖和立体分离，合成测试另查单像素分布扰动与延迟切镜。修改边缘判断时，同时检查应当露出的台阶和不应露出的斜坡。
+
+发包前还要实际编译 Android 版本并检查 APK。并行安装版可运行 `python3 build.py --side-by-side` 和 `python3 verify.py --side-by-side --pc`。
 
 真机复测要固定片源、帧、会聚、幕宽与距离，分别核对新深度、OpenXR 提交的新画面和 `MOTION` 的 `omitted` 与 `threePlus`。面板刷新次数包括重复显示的画面。
 

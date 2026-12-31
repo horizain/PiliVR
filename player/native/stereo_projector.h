@@ -70,7 +70,12 @@ layout(location=4) uniform int hasPointMap;
 
 // Classify a run once in camera space, before either eye walks it. Both
 // directions must see the same two materials, including at workgroup seams.
-const int halo=24;
+// The point texture stores 16 inward samples at each border. Reserve
+// one sample past a run to measure its last plateau. The inverse walk
+// reads up to 7 samples behind the crossing in addition to its radius.
+const int maxBorderRun=14;
+const int guard=maxBorderRun+4;
+const int halo=guard+7;
 const int pitch=64+2*(40+halo);
 const float referenceK=20.;
 const int maxRun=12;
@@ -290,12 +295,20 @@ bool supportedContour(ivec2 base,int back,int dir,int n,int m,int runner,float p
     return true;
 }
 
-// The two halves of the point map both run inward. maxRun + 1 = 13
+// The two halves of the point map both run inward. maxBorderRun + 1 = 15
 // is the last possible sample. Legacy captures only have physical B.
 float borderPoint(int x,int y,int dir,int i){
     if(hasPointMap==0)return projectComfort(texelFetch(first,ivec2(x+i*dir,y),0).b);
     int col=(dir>0?0:4)+i/4;
     return projectComfort(texelFetch(pointMap,ivec2(col,y),0)[i%4]);
+}
+// A physical jump must dominate the slopes on both flanks. A smooth
+// transition can cross the absolute threshold while its shoulders are
+// still a large fraction of the central rise. Measure both in point
+// space, before the screen limit has spread the step into a ramp.
+float isolatedStep(float jump,float shoulder){
+    float relative=shoulder/max(jump,1.e-4);
+    return smoothstep(.62,.82,jump)*(1.-smoothstep(.15,.33,relative));
 }
 float borderStepConfidence(int x,int y,int dir,int n,float K){
     int available=dir>0?dims.x-1-x:x;
@@ -305,11 +318,10 @@ float borderStepConfidence(int x,int y,int dir,int n,float K){
     float c=borderPoint(x,y,dir,2);
     // Support 1-column border cliffs (i=0) with continuous smoothstep confidence
     // to prevent FP16 boundary popping (P1-1).
-    float best=smoothstep(.62,.82,K*(min(b,c)-a))*(1.-smoothstep(.28,.48,K*abs(c-b)));
+    float best=isolatedStep(K*(min(b,c)-a),K*abs(c-b));
     for(int i=1;i<n && i+2<=available;++i){
         float d=borderPoint(x,y,dir,i+2);
-        float w=smoothstep(.62,.82,K*(min(c,d)-max(a,b)))*
-                (1.-smoothstep(.28,.48,K*max(abs(b-a),abs(d-c))));
+        float w=isolatedStep(K*(min(c,d)-max(a,b)),K*max(abs(b-a),abs(d-c)));
         best=max(best,w);
         a=b;
         b=c;
@@ -319,7 +331,11 @@ float borderStepConfidence(int x,int y,int dir,int n,float K){
 }
 
 void classifyRun(int j,ivec2 p,float K,int dir,inout float d,inout int run){
-    int limit=hasGuideRgb!=0?maxRun:8;
+    // A screen-limited presentation ramp widens with shift. The compact
+    // point map allows a longer walk only for a verified border step.
+    bool nearBorder=hasGuideRgb!=0 && hasPointMap!=0 &&
+                    (dir>0?p.x:dims.x-1-p.x)<=maxBorderRun;
+    int limit=nearBorder?maxBorderRun:(hasGuideRgb!=0?maxRun:8);
     int back=walk(j,dir,-dir,K,limit),front=walk(j,dir,dir,K,limit);
     int n=abs(front-back);
     if(n==0 || n>limit)return;
@@ -329,14 +345,17 @@ void classifyRun(int j,ivec2 p,float K,int dir,inout float d,inout int run){
     // Screen limiting alone creates a ramp in G. Require an isolated
     // jump between two plateaus before snapping that ramp.
     float borderConf=1.;
+    bool pointStep=false;
     int ex=p.x+back-j;
     if(hasGuideRgb!=0 && (ex==0 || ex==dims.x-1) && p.y>=0 && p.y<dims.y){
         vec4 e=texelFetch(first,ivec2(ex,p.y),0);
         if(e.g==.5 && e.b>e.g){
             borderConf=borderStepConfidence(ex,p.y,dir,n,K);
             if(borderConf<=.001)return;
+            pointStep=hasPointMap!=0;
         }
     }
+    if(n>maxRun && !pointStep)return;
     float before=rise(back-dir,dir,K),after=rise(front,dir,K);
     if(before>.35 || after>.35)return;
     int m=0,runner=0;
@@ -473,7 +492,9 @@ void classifyRun(int j,ivec2 p,float K,int dir,inout float d,inout int run){
             }
         }
     }
-    if(!broad && n>=2 && !compactRun && (peak<=.55 || peak<.28*jump)){
+    // A clipped ramp can be perfectly linear at high strength. Its point
+    // samples already supply the step evidence missing from the G slopes.
+    if(!pointStep && !broad && n>=2 && !compactRun && (peak<=.55 || peak<.28*jump)){
         ivec2 base=p+ivec2(back+dir*cut-j,0);
         if(hasGuideRgb==0 || jump<2.0 ||
            !supportedRow(base,dir,B,F,-5) || !supportedRow(base,dir,B,F,5))return;
@@ -677,8 +698,7 @@ void main(){
         int j=row*pitch+col;
         float d=raw[j];
         int run=0;
-        // The widest contour reaches maxRun+4 samples from an endpoint.
-        if(col>=16 && col<cols-16)
+        if(col>=guard && col<cols-guard)
             classify(j,origin+ivec2(col-pad,row),classificationK,d,run);
         sDisp[j]=d;
         spanAt[j]=run;
@@ -1018,7 +1038,7 @@ Candidate findDonor(ivec2 at,int e,int direction,float sideK,float wantX,float f
                abs(physicalDisp(vec2(footprintX,float(nextY)))-bg)>0.035 ||
                !reprojectionOk(footprintX,y,e,sideK,endDepth))continue;
         }
-        float fgThresh=min(0.035,0.16*contrast);
+        float fgThresh=max(1e-6,min(0.035,0.16*contrast));
         float fgDist=min(err2(cs-foreground),err2(cc-foreground));
         float fgGate=mix(1.0,smoothstep(0.75*fgThresh,1.25*fgThresh,fgDist),smoothstep(0.025,0.055,contrast));
         if(fgGate<=1e-3)continue;

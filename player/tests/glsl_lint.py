@@ -224,6 +224,37 @@ def run_glslang(validator: str, jobs, tmpdir: Path):
     return len(jobs), failed
 
 
+def angle_directory():
+    if sys.platform == "darwin":
+        angle = Path("/Applications/Visual Studio Code.app/Contents/Frameworks/"
+                     "Electron Framework.framework/Versions/A/Libraries")
+        if (angle / "libEGL.dylib").is_file():
+            return angle
+    return None
+
+
+def egl_setup(tmpdir: Path, angle: Path = None):
+    """Use the same headers and software renderer for lint and stereo replays."""
+    flags = []
+    if angle:
+        headers = ROOT / ".tools/android-ndk-r29/toolchains/llvm/prebuilt/darwin-x86_64/sysroot/usr/include"
+        include_dir = tmpdir / "egl-headers"
+        include_dir.mkdir()
+        for name in ("EGL", "GLES2", "GLES3", "KHR"):
+            (include_dir / name).symlink_to(headers / name, target_is_directory=True)
+        flags = ["-DEGL_NO_PLATFORM_SPECIFIC_TYPES", "-I", str(include_dir), "-L", str(angle), f"-Wl,-rpath,{angle}"]
+    env = os.environ.copy()
+    env["LIBGL_ALWAYS_SOFTWARE"] = "1"
+    env["EGL_PLATFORM"] = "surfaceless"
+    if angle:
+        env["ANGLE_DEFAULT_PLATFORM"] = "swiftshader"
+        env["VK_ICD_FILENAMES"] = str(angle / "vk_swiftshader_icd.json")
+        # The Electron dylibs use ./libEGL.dylib and ./libGLESv2.dylib
+        # install names, even when the test binary has an absolute rpath.
+        env["DYLD_LIBRARY_PATH"] = str(angle)
+    return flags + ["-lEGL", "-lGLESv2"], env
+
+
 def run_egl(jobs, tmpdir: Path, angle: Path = None):
     cpp_path = tmpdir / "mesa_shader_check.cpp"
     exe_path = tmpdir / "mesa_shader_check"
@@ -234,16 +265,9 @@ def run_egl(jobs, tmpdir: Path, angle: Path = None):
         print("ERROR: neither glslangValidator nor g++ found on PATH", file=sys.stderr)
         return None
 
-    flags = []
-    if angle:
-        headers = ROOT / ".tools/android-ndk-r29/toolchains/llvm/prebuilt/darwin-x86_64/sysroot/usr/include"
-        include_dir = tmpdir / "egl-headers"
-        include_dir.mkdir()
-        for name in ("EGL", "GLES2", "GLES3", "KHR"):
-            (include_dir / name).symlink_to(headers / name, target_is_directory=True)
-        flags = ["-DEGL_NO_PLATFORM_SPECIFIC_TYPES", "-I", str(include_dir), "-L", str(angle), f"-Wl,-rpath,{angle}"]
+    flags, env = egl_setup(tmpdir, angle)
     build = subprocess.run(
-        [gxx, "-O2", "-std=c++17", str(cpp_path), "-o", str(exe_path), *flags, "-lEGL", "-lGLESv2"],
+        [gxx, "-O2", "-std=c++17", str(cpp_path), "-o", str(exe_path), *flags],
         capture_output=True,
         text=True,
     )
@@ -252,13 +276,6 @@ def run_egl(jobs, tmpdir: Path, angle: Path = None):
         if build.stderr.strip():
             print(build.stderr.strip(), file=sys.stderr)
         return None
-
-    env = os.environ.copy()
-    env["LIBGL_ALWAYS_SOFTWARE"] = "1"
-    env["EGL_PLATFORM"] = "surfaceless"
-    if angle:
-        env["ANGLE_DEFAULT_PLATFORM"] = "swiftshader"
-        env["VK_ICD_FILENAMES"] = str(angle / "vk_swiftshader_icd.json")
 
     results = []
     chunk_size = 100
@@ -307,12 +324,7 @@ def main() -> int:
             backend = "glslangValidator"
             total, failed = run_glslang(validator, jobs, tmpdir)
         else:
-            angle = None
-            if sys.platform == "darwin":
-                vscode_angle = Path("/Applications/Visual Studio Code.app/Contents/Frameworks/"
-                                    "Electron Framework.framework/Versions/A/Libraries")
-                if (vscode_angle / "libEGL.dylib").is_file():
-                    angle = vscode_angle
+            angle = angle_directory()
             backend = "ANGLE GLES 3.1" if angle else "Mesa GLES 3.1"
             res = run_egl(jobs, tmpdir, angle)
             if res is None:

@@ -828,6 +828,66 @@ void testGpuPresetParity() {
     std::printf("[PASS] GPU DisparityPreset parity tests (Standard + Anime)\n");
 }
 
+// The scalar path must suppress relief on a broad edge. Applying that
+// suppression to the camera guide as well moved the R55 limb silhouette.
+// Exercise both outputs without relying on a private movie or scratch SSBOs.
+void testCameraRelief() {
+    constexpr int w = 64, h = 32;
+    DisparityGpu gpu;
+    std::vector<float> depth(w*h);
+    std::vector<uint8_t> rgba(w*h*4, 255);
+    const GLuint tex = makeTex(w, h, GL_RGBA16F, GL_RGBA, GL_FLOAT, nullptr, GL_NEAREST);
+    auto run = [&](GLuint guide, DisparityPreset preset) {
+        require(gpu.run(depth.data(), guide, tex, w, h, .023f, float(w)/h, nullptr, 0, 0, true, preset),
+                "camera relief dispatch");
+        return readTexRgba(tex, w, h);
+    };
+
+    // R55 positive control. The step remains unambiguous even on two
+    // sloping surfaces. A second flatness penalty used to blur it away.
+    const auto standard = DisparityPreset::standard();
+    const GLuint plain = makeTex(w, h, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data(), GL_NEAREST);
+    for (bool mirror : {false, true}) for (float slope : {.01f, .02f, .03f}) {
+        for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
+            const int u = (mirror ? w-1-x : x) - w/2;
+            depth[y*w+x] = (u < 0 ? .16f : .74f) + slope*std::clamp(u, -5, 5);
+        }
+        const auto camera = run(plain, standard);
+        for (int x = w/2-2; x < w/2+2; ++x) {
+            const int i = (h/2)*w + x;
+            const float d = depth[i], c = d-.5f;
+            const float point = Disparity::remap(d + standard.sCurveGain*c*(.25f-c*c));
+            require(std::abs(camera[4*i+2] - point) <= .0005f, "B blurred a step between sloping surfaces");
+        }
+    }
+    glDeleteTextures(1, &plain);
+    std::puts("[PASS] Physical step on sloping surfaces, both orientations");
+
+    for (bool horizontal : {false, true}) {
+        for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
+            const int i = y*w + x;
+            const int distance = horizontal ? x - w/2 : y - h/2;
+            depth[i] = std::clamp(.55f + .105f*distance, .10f, .90f);
+            std::fill_n(&rgba[4*i], 3, uint8_t(depth[i]*255));
+        }
+        const GLuint guide = makeTex(w, h, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data(), GL_NEAREST);
+        auto preset = standard;
+        const auto active = run(guide, preset);
+        preset.reliefGain = 0.f;
+        const auto neutral = run(guide, preset);
+        for (int side : {-1, 1}) {
+            const int offset = side < 0 ? (horizontal ? -1 : -w) : 0;
+            const int i = 4*(w*(h/2) + w/2 + offset);
+            require(std::abs(active[i] - neutral[i]) <= .0005f, "R amplified a wide edge halo");
+            const float delta = side * (active[i+2] - neutral[i+2]);
+            require(delta > .001f && delta < .006f, "B lost or exaggerated camera relief");
+        }
+        glDeleteTextures(1, &guide);
+    }
+    glDeleteTextures(1, &tex);
+    std::puts("[PASS] Wide ramp halo suppression and independent camera relief in both axes");
+}
+
 }  // namespace
 
 int main() {
@@ -836,6 +896,7 @@ int main() {
         testGpuPropagation();
         testGpuTrailingDisocclusion();
         testGpuPresetParity();
+        testCameraRelief();
         if (gContext != EGL_NO_CONTEXT) {
             eglMakeCurrent(gDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
             eglDestroyContext(gDisplay, gContext);

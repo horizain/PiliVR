@@ -118,7 +118,12 @@ struct DepthNormalization {
         };
         // Use stable p3..p97 on the active movie frame to avoid 1% outlier depth breathing
         // while keeping full front-to-back dynamic range.
-        const int bLo=pctBin(3),b10=pctBin(10),b25=pctBin(25),b75=pctBin(75),b90=pctBin(90),bHi=pctBin(97);
+        const int bLo=pctBin(3),b10=pctBin(10),b90=pctBin(90),bHi=pctBin(97);
+        // Average ranks around each quartile. A single hard order statistic can
+        // cross the gap between modes when just one silhouette pixel moves.
+        // Use the same spread for the shoulder and the scene scale.
+        const float b25=stereoBandMean(counts,histN,20,30);
+        const float b75=stereoBandMean(counts,histN,70,80);
         // Combined luminance + external motion scene-cut detection (catches dark/fast cuts).
         const bool lumCut=history && motionPixels<=0.f && sampled>0 && (changed*10>sampled*3);
         const bool sceneCut=externalCut || lumCut || (useMotionPrior && !hadFullLuma);
@@ -174,7 +179,7 @@ struct DepthNormalization {
         if(finalCut && !sceneCut){
             // A chroma cut may be invisible to the luma pass. Reseed the
             // current map and its history on the new shot's own depth range.
-            loState=loTarget;hiState=hiTarget;
+            loState=loTarget;hiState=hiEqualized;
             normalizeDepth(true);
         }
         auto normBand=[&](int a,int b){
