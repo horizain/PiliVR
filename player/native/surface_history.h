@@ -124,20 +124,27 @@ float connectedRidge(ivec2 p,int at,float z){
         ivec2 normal=ivec2(1,dy);
         vec3 a=c,b=c;
         float left=0.,right=0.;
+        float leftWeight=0.,rightWeight=0.;
         for(int k=1;k<=3;k++){
             ivec2 l=p-k*normal,r=p+k*normal;
             vec3 ca=texelFetch(rgb,l,0).rgb,cb=texelFetch(rgb,r,0).rgb;
             float da=norm2(c-ca),db=norm2(c-cb);
-            if(da>left && raw[l.y*dims.x+l.x]<here){left=da;a=ca;}
-            if(db>right && raw[r.y*dims.x+r.x]<here){right=db;b=cb;}
+            // Rank by supported contrast. A near tie in depth cannot
+            // qualify a whole path merely by changing its ordering.
+            float wl=smoothstep(.015,.025,here-raw[l.y*dims.x+l.x]);
+            float wr=smoothstep(.015,.025,here-raw[r.y*dims.x+r.x]);
+            if(da*wl>left*leftWeight){left=da;leftWeight=wl;a=ca;}
+            if(db*wr>right*rightWeight){right=db;rightWeight=wr;b=cb;}
         }
         float contrast=min(left,right);
         if(contrast<=.001)continue;
         float valid=smoothstep(.001,.012,contrast)*(1.-smoothstep(.04,.25,norm2(a-b)/contrast));
+        valid=min(valid,min(leftWeight,rightWeight));
         if(valid<=0.)continue;
         vec3 back=.5*(a+b);
-        vec3 axis=c-back;
-        axis/=max(1.e-5,norm2(axis));
+        vec3 direction=c-back;
+        float axis2=max(1.e-5,norm2(direction));
+        vec3 axis=direction/axis2;
         for(int signY=-1;signY<=1;signY+=2){
             ivec2 step=signY*ivec2(-dy,1);
             float floorZ=here,visible=valid;
@@ -150,6 +157,10 @@ float connectedRidge(ivec2 p,int at,float z){
                 // to the farther material or a second depth valley.
                 float coverage=dot(v,axis);
                 visible=min(visible,smoothstep(.15,.48,coverage));
+                // A brighter core can lie beyond the tip on the same colour
+                // axis. Reject perpendicular colour changes along the path.
+                float residual=norm2(v-coverage*direction)/axis2;
+                visible=min(visible,1.-smoothstep(.08,.30,residual));
                 visible=min(visible,1.-smoothstep(.015,.025,floorZ-raw[i]));
                 if(visible<=0.)break;
                 floorZ=max(floorZ,raw[i]);

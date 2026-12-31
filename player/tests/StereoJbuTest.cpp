@@ -8222,6 +8222,7 @@ void main(){
 }  // namespace
 
 #include "CameraLayersTest.h"
+#include "RidgeMaterialTest.h"
 #include "StereoRevealCases.h"
 
 int main(int argc, char** argv) {
@@ -8331,6 +8332,7 @@ int main(int argc, char** argv) {
         testBgCacheFilter(jbuFs);
         testSurfaceHistory();
         testConnectedRidges();
+        testRidgeMaterial();
         testSilhouetteOwnership(jbuFs);
         const auto interval=extractShader(loadFile(nativeDir+"stereo_projector.h"),"interval");
         reversal::testIntervals(jbuFs,midFs,interval);
