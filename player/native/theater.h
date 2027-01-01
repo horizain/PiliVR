@@ -1002,7 +1002,14 @@ void main(){
         // The full-size projection is transparent when there are no rays.
         // Leave the film and environment at native resolution, without
         // asking the compositor to blend two empty eye buffers every tick.
-        const bool projection=requireProjection||!submittedFilm.id||!app.interpActive||
+        bool filmOnly=app.interpActive.load();
+#ifdef PILI_HYBRID_518
+        // Direct stereo also presents two complete film layers. Once the
+        // last pointer has been erased, the projection contributes nothing.
+        // A runtime that rejects film-only submission sets requireProjection.
+        filmOnly=filmOnly || (app.mode==518 && app.strength>0 && !app.isLiveStream);
+#endif
+        const bool projection=requireProjection||!submittedFilm.id||!filmOnly||
             panel||plOpen||setOpen||pointers||r.hadPointer||needPt||!sample.empty();
         for(int i=0;projection&&i<2;i++){
             if(pointers||r.hadPointer||!r.eye[i].valid||!sample.empty()){
