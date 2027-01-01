@@ -63,6 +63,9 @@ def main():
                 camera_mode = "--camera-accept" if args.quality else "--camera-unit"
                 subprocess.run([exe, root / "native" / "video.h", camera_mode],
                                cwd=root.parent, env=env, check=True)
+                if args.quality and args.hybrid_518:
+                    subprocess.run([exe, root / "native" / "video.h", "--camera-hd"],
+                                   cwd=root.parent, env=env, check=True)
     return 0
 
 

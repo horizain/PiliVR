@@ -751,7 +751,7 @@ void main(){
 
 // One triangle per eye. In homogeneous regions refine a single continuous
 // inverse once. Inside the disocclusion band evaluate two independent
-// depths, then composite pre-multiplied colour. There are no donor searches.
+// depths, then composite pre-multiplied colour.
 inline constexpr char eyes[]=R"glsl(#version 310 es
 precision highp float;
 precision highp int;
@@ -789,6 +789,7 @@ float flank(vec2 p,vec2 stepUV,vec3 c){
     if(nearPair>=1.)return nearPair;
     return max(nearPair,max(sameMaterial(p+3.*stepUV,c),sameMaterial(p+4.*stepUV,c)));
 }
+// PILI EDGE ASSIST
 vec3 resolvedBackground(vec2 p,vec2 f,vec2 b,vec3 visible,vec4 wall){
     vec3 saved=wall.rgb/wall.a;
     // Do not replace a fresh observation.
@@ -869,10 +870,17 @@ void main(){
             // the guarded background there even when coverage misses it.
             if(wall.a>.001 && (covered || (db.a>.1 && wall.a<.99)))
                 back=resolvedBackground(p,f,b,back,wall);
+#ifdef PILI_EDGE_ASSIST
+            if(phase.z>.5 && wall.a>.001)
+                back=assistedFill(p,f,b,df,db,pair,span,wall,back,fore);
+#endif
             rgb=fore.rgb+(1.-fore.a)*back;
         }
         z=mix(farD,nearD,fore.a);
     }
+#ifdef PILI_EDGE_ASSIST
+    projectEdges(p,ray,g.r,rgb,z);
+#endif
     float x=p.x+ray.x*z;
     float outside=abs(x-clamp(x,rect.x,rect.x+rect.z))/max(rect.z,1.e-4);
     float distanceToEdge=offset<0.?uv.x:1.-uv.x;

@@ -2634,6 +2634,7 @@ void main(){
         // to material-only depth unless both draws have their resources.
         pilivr::CameraInput camera{target.rgbTex,zip.depth,rgbW,rgbH,zip.w,zip.h,
             renderPts,zip.depthVersion,boundary.cacheCut(cut),overlayMaskPtr?zip.overlayMaskTex:0};
+        camera.interpolating=interpolation;
         const auto& bounds=zip.lastActiveRect;
         if(bounds.valid())camera.active={float(bounds.x0)/zip.w,float(bounds.y0)/zip.h,
                                          float(bounds.x1)/zip.w,float(bounds.y1)/zip.h};

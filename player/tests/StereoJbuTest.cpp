@@ -8287,6 +8287,10 @@ int main(int argc, char** argv) {
             cameraTest::captured(videoText);
             return 0;
         }
+        if(mode=="--camera-hd"){
+            revealCases::cameraAcceptance(true);
+            return 0;
+        }
         if(mode=="--reveal" || mode=="--reveal-accept"){
             revealCases::run(jbuFs,mode=="--reveal-accept");
             return 0;

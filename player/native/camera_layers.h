@@ -1,5 +1,8 @@
 #pragma once
 #include "camera_shaders.h"
+#ifdef PILI_HYBRID_518
+#include "camera_visibility.h"
+#endif
 #include "stereo_projector.h"
 #include <algorithm>
 #include <array>
@@ -16,6 +19,7 @@ struct CameraInput {
     bool cut=false;
     GLuint overlay=0;
     std::array<float,4> active{0.f,0.f,1.f,1.f};
+    bool interpolating=false;
 };
 
 class CameraLayers {
@@ -26,14 +30,55 @@ class CameraLayers {
     std::array<Level,maxLevels> image{};
     int levels=0;
     GLuint observations[2]{},pending[2]{},field=0,coarse=0,interior=0,front=0,fit=0;
-    // Registration is the only persistent state besides the ping-pong
-    // observation textures. A midpoint can borrow the spare texture slot.
+    // A midpoint can borrow the spare observation slot. Its registration
+    // and any optional edge evidence must never advance the real history.
     static constexpr GLsizeiptr referenceBytes=32+128*32,fitBytes=referenceBytes+13*13*8;
     GLuint scratchFit=0,drawFit=0;
     GLuint pBounds=0,pExtend=0,pStabilize=0,pMatte=0,pSearch=0,pRegister=0,pObserve=0,pPull=0,pPush=0,pEyes=0;
     int slot=0;
     int W=0,H=0,w=0,h=0;
     bool failed=false;
+#ifdef PILI_HYBRID_518
+    // Only the plane history persists. The other two grids are rebuilt
+    // for each eligible source frame. Never use them on a midpoint or an
+    // overlay. The stock programs remain available throughout playback.
+    GLuint pStructure=0,pEdgeEyes=0;
+    GLuint previousStructure=0,ribbons=0,augmented=0;
+    bool assist=false,structureReady=false;
+    bool edgePrograms(){
+        if(pEdgeEyes)return true;
+        pStructure=DisparityGpu::compileCompute(camera::structure,"camera edge evidence",nullptr);
+        pEdgeEyes=eyesProgram(camera::withEdgeAssist(camera::eyes));
+        if(pStructure && pEdgeEyes)return true;
+        if(pStructure)glDeleteProgram(pStructure);
+        if(pEdgeEyes)glDeleteProgram(pEdgeEyes);
+        pStructure=pEdgeEyes=0;
+        LOGE("CameraLayers: edge assist unavailable, using regular passes");
+        return false;
+    }
+    void clearAssist(){
+        glDeleteTextures(1,&previousStructure);
+        glDeleteTextures(1,&ribbons);
+        glDeleteTextures(1,&augmented);
+        previousStructure=ribbons=augmented=0;
+        assist=structureReady=false;
+    }
+    void structure(GLuint original,float dt,const std::array<float,4>& active){
+        glUseProgram(pStructure);
+        bind(0,field);bind(1,original);bind(2,previousStructure);bind(3,interior);
+        glUniform1f(0,camera::structureInterval(structureReady,dt));
+        glUniform4fv(1,1,active.data());
+        glBindImageTexture(1,ribbons,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA8);
+        glBindImageTexture(2,augmented,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA16F);
+        // The coarse grid is unused after stabilization. Recycle it as
+        // the destination and keep the original offsets for a clean bypass.
+        write(coarse,(w+7)/8,(h+7)/8,GL_RGBA16F);
+        glBindImageTexture(1,0,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA8);
+        glBindImageTexture(2,0,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA16F);
+        std::swap(coarse,previousStructure);
+        structureReady=true;
+    }
+#endif
     int64_t lastPts=-1;
     uint64_t version=0;
     GLuint source=0,map=0;
@@ -52,8 +97,8 @@ class CameraLayers {
         glDeleteShader(shader);
         return 0;
     }
-    static GLuint eyesProgram(){
-        std::string shader(camera::eyes);
+    static GLuint eyesProgram(std::string shader=camera::eyes){
+        if(shader.empty())return 0;
         const std::string marker="// PILI PROJECTION MATH";
         shader.replace(shader.find(marker),marker.size(),StereoProjector::projectionMath);
         GLuint vs=compile(GL_VERTEX_SHADER,camera::vertex),fs=compile(GL_FRAGMENT_SHADER,shader.c_str());
@@ -115,6 +160,9 @@ class CameraLayers {
         glDeleteTextures(2,pending);
         glDeleteTextures(1,&field);
         glDeleteTextures(1,&coarse);
+#ifdef PILI_HYBRID_518
+        clearAssist();
+#endif
         glDeleteTextures(1,&interior);
         glDeleteTextures(1,&front);
         glDeleteBuffers(1,&fit);
@@ -155,6 +203,18 @@ class CameraLayers {
         glBindBuffer(GL_SHADER_STORAGE_BUFFER,0);
         const auto error=glGetError();
         failed=error!=GL_NO_ERROR || !fit || !field || !interior || !front || !pending[0] || !pending[1];
+#ifdef PILI_HYBRID_518
+        if(!failed && w==518 && h==294 && edgePrograms()){
+            previousStructure=make(w,h,GL_RGBA16F);
+            ribbons=make(w,h);
+            augmented=make(w,h,GL_RGBA16F);
+            bind(0,0);
+            if(glGetError()!=GL_NO_ERROR || !previousStructure || !ribbons || !augmented){
+                clearAssist();
+                LOGE("CameraLayers: cannot allocate optional edge grids, using regular passes");
+            }
+        }
+#endif
         if(failed){
             LOGE("CameraLayers allocation %dx%d failed 0x%x",W,H,error);
             clearImages();
@@ -193,12 +253,22 @@ public:
     CameraLayers(const CameraLayers&)=delete;
     CameraLayers& operator=(const CameraLayers&)=delete;
     void prewarm(int){init();}
-    void reset(){lastPts=-1;source=map=0;version=0;}
+    void reset(){
+        lastPts=-1;source=map=0;version=0;
+#ifdef PILI_HYBRID_518
+        assist=structureReady=false;
+#endif
+    }
     void release(){
         clearImages();
         for(GLuint id:{pBounds,pExtend,pStabilize,pMatte,pSearch,pRegister,pObserve,pPull,pPush,pEyes})
             if(id)glDeleteProgram(id);
         pBounds=pExtend=pStabilize=pMatte=pSearch=pRegister=pObserve=pPull=pPush=pEyes=0;
+#ifdef PILI_HYBRID_518
+        if(pStructure)glDeleteProgram(pStructure);
+        if(pEdgeEyes)glDeleteProgram(pEdgeEyes);
+        pStructure=pEdgeEyes=0;
+#endif
         failed=false;
     }
     bool matches(GLuint rgb,GLuint depth,uint64_t key)const{
@@ -248,6 +318,13 @@ public:
         glUniform1i(0,radius);
         write(field,(w+7)/8,(h+7)/8,GL_RGBA16F);
         glBindImageTexture(1,0,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA16F);
+#ifdef PILI_HYBRID_518
+        // Do not alternate between assisted endpoints and ordinary
+        // midpoints. A subtitle mask also retains the stock renderer.
+        assist=augmented && !midpoint && !frame.interpolating && !frame.overlay;
+        if(assist)structure(frame.rgb,elapsed,frame.active);
+        else structureReady=false;
+#endif
         glUseProgram(pMatte);
         bind(0,frame.rgb);
         bind(1,field);
@@ -322,8 +399,16 @@ public:
     void draw(GLuint rgb,int slotWidth,int height,int viewW,int viewH,
               const std::array<float,4>& crop,float shift,float conv,
               float hpX=0.f,float hpY=0.f,int edgeMode=0,float fadeStrength=.16f)const{
-        glUseProgram(pEyes);
-        bind(0,rgb);bind(1,field);bind(2,front);bind(3,image[0].up);bind(4,source);bind(5,interior);
+        GLuint eyes=pEyes,offsets=interior;
+#ifdef PILI_HYBRID_518
+        if(assist){
+            eyes=pEdgeEyes;
+            offsets=augmented;
+            bind(6,observations[slot]);bind(7,previousStructure);bind(8,ribbons);
+        }
+#endif
+        glUseProgram(eyes);
+        bind(0,rgb);bind(1,field);bind(2,front);bind(3,image[0].up);bind(4,source);bind(5,offsets);
         glBindBufferBase(GL_UNIFORM_BUFFER,1,drawFit);
         glUniform4fv(0,1,crop.data());
         glUniform4fv(5,1,activeRect.data());
@@ -338,6 +423,9 @@ public:
             glDrawArrays(GL_TRIANGLES,0,3);
         }
         glBindBufferBase(GL_UNIFORM_BUFFER,1,0);
+#ifdef PILI_HYBRID_518
+        if(assist)for(int unit=8;unit>=6;--unit)bind(unit,0);
+#endif
         for(int unit=5;unit>=0;--unit)bind(unit,0);
     }
 };

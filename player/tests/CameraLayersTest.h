@@ -760,7 +760,237 @@ inline void visibleReplacement(){
     std::puts("PASS camera visible changes are immediate, occluded history needs confirmation");
 }
 
+#ifdef PILI_HYBRID_518
+// Test the production compute shader directly, including a partial group
+// on both axes and a nonzero original offset. A visibility estimate may
+// occupy the spare BA pair but cannot change RG or the physical field.
+struct EdgePass {
+    static constexpr int w=79,h=35,mid=w/2,at=h/2*w+mid;
+    std::vector<SurfacePixel> depth=std::vector<SurfacePixel>(w*h);
+    std::vector<SurfacePixel> old=std::vector<SurfacePixel>(w*h,{.68f,1.f,.20f,.80f});
+    std::vector<uint8_t> rgb=std::vector<uint8_t>(w*h*4,60);
+    GLuint program=0,planes=0,augmented=0,ribbons=0;
+    EdgePass(){
+        program=DisparityGpu::compileCompute(pilivr::camera::structure,"edge evidence");
+        require(program!=0,"structure shader");
+        planes=cameraMap(w,h);augmented=cameraMap(w,h);
+        glGenTextures(1,&ribbons);
+        glBindTexture(GL_TEXTURE_2D,ribbons);
+        glTexStorage2D(GL_TEXTURE_2D,1,GL_RGBA8,w,h);
+        glUseProgram(program);
+        glBindImageTexture(0,planes,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA16F);
+        glBindImageTexture(1,ribbons,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA8);
+        glBindImageTexture(2,augmented,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA16F);
+    }
+    ~EdgePass(){
+        for(int i=0;i<3;++i)glBindImageTexture(i,0,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA8);
+        glActiveTexture(GL_TEXTURE0);glUseProgram(0);glDeleteProgram(program);
+        glDeleteTextures(1,&planes);glDeleteTextures(1,&augmented);glDeleteTextures(1,&ribbons);
+    }
+    void run(bool ready=false,float dt=0.f,float x0=0.f){
+        glActiveTexture(GL_TEXTURE0);
+        auto field=createTexture2D(w,h,GL_RGBA16F,GL_RGBA,GL_FLOAT,depth.data());
+        glActiveTexture(GL_TEXTURE1);
+        auto color=createTexture2D(w,h,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,rgb.data());
+        glActiveTexture(GL_TEXTURE2);
+        auto history=createTexture2D(w,h,GL_RGBA16F,GL_RGBA,GL_FLOAT,old.data());
+        glActiveTexture(GL_TEXTURE3);
+        glBindTexture(GL_TEXTURE_2D,field); // also use field.rg as the two reference offsets
+        glUniform1f(0,pilivr::camera::structureInterval(ready,dt));
+        glUniform4f(1,x0,0.f,1.f,1.f);
+        glDispatchCompute((w+7)/8,(h+7)/8,1);
+        glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT|GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+        glDeleteTextures(1,&field);glDeleteTextures(1,&color);glDeleteTextures(1,&history);
+        checkGl("edge pass");
+    }
+};
+inline void edgeEvidence(){
+    EdgePass p;
+    constexpr int w=p.w,h=p.h,mid=p.mid,at=p.at;
+    for(int y=0;y<h;++y)for(int x=0;x<w;++x){
+        const int r=std::abs(x-mid);
+        p.depth[y*w+x]={.25f,.75f,r>1 && r<=20?.75f:.25f,1.f};
+    }
+    p.run();
+    auto v=readSurface(p.augmented,w,h);
+    for(int i=0;i<w*h;++i){
+        require(v[i][0]==.25f && v[i][1]==.75f,"visibility overwrote interior");
+        require(std::abs(v[i][2]+v[w*h-1-i][2])<.002f,"mirrored opening mismatch");
+    }
+    require(v[0][2]==0.f && v[at-20][2]>.2f,"edge direction or flat field");
+    require(v[at][3]>.95f && v[at-21][3]==0,"open and closed material");
+    for(int y=0;y<h;++y)p.rgb[4*(y*w+mid+1)]=224;
+    p.run();
+    require(readSurface(p.augmented,w,h)[at][3]==0,"notch bridged across visible colour edge");
+    std::puts("PASS camera edge direction, reflection, offset isolation and open notch");
+}
+
+// Two objects can have identical chroma. Only a shallow continuation of
+// the near surface is an extension. A distant patch or an intervening gap
+// must not borrow the anchor, even with an unbroken band of the same RGB.
+inline void separatedObjects(){
+    EdgePass p;
+    constexpr int w=p.w,h=p.h,mid=p.mid,at=p.at;
+    for(int sign:{-1,1})for(int channel:{0,1,2}){
+        auto weight=[&](float tip,bool gap,bool flat=false,bool highlight=false){
+            for(int y=0;y<h;++y)for(int x=0;x<w;++x){
+                int i=y*w+x,u=(x-mid)*sign;
+                bool patch=u>=0 && u<3 && y==h/2;
+                bool body=u>=3 && u<=22;
+                for(int k=0;k<3;k++)p.rgb[i*4+k]=patch||body?(k==channel?184:128):113;
+                if(highlight && patch)
+                    for(int k=0;k<3;k++)p.rgb[i*4+k]-=92;
+                float z=flat?tip:.50f;
+                if(patch)z=tip;
+                if(body)z=u>=12?.92f:(gap?.50f:tip+(.92f-tip)*u/12.f);
+                p.depth[i]={.50f,.92f,z,1.f};
+            }
+            p.run();
+            return readCacheColor(p.ribbons,w,h)[at][3];
+        };
+        require(weight(.76f,false)>200,"connected tip rejected");
+        require(weight(.51f,false)==0,"distant object pulled to the near plane");
+        require(weight(.76f,true)==0,"gap in depth ignored");
+        require(weight(.76f,false,true)==0,"paint on flat surface pulled forward");
+        require(weight(.76f,false,false,true)==0,"reflection with matching hue pulled forward");
+    }
+    std::puts("PASS camera same-colour separation, depth gap, flat paint, reflection and connected control");
+}
+
+inline void structureEvidence(){
+    EdgePass p;
+    constexpr int w=p.w,h=p.h,mid=p.mid,at=p.at;
+    auto run=[&](bool ready,float dt,int left=51,int right=204,bool stripe=false,float x0=0.f){
+        for(int y=0;y<h;++y)for(int x=0;x<w;++x){
+            int i=y*w+x;
+            bool bright=x>=mid && (!stripe || x<mid+8);
+            p.depth[i]={.54f,.72f,bright?.72f:.54f,1.f};
+            for(int c=0;c<3;++c)p.rgb[4*i+c]=uint8_t(bright?right:left);
+        }
+        p.run(ready,dt,x0);
+        auto map=readSurface(p.planes,w,h);
+        require(map[at-20][1]==0.f && map[mid][1]==0.f,"interior or border treated as a plate");
+        return map[at];
+    };
+    auto cold=run(false,.033f),warm=run(true,.033f);
+    require(cold[1]>.99f && std::abs(cold[0]-.72f)<.002f,"upright edge missing");
+    require(warm[1]>.99f && warm[0]>.68f && warm[0]<.70f,"static edge history ignored");
+    for(float dt:{-.01f,0.f,.10f})require(run(true,dt)==cold,"history survived a discontinuity");
+    require(run(true,.033f,102)[0]==cold[0],"stale depth after colour change");
+    require(run(true,.033f,51,51)[1]==0.f,"flat colour activated edge");
+    require(run(true,.033f,51,204,true)[1]==0.f,"thin stripe treated as a plate");
+    require(run(true,.033f,51,204,false,.42f)[1]==0.f,"plate sampled a picture bar");
+    std::puts("PASS camera edge support, history, colour change, stripe and bar rejection");
+}
+
+// A narrow coloured bar projects out of an opaque object, across a two-tone
+// wall. The depth grid loses the end of the bar. Measure both eyes against
+// the known foreground projection and repeat for mirrored and permuted RGB.
+inline void thinProjection(){
+    constexpr int w=518,h=294,W=2*w,H=2*h,mid=W/2;
+    constexpr float nearZ=.91f,conv=.1454f;
+    CameraLayers layers;
+    int missing[2]={},extra[2]={},total[2]={},worst[2]={};
+    for(bool mirror:{false,true})for(int key:{0,1,2}){
+        auto position=[&](int x){return (mirror?W-1-x:x)-mid;};
+        std::vector<uint8_t> src(W*H*4,255);
+        for(int y=0;y<H;++y)for(int x=0;x<W;++x){
+            const int u=position(x),v=y-H/2;
+            const bool body=u>=-80 && u<0 && std::abs(v)<27;
+            const bool tip=u>=0 && u<25 && std::abs(v)<=3;
+            for(int k=0;k<3;k++)
+                src[4*(y*W+x)+k]=body||tip?(k==key?170:126):(u<9?102:192);
+        }
+        auto rgb=createTexture2D(W,H,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,src.data());
+        auto d=layeredDepth(w,h,[&](int x,int y){
+            const int u=position(2*x+1);
+            if(u>=-80 && u<0 && std::abs(2*y+1-H/2)<27)return nearZ;
+            if(u>=0 && u<25 && std::abs(2*y+1-H/2)<=4)
+                return nearZ-.18f*std::min(1.f,u/16.f);
+            return u<9?.57f:.72f;
+        });
+        for(int enabled:{0,1}){
+            pilivr::CameraInput frame{rgb,d,W,H,w,h,0,1,true};
+            frame.interpolating=!enabled;
+            require(layers.prepare(frame),"colour projection prepare");
+            for(float shift:{.023f,.03708f}){
+                const auto eyes=draw(layers,rgb,W,H,shift,conv);
+                for(int eye:{0,1}){
+                    const float delta=(eye?-1.f:1.f)*(mirror?-1.f:1.f)*W*shift*(nearZ-.5f-conv);
+                    int miss=0,leak=0;
+                    for(int u=0;u<48;++u){
+                        const int x=mid+u;
+                        const auto px=wavePixel(eyes,W,eye,mirror?W-1-x:x,H/2);
+                        const bool present=px[key]-px[(key+1)%3]>22;
+                        if(u-delta<23.f && !present)++miss;
+                        if(u-delta>=26.f && present)++leak;
+                    }
+                    missing[enabled]+=miss;extra[enabled]+=leak;
+                    worst[enabled]=std::max(worst[enabled],miss+leak);
+                    total[enabled]++;
+                }
+            }
+        }
+        glDeleteTextures(1,&rgb);glDeleteTextures(1,&d);
+    }
+    for(int i:{0,1})
+        std::printf("Thin projection %d eyes=%d missing=%d extra=%d worst=%d\n",
+                    i,total[i],missing[i],extra[i],worst[i]);
+    require(total[0]==24 && total[1]==24,"incomplete thin projection");
+    require(missing[0]>0 && extra[0]>0,"thin control lost sensitivity");
+    require(missing[1]==0 && extra[1]==0,"coloured tip truncated or duplicated");
+    checkGl("thin projection");
+    std::puts("PASS camera thin foreground, both eyes, mirrored RGB and two strengths");
+}
+
+inline void edgeDispatch(){
+    constexpr int W=512,H=288;
+    std::vector<uint8_t> pixels(W*H*4,140);
+    auto rgb=createTexture2D(W,H,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,pixels.data());
+    CameraLayers layers;
+    for(auto w:{518,448}){
+        int h=w==518?294:252;
+        auto depth=layeredDepth(w,h,[&](int x,int){return x<w/2?.25f:.75f;});
+        pilivr::CameraInput frame{rgb,depth,W,H,w,h,0,1,true};
+        auto render=[&](bool midpoint,bool expected){
+            require(layers.prepare(frame,midpoint),"edge dispatch prepare");
+            draw(layers,rgb,W,H,.035f,.04f);
+            GLint program=0,bound=-1;
+            glGetIntegerv(GL_CURRENT_PROGRAM,&program);
+            bool enabled=glGetUniformLocation(program,"structureMap")!=-1;
+            require(enabled==expected,"edge assist enabled on the wrong path");
+            for(auto unit:{GL_TEXTURE6,GL_TEXTURE7,GL_TEXTURE8}){
+                glActiveTexture(unit);glGetIntegerv(GL_TEXTURE_BINDING_2D,&bound);
+                require(!bound,"visibility texture leaked from eye pass");
+            }
+            glActiveTexture(GL_TEXTURE0);
+            frame.cut=false;frame.pts+=33333333;frame.version++;
+        };
+        render(false,w==518);
+        frame.interpolating=true;
+        render(false,false);render(true,false);
+        frame.interpolating=false;
+        frame.overlay=rgb;render(false,false);
+        frame.overlay=0;render(false,w==518);
+        layers.reset();render(false,w==518);
+        frame.cut=true;render(false,w==518);
+        frame.pts+=200000000;render(false,w==518);
+        glDeleteTextures(1,&depth);
+    }
+    glDeleteTextures(1,&rgb);
+    checkGl("edge dispatch");
+    std::puts("PASS camera 518 eligibility, overlay, interpolation, 448 and texture cleanup");
+}
+#endif
+
 inline void unit(){
+#ifdef PILI_HYBRID_518
+    edgeEvidence();
+    separatedObjects();
+    structureEvidence();
+    thinProjection();
+    edgeDispatch();
+#endif
     smallSubject();
     midpointHistory();
     materialNotch();
