@@ -1118,8 +1118,12 @@ void main(){
             XR(xrWaitFrame(session,&wi,&state));
             const bool videoPlaying = app.playing.load() && app.stream.load() != 0 && !isBrowseKind(panelKind) && panelKind != CALIBRATION;
             const bool eco=app.ecoActive.load();
-            refresh.tick(session,state.predictedDisplayPeriod,focused,eco?40.f:app.trackFps.load(),
-                         videoPlaying,!eco&&app.interpActive.load(),app.playbackHz.load());
+            const bool interpolated=!eco&&app.interpActive.load();
+            float sourceFps=eco?40.f:app.trackFps.load();
+            if(videoPlaying&&!eco&&!interpolated&&sourceFps==0.f&&app.normalRate&&!app.isLiveStream)
+                sourceFps=Refresh::filmRate(sourceFps,app.outputPeriodNs.load(),app.realFps.load());
+            refresh.tick(session,state.predictedDisplayPeriod,focused,sourceFps,
+                         videoPlaying,interpolated,app.playbackHz.load());
             XrFrameBeginInfo bi{XR_TYPE_FRAME_BEGIN_INFO};XR(xrBeginFrame(session,&bi));
             if(focused)controls->poll(local,state.predictedDisplayTime,panelKind);
             LayerList layers;

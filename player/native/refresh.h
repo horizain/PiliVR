@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -59,6 +60,15 @@ struct Refresh {
     static float firstSupported(std::initializer_list<float> targets,const std::vector<float>& rates){
         for(float t:targets){float r=findNear(t,rates);if(r>0.f)return r;}
         return 0.f;
+    }
+    // Some decoders report 0 fps throughout a 23.976/24 fps film. A 90 Hz
+    // screen then alternates 3 and 4 refreshes per picture. Use the decoder
+    // timestamps only when the delivered rate independently agrees. This
+    // hint is for display selection and never changes the video clock.
+    static float filmRate(float track,int64_t periodNs,float delivered){
+        if(track!=0.f || periodNs<=0 || !std::isfinite(delivered))return track;
+        const double hz=1.e9/double(periodNs);
+        return std::abs(hz-24.)<.45 && std::abs(delivered-24.f)<1.1f ? 24.f : track;
     }
     static float selectTargetRate(float videoFps,bool activePlayback,bool interpolating,
                                   const std::vector<float>& supported,int playbackHz=0){

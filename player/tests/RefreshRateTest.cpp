@@ -29,6 +29,17 @@ int main(){
     const std::vector<float> ext96{72.f,75.f,90.f,96.f,100.f,120.f};
     const float nan=std::numeric_limits<float>::quiet_NaN();
 
+    expectNear(Refresh::filmRate(0.f,41708333,23.98f),24.f,"unknown rate NTSC film");
+    expectNear(Refresh::filmRate(0.f,41666667,24.2f),24.f,"unknown rate 24");
+    expectNear(Refresh::filmRate(0.f,40000000,24.1f),0.f,"25 fps is not film");
+    expectNear(Refresh::filmRate(0.f,41666667,12.f),0.f,"decoder stalled");
+    expectNear(Refresh::filmRate(0.f,0,24.f),0.f,"no timestamps");
+    expectNear(Refresh::filmRate(0.f,41666667,nan),0.f,"bad measured rate");
+    expectNear(Refresh::filmRate(30.f,41666667,24.f),30.f,"respect declared rate");
+    const auto film=Refresh::filmRate(0.f,41708333,23.99f);
+    expectNear(Refresh::selectTargetRate(film,true,false,pico),72.f,"three refreshes per frame");
+    expectNear(Refresh::selectTargetRate(film,true,false,pico,90),90.f,"respect display setting");
+
     expectNear(Refresh::selectTargetRate(24.f,true,false,{}),0.f,"empty supported");
     expectNear(Refresh::selectTargetRate(60.f,false,false,{}),0.f,"empty supported ui");
 
