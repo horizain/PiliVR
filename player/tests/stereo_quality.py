@@ -15,6 +15,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--quick", action="store_true", help="limit the eye renderer to invariants and border cases")
     mode.add_argument("--quality", action="store_true", help="require the original 518 capture and run every check")
+    parser.add_argument("--hybrid-518", action="store_true", help="enable the optional 1x edge assist")
     args = parser.parse_args()
     root = glsl_lint.ROOT
     capture = os.getenv("PILIVR_XRAY_DIR")
@@ -40,13 +41,15 @@ def main():
             env.pop("PILIVR_XRAY_DIR", None)
         cxx = os.getenv("CXX", "c++")
         for name in ("StageBQualityTest", "SpaceDepthTest", "CommercialDepthAuditTest",
-                     "RefreshRateTest",
+                     "CaptionFilterTest", "RefreshRateTest",
                      "DepthCadenceTest", "StereoPlaybackTraceTest", "CameraSchedulingTest", "StereoJbuTest"):
             print(f"Building {name}", flush=True)
             exe = Path(tmp) / name
             gpu = name in ("DepthCadenceTest", "StereoJbuTest")
             command = [cxx, "-std=c++17", "-O2", "-pthread", "-I", root / "native",
                        root / "tests" / (name + ".cpp"), "-o", exe]
+            if args.hybrid_518 and name in ("StereoJbuTest", "CaptionFilterTest"):
+                command.append("-DPILI_HYBRID_518=1")
             subprocess.run(command + (flags if gpu else []), check=True)
             run = [exe]
             if name == "StereoJbuTest":
