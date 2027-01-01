@@ -20,7 +20,7 @@ static void runSession(std::shared_ptr<App> a,int launchDepth) {
                 // initialization. Theater joins the movie worker before the
                 // depth queue leaves scope. All QNN work stays on its thread.
                 pilivr::DepthStream<pilivr::DepthPacket> depth([&]{
-                    return pilivr::DepthBackend(a->assets,a->cachePath,launchDepth);
+                    return pilivr::DepthBackend(a->assets,a->cachePath,launchDepth,&a->mode);
                 });
                 Theater theater(*a,j.e);
                 theater.init();

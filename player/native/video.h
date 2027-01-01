@@ -143,9 +143,9 @@ struct Zip : pilivr::DepthNormalization {
         depthVersion=next.fetch_add(1,std::memory_order_relaxed);
     }
     bool layered=false,priorLayered=false;
-    GLuint heldSmall=0;
+    GLuint heldSmall=0,secondSmall=0;
     bool holdUnavailable=false;
-    std::vector<uint8_t> heldRgba;
+    std::vector<uint8_t> heldRgba,secondRgba;
     void rotateGuide(){
         std::swap(small,heldSmall);
         rgba.swap(heldRgba);
@@ -172,7 +172,7 @@ public:
         depth=makeVideoTexture(w,h,GL_RGBA16F);
         pointBorderTex=makeVideoTexture(DisparityGpu::pointBorderWidth,h,GL_RGBA16F);
     }
-    ~Zip(){glDeleteTextures(1,&heldSmall);glDeleteTextures(1,&small);glDeleteTextures(1,&depth);glDeleteTextures(1,&priorDepthTex);
+    ~Zip(){glDeleteTextures(1,&secondSmall);glDeleteTextures(1,&heldSmall);glDeleteTextures(1,&small);glDeleteTextures(1,&depth);glDeleteTextures(1,&priorDepthTex);
         glDeleteTextures(1,&pointBorderTex);glDeleteTextures(1,&priorPointBorderTex);
         glDeleteTextures(1,&overlayMaskTex);}
     void rotateDepthTexture(){
@@ -547,6 +547,9 @@ struct Movie {
         int64_t flowFromPts=-1;
         pilivr::DepthTicket ticket{};
         int64_t period=0;
+        bool paired=false;
+        CaptionBox caption{};
+        bool unrated=false;
 
         // A drain crosses this boundary alone. An immediate output that
         // skips this frame crosses both this boundary and the incoming one.
@@ -562,7 +565,35 @@ struct Movie {
             return {next.cut || cut || visualCut || gap,
                     next.visualCut || visualCut || cut,next.gap || gap};
         }
-    } held;
+    } held,older;
+    // Normal VOD holds one source picture (~33-50 ms). At 48-60 fps two
+    // source intervals give the same lookahead. Never reuse a guide or RGB
+    // slot for a different PTS before its owner has been rendered.
+    bool doubleHold=false;
+#ifdef PILI_HYBRID_518
+    pilivr::ObservedCadence observed;
+#endif
+    GLuint secondRGB=0;
+    bool reserveSecond(Zip& zip){
+        if(!secondRGB)secondRGB=tryMakeTexture(rgbW,rgbH,sourceFormat);
+        if(!zip.secondSmall)zip.secondSmall=tryMakeTexture(zip.w,zip.h,GL_RGBA8);
+        if(!secondRGB || !zip.secondSmall)return false;
+        zip.secondRgba.resize(zip.rgba.size());
+        return true;
+    }
+    HeldInput shiftSecond(Zip& zip){
+        // Input C occupies the current capture slot. Swap B into the
+        // spare slot, so A can be drawn from B's slot and guide.
+        HeldInput output=older;
+        older=held;
+        if(held.index>=0){
+            std::swap(rgb[held.index],secondRGB);
+            std::swap(zip.heldSmall,zip.secondSmall);
+            zip.heldRgba.swap(zip.secondRgba);
+            if(output.index>=0)output.index=held.index;
+        }
+        return output;
+    }
     pilivr::DepthTicket lastEmitted{};
     // While the decoder captures C, interpolation still needs A and B, as
     // well as A -> B. Rotate ownership without copying full-size images.
@@ -578,8 +609,12 @@ struct Movie {
         // Invalidation can cancel a pending drain or capture. Discard the
         // background history together with any unconsumed held boundary.
         resetBgCache();
-        held={};
+        held=older={};
+        doubleHold=false;
         lastEmitted={};
+#ifdef PILI_HYBRID_518
+        observed={};
+#endif
         app.motionLeadUs=0;
         app.motionDelayMs=0;
         depthStream.reset();
@@ -651,7 +686,12 @@ struct Movie {
         }
     } pending;
 
-    void restoreHeldMotion(const HeldInput& output,bool rotateFlow){
+    void restoreHeldInput(const HeldInput& output,const Zip& zip,bool rotateFlow){
+        // This rectangle belongs to the RGB and guide being emitted. A new
+        // line may already have appeared or disappeared on the decoder.
+        captionBox=output.caption;
+        captionBoxW=captionBox?zip.w:0;
+        captionBoxH=captionBox?zip.h:0;
         // Even without a motion hold, the incoming flow and its PTS
         // cannot describe the frame being emitted.
         pending.verified=output.verified;
@@ -712,6 +752,8 @@ struct Movie {
         }
         const SourceTexSize sz = resolveSourceTexSize(srcW, srcH, eyeW, stereoMode, maxTexSize);
         if (rgb[0] && rgb[1] && rgbW == sz.w && rgbH == sz.h) return false;
+        glDeleteTextures(1,&secondRGB);
+        secondRGB=0;
         glDeleteTextures(1,&motionLeft);
         motionLeft=0;
         glDeleteTextures(1,&cameraColor);
@@ -2053,16 +2095,7 @@ void main(){
                 priorFlow[i]=tryMakeTexture(120,67,GL_RGBA16F);
             }
         }
-        if(directDepth&&motionReady&&!app.quit){
-            // Compile disparity compute programs before attaching the decoder.
-            // Otherwise SurfaceTexture can coalesce the first few AV1 outputs
-            // while the worker is still compiling its first depth pass.
-            auto& zip=getZip(initMode);
-            if(disparityGpu.init())disparityGpu.ensureSize(zip.w,zip.h);
-            if(app.interpolate)ensureStereoGuide();
-            rgbaReadback.ensure(zip.rgba.size());
-            motionReadback.ensure(pending.motionForward.size()*sizeof(uint16_t));
-        }
+        if(directDepth&&motionReady&&!app.quit)prepareDepth(initMode);
         // The producer is attached only when an embedded track is requested.
         // Create the external texture on its owning GL thread before onReady.
         {
@@ -2103,6 +2136,18 @@ void main(){
         env->CallVoidMethod(app.activity,app.ready);
         app.checkJNI(env);
     }
+    // Work that requires no decoder output. Run it only when opening a
+    // stereoscopic stream so browsing the library stays inexpensive.
+    void prepareDepth(int mode){
+        auto& zip=getZip(mode);
+        if(disparityGpu.init()){
+            disparityGpu.ensureSize(zip.w,zip.h);
+            if(zip.isDa2 && !app.depthLayout() && !app.isLiveStream)cameraLayers.prewarm(zip.w);
+        }
+        if(app.interpolate&&motionReady)ensureStereoGuide();
+        rgbaReadback.ensure(zip.rgba.size());
+        if(motionReady)motionReadback.ensure(pending.motionForward.size()*sizeof(uint16_t));
+    }
     ~Movie(){
         decltype(app.frames) retired{};
         {
@@ -2138,6 +2183,7 @@ void main(){
         glDeleteTextures(1,&cameraColor);
         glDeleteTextures(1,&cameraDepth);
         glDeleteTextures(1,&motionLeft);
+        glDeleteTextures(1,&secondRGB);
         glDeleteTextures(2,heldFlow);
         glDeleteTextures(1,&anchorGuide);
         glDeleteTextures(2,anchorLum);
@@ -2189,6 +2235,13 @@ void main(){
         pending.valid=true;pending.zip=&zip;pending.sourceIndex=sourceIndex;
         pending.timestamp=pts;pending.started=started;pending.rgbaToken=rgba;
         pending.temporalCandidate=temporalCandidate;
+#ifdef PILI_HYBRID_518
+        // The first decoder callback is tagged as a preview even when
+        // playback has already started. Apply the normal real-frame hold
+        // in that case. A genuinely paused preview still drains separately.
+        if(zip.w==518 && !app.interpolate && !app.isLiveStream &&
+           !app.depthLayout() && app.normalRate)preview=false;
+#endif
         pending.pausedOrPreview=preview||!app.playing.load();
         if(temporalCandidate){
             attach(fbo,motionMap[0]);
@@ -2229,9 +2282,17 @@ void main(){
         }
         return evidence.cut();
     }
-    int64_t vodPeriod(float fps) const {
+    static bool canStageCaptions(int captions,int mode,bool interpolation){
+#ifdef PILI_HYBRID_518
+        // Burned-in subtitles travel with the movie picture. Separate
+        // subtitle surfaces have their own clock and no held counterpart.
+        if(captions==1 && mode==518 && !interpolation)return true;
+#endif
+        return captions==0;
+    }
+    int64_t vodPeriod(float fps,bool interpolation) const {
         return pilivr::vodPeriodNs(fps,Zip::isDa2 && app.normalRate.load() && !app.isLiveStream &&
-            !app.captionMode && !ecoPeriod && !app.depthLayout());
+            canStageCaptions(app.captionMode,app.mode,interpolation) && !ecoPeriod && !app.depthLayout(),interpolation);
     }
     bool verifyAdjacent(const Zip& zip,bool hasPair) const {
         const auto a=detectActiveFrameRGBA(zip.rgba.data(),zip.w,zip.h);
@@ -2291,14 +2352,17 @@ void main(){
             }
             pending.motionReady=true;
         }
-        // Poll the existing one-frame hold only within its absolute
-        // budget. Do this before advancing scene, guide or flow histories.
-        if(held.period && !pending.drain && !pending.depthRedraw && app.playing.load() &&
-           !depthStream.depthQueue.available() && depthStream.depthQueue.current(held.ticket.generation)){
+        // Poll only the next output and only within its absolute budget.
+        // Do this before advancing scene, guide or flow histories.
+        const auto& next=doubleHold?older:held;
+        if(next.period && !next.paired && !pending.drain && !pending.depthRedraw && app.playing.load() &&
+           !next.ticket.identifies(depthStream.anchor) && !depthStream.depthQueue.available(next.ticket.sequence) &&
+           depthStream.depthQueue.current(next.ticket.generation)){
             const auto ns=[](Clock::time_point t){
                 return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
             };
-            if(held.ticket.pending(ns(Clock::now()),ns(pending.started),held.period))return false;
+            const auto budget=doubleHold?next.period*3/2:next.period;
+            if(next.ticket.pending(ns(Clock::now()),ns(pending.started),budget))return false;
         }
 #if PILI_TEST
         pending.captureMs=millis(pending.started);
@@ -2308,7 +2372,7 @@ void main(){
         const bool paused=pending.pausedOrPreview||!app.playing.load();
         captionBox={};
         captionBoxW=captionBoxH=0;
-        if(app.captionMode==1 && !(app.interpolate && motionReady) && zip.isDa2){
+        if(!pending.drain && app.captionMode==1 && !(app.interpolate && motionReady) && zip.isDa2){
             captionBox=captionFilter.apply(zip.rgba.data(),zip.w,zip.h);
             if(captionBox){captionBoxW=zip.w;captionBoxH=zip.h;}
             if(captionBox){
@@ -2325,8 +2389,23 @@ void main(){
         const int64_t delta=priorPts>0?pending.timestamp-priorPts:0;
         const float fps=app.trackFps.load();
         const bool canHold=zip.isDa2 && !zip.holdUnavailable && !pending.depthRedraw && !pending.drain &&
-            shift>0 && !app.isLiveStream && !app.captionMode;
-        const int64_t period=vodPeriod(fps);
+            shift>0 && !app.isLiveStream && canStageCaptions(app.captionMode,zip.w,interpolation);
+        int64_t pairPeriod=0;
+#ifdef PILI_HYBRID_518
+        const bool canPair=canHold && !paused && !interpolation && !pending.reproject &&
+            zip.w==518 && motionReady && app.decoupledDepth && app.normalRate && !app.depthLayout() && !ecoPeriod;
+        const auto learned=observed.update(delta,canPair && fps==0.f);
+        pairPeriod=learned?learned:pilivr::pairedPeriodNs(fps,canPair);
+        if(pairPeriod && !reserveSecond(zip))pairPeriod=0;
+#endif
+        int64_t period=pairPeriod?pairPeriod:vodPeriod(fps,interpolation);
+#ifdef PILI_HYBRID_518
+        if(!period && canHold && !paused && !interpolation && zip.w==518 && !pending.reproject &&
+           app.normalRate && app.decoupledDepth && !app.depthLayout() && fps==0.f)
+            // The first short exposure still needs a complete depth job.
+            period=observed.candidate && !observed.missing?33333333:
+                pilivr::unknownVodBudgetNs(delta,held.index<0 && depthStream.timeline.sequence<=1);
+#endif
         const auto timing=pilivr::motionTiming(fps,app.orderedSurface.load(),app.normalRate.load(),ecoPeriod!=0);
         const bool motionHold=canHold && interpolation && timing &&
             app.playing.load() && !app.depthLayout() && ensureMotionHold();
@@ -2353,19 +2432,24 @@ void main(){
             pending.boundDepth=true;
             const bool pair=output.motion && output.pair && output.flowFromPts==lastOutputPts;
             binding={output.ticket,lastEmitted,&zip.heldRgba,output.period,
-                !output.cut && zip.history && motionReady && lastEmitted.pts==lastOutputPts &&
+                !output.cut && !output.unrated && zip.history && motionReady && lastEmitted.pts==lastOutputPts &&
                 (output.motion ? pair : !interpolation)};
+            if(output.paired)binding.pairedPts=output.pts;
             return &binding;
         };
         if(pending.drain){
             const auto* bound=bindHeld(held);
             zip.rotateGuide();
             binding.guide=&zip.rgba;
-            boundary=held.mergeBoundary({});
-            restoreHeldMotion(held,held.motion);
-            held={};
+            boundary=older.mergeBoundary(held.mergeBoundary({}));
+            restoreHeldInput(held,zip,held.motion);
+            // Pause may land on the second picture before its first was
+            // shown. The final paused image gets its own depth job.
+            const bool finishPair=held.paired && paused;
+            held=older={};
+            doubleHold=false;
             confidence=depthStream.sample(zip.rgba,zip.w,zip.h,renderPts,pending.started,
-                paused,false,false,true,0,false,false,pilivr::DepthRequest::Infer,bound);
+                paused,false,false,!finishPair,0,false,false,pilivr::DepthRequest::Infer,bound);
         }else{
             // A missing decoder callback invalidates that flow pair only.
             // Epoch/stream changes already invalidate on reset. A reversed
@@ -2385,16 +2469,33 @@ void main(){
             const bool infer=!ecoPeriod||paused||pending.depthRedraw||
                 ecoCadence.infer(pending.timestamp,ecoPeriod,inputCut);
             const auto request=infer?Request::Infer:Request::Reproject;
+#ifdef PILI_HYBRID_518
+            // A poster can use the decoder's old wall clock. Once the
+            // movie starts on an earlier timeline, it must not appear
+            // ahead of the first movie picture.
+            if(gap && staged && !interpolation && zip.w==518 &&
+               held.index>=0 && pending.timestamp<held.pts)held=older={};
+#endif
+            doubleHold=pairPeriod && staged;
+            if(!doubleHold)older={};
             if(staged){
-                const HeldInput output=held;
+                const bool paired=doubleHold && !inputCut && !held.paired && held.ticket &&
+                    held.period==period && pilivr::consecutivePictures(pending.timestamp-held.pts,period);
+                const auto donor=held.ticket;
+                const HeldInput output=doubleHold?shiftSecond(zip):held;
                 held={pending.sourceIndex,pending.timestamp,pending.started,inputCut,visualCut,gap,
                       motionHold,pending.temporalCandidate,pending.verified,pending.flowFromPts};
+                const auto job=paired?Request::Reproject:doubleHold && inputCut?Request::NewShot:request;
                 confidence=depthStream.sample(zip.rgba,zip.w,zip.h,pending.timestamp,pending.started,
-                    false,false,app.inspection.load()!=0,false,output.pts,inputCut,motionHold,request,bindHeld(output));
-                held.ticket=depthStream.submitted;
+                    false,false,app.inspection.load()!=0,false,output.pts,inputCut && !doubleHold,
+                    motionHold,job,bindHeld(output));
+                held.paired=paired;
+                held.caption=captionBox;
+                held.ticket=paired?donor:depthStream.submitted;
                 held.period=period;
+                held.unrated=period && fps==0.f && !pairPeriod;
                 zip.rotateGuide();
-                restoreHeldMotion(output,motionHold);
+                restoreHeldInput(output,zip,motionHold);
                 if(output.index<0){
                     target.emitReady=false;
                     aiMs=millis(t);
@@ -2439,10 +2540,15 @@ void main(){
         const auto& anchor=depthStream.anchor;
         ncnnMs=depthStream.anchorFresh && anchor.ok?std::max(0.,anchor.callMs):0.;
         const bool gpuTemporal=confidence>0 && shift>0.f && disparityGpu.init() && disparityGpu.hasImgStore;
-        const bool previous=pending.boundDepth && depthStream.match==pilivr::DepthMatch::Previous;
+        const bool paired=pending.boundDepth && depthStream.match==pilivr::DepthMatch::Paired;
+        const bool previous=paired || (pending.boundDepth && depthStream.match==pilivr::DepthMatch::Previous);
         // Never normalize an old map as if it belonged to the current RGB.
         // In 1x there is no retained FRC pair, so request QCOM flow on demand.
-        if(previous && (!gpuTemporal || !disparityGpu.pAlignDepth || !verifyAdjacent(zip,useMotion) ||
+        // Planned pairs have already passed the input scene check and
+        // strict ticket/adjacency matching. Use the actual two-way alignment
+        // for them. The emergency one-frame fallback also needs the static
+        // guide check because it did not schedule a matching pair.
+        if(previous && (!gpuTemporal || !disparityGpu.pAlignDepth || (!paired && !verifyAdjacent(zip,useMotion)) ||
             (useMotion ? (!motionMap[0] || !motionMap[1] || pending.flowFromPts!=lastOutputPts)
                        : !alignAnchor(zip,renderPts))))confidence=0.f;
         if(confidence>0){
@@ -2456,6 +2562,19 @@ void main(){
         postHostMs=millis(tNcnn);
         motionMs=0;
         const bool noDepth=confidence<=0.f || !zip.history;
+#ifdef PILI_HYBRID_518
+        // Pause can catch a real picture between readback and staging.
+        // Keep the last stereo pair on screen until the paused redraw.
+        // A failed job, redraw, drain or missing ticket must still emit.
+        if(noDepth && !app.playing.load() && !pending.depthRedraw && !pending.drain &&
+           !interpolation && zip.w==518 && !app.isLiveStream && !app.depthLayout() &&
+           depthStream.submitted && depthStream.submitted.pts==renderPts &&
+           depthStream.depthQueue.current(depthStream.submitted.generation)){
+            target.emitReady=false;
+            aiMs=millis(t);
+            return true;
+        }
+#endif
         lastEmitted=noDepth ? pilivr::DepthTicket{} : binding.output;
         if(noDepth){
             // A flat output is a cut and can return before the cache update.
@@ -2475,7 +2594,7 @@ void main(){
             return true;
         }
         const bool sameTime=anchor.pts==renderPts && (renderPts>0||pending.outputIndex>=0);
-        if(!noDepth && depthStream.anchorFresh && sameTime)
+        if(!noDepth && sameTime && (depthStream.anchorFresh || (doubleHold && pending.boundDepth)))
             ++depthStream.stats.exact;
         const auto tAlign=Clock::now();
         // If the completed job belongs to the preceding RGB frame, the
@@ -3440,7 +3559,7 @@ void main(){
             lastInspect=inspect;
             // A theater redraw is not a decoder signal. Keep the existing frame,
             // recurrent state and motion history until the next distinct PTS.
-            if(changed && !signalFresh && !reset && app.playing.load() && held.motion)
+            if(changed && !signalFresh && !reset && app.playing.load() && (held.motion || doubleHold))
                 changed=false;
             // A redraw and a real decoder frame can arrive in the same wakeup.
             // Only a change that invalidates video history should reset the model.
@@ -3516,6 +3635,13 @@ void main(){
                 latched=false;
                 got=app.inputStart.load();
                 signalFresh=signal>got;
+                // Let the depth worker load the selected model concurrently
+                // with shader compilation. No inference or frame advance.
+                if(Zip::isDa2 && strength>0 && !videoSbs){
+                    updatePower();
+                    prepareDepth(mode);
+                    if(app.quit || stream!=app.stream.load())continue;
+                }
                 if(!bindInput(stream))continue;
                 boundStream=stream;
             }
@@ -3572,7 +3698,7 @@ void main(){
                     if(held.motion && previousIndex>=0)std::swap(motionLeft,rgb[previousIndex]);
                     if(havePrevious&&ppts>previousPts){
                         const int64_t delta=ppts-previousPts;
-                        sourcePeriod=pilivr::measuredPeriodNs(sourcePeriod,delta,vodPeriod(fps));
+                        sourcePeriod=pilivr::measuredPeriodNs(sourcePeriod,delta,vodPeriod(fps,interpolation));
                         app.outputPeriodNs=ecoPeriod?ecoPeriod:interpolation?sourcePeriod/2:sourcePeriod;
                     }
                     previousIndex=pi;previousPts=ppts;havePrevious=true;
@@ -3710,7 +3836,7 @@ void main(){
 #endif
                 if(havePrevious&&ppts>previousPts){
                     const int64_t delta=ppts-previousPts;
-                    sourcePeriod=pilivr::measuredPeriodNs(sourcePeriod,delta,vodPeriod(fps));
+                    sourcePeriod=pilivr::measuredPeriodNs(sourcePeriod,delta,vodPeriod(fps,interpolation));
                     app.outputPeriodNs=ecoPeriod?ecoPeriod:interpolation?std::max<int64_t>(1,sourcePeriod/2):sourcePeriod;
                 }
                 previousIndex=pi;previousPts=ppts;havePrevious=true;
@@ -3786,7 +3912,7 @@ void main(){
                 diag.begin(pair?"flow":"luma",zip.w);
 #endif
                 copyLuma(rgb[cur],lum[cur],interpolation);
-                const int64_t nominal=vodPeriod(fps);
+                const int64_t nominal=vodPeriod(fps,interpolation);
                 if(havePrevious && !pilivr::consecutivePictures(delta,nominal?nominal:sourcePeriod)){
                     pair=false;
                     // A same-PTS redraw has no pair but is not a new shot.

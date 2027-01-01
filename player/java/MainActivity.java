@@ -198,7 +198,11 @@ public final class MainActivity extends Activity {
                 // OpenXR XR_FB_display_refresh_rate owns the display cadence.
                 if(!booted&&!dead){
                     booted=true;
-                    int launchDepth=pending!=null&&interpolationEnabled&&strength>0?mode:0;
+                    // Start the selected 518 model alongside XR startup. A
+                    // local decoder can present before a cold load finishes.
+                    // No pictures are processed while browsing.
+                    boolean eager=Flags.HYBRID_518&&mode==518;
+                    int launchDepth=(eager||(pending!=null&&interpolationEnabled))&&strength>0?mode:0;
                     boot(getAssets(),getCacheDir().getPath(),display.eye,display.width,display.distance,
                         library.prefs.getInt("windowMm",2050),library.prefs.getInt("windowWidthMm",2895),launchDepth);
                     screen(display.eye,display.width,display.distance,display.playbackHz);

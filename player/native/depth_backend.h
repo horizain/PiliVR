@@ -110,11 +110,12 @@ struct DepthModel {
 class DepthBackend {
     AAssetManager* assets;
     const std::string& cachePath;
+    const std::atomic<int>* playbackMode;
 #ifndef PILI_DA2_VARIANT
     std::unique_ptr<ncnn::PipelineCache> pipelines;
 #endif
     std::unique_ptr<DepthModel> model;
-    uint64_t generation=0;
+    uint64_t generation=0,lastShot=0;
     bool high=false;
     bool sustained=false,needBurst=false;
     int onTime=0;
@@ -142,15 +143,11 @@ class DepthBackend {
         const auto temp=cachePath+".new";
         if(pipelines->save_cache(temp.c_str())==0) rename(temp.c_str(),cachePath.c_str());
 #endif
-        power(high);
+        if(model->qnn)model->qnn->setPowerMode(high,sustained);
         LOGI("DEPTH async model ready %dx%d QNN=%d",width,height,int(model->usingQnn));
     }
-public:
-    DepthBackend(AAssetManager* assets,const std::string& path,int launchDepth=0)
-        :assets(assets),cachePath(path){
+    void preload(int launchDepth){
 #ifdef PILI_DA2_VARIANT
-        // Only a known direct 3D playback request opts in. Opening the library
-        // remains lazy. Preloading runs no inference and advances no state.
         if(launchDepth==518||launchDepth==448){
             try {loadModel(launchDepth,launchDepth==518?294:252);}
             catch(const std::exception& ex){
@@ -162,8 +159,22 @@ public:
         (void)launchDepth;
 #endif
     }
+public:
+    DepthBackend(AAssetManager* assets,const std::string& path,int launchDepth=0,
+                 const std::atomic<int>* selectedMode=nullptr)
+        :assets(assets),cachePath(path),playbackMode(selectedMode){
+        preload(launchDepth);
+    }
     void power(bool value){
+        // A 3D video selected in the library can spend hundreds of ms opening
+        // its decoder. Use the first playback power vote to prepare the model
+        // on this worker. Browsing alone allocates no model or recurrent state.
+        const bool opening=value && !high && !model && playbackMode;
         high=value;
+        if(opening && std::chrono::steady_clock::now()>=retry){
+            preload(playbackMode->load());
+            return;
+        }
         if(!high){sustained=false;onTime=0;}
         if(model && model->qnn) model->qnn->setPowerMode(high,sustained);
     }
@@ -185,7 +196,8 @@ public:
                 sustained=model->qnn->setPowerMode(true,true);
                 needBurst=!sustained;
             }
-            model->execute(job,generation!=job.generation);
+            model->execute(job,generation!=job.generation || lastShot!=job.shot);
+            lastShot=job.shot;
             if(sustained&&(!job.ok||job.callMs>31.)){
                 sustained=false;needBurst=true;power(high);
             }

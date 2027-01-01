@@ -46,16 +46,20 @@ public:
 
 // Exactly one video producer/consumer and one inference thread. Ownership moves
 // by exchange, never by borrowing a buffer that another thread can overwrite.
-// The fourth slot lets the producer replace a pending job while the other three
-// are pending, executing and completed. No mutex or wait on the video side.
+// With two pictures in flight the preceding result can still be required
+// after a newer inference finishes. Partition completions by sequence parity.
+// Five slots cover two results, the running job, the pending job and a new
+// submission. The video thread alone writes the slot's identity.
 template<class Packet>
 class DepthMailbox {
     struct Slot {
         std::atomic<bool> busy{false};
         Packet packet;
+        uint64_t generation=0,sequence=0;
     };
-    std::array<Slot,4> pool;
-    std::atomic<Slot*> pending{nullptr}, ready{nullptr};
+    std::array<Slot,5> pool;
+    std::atomic<Slot*> pending{nullptr};
+    std::atomic<Slot*> ready[2]{{nullptr},{nullptr}};
     std::atomic<uint64_t> generation{1};
     std::atomic<bool> stopping{false}, notified{false}, high{false};
     DepthSignal event;
@@ -80,7 +84,7 @@ class DepthMailbox {
             if(job.generation==generation.load()){
                 backend.process(job);
                 if(!stopping.load() && job.generation==generation.load()){
-                    release(ready.exchange(slot));
+                    release(ready[slot->sequence&1].exchange(slot));
                     continue;
                 }
             }
@@ -106,10 +110,16 @@ public:
     void invalidate(){
         ++generation;
         release(pending.exchange(nullptr));
-        release(ready.exchange(nullptr));
+        for(auto& result:ready)release(result.exchange(nullptr));
     }
     bool current(uint64_t epoch) const { return generation.load()==epoch; }
-    bool available() const { return ready.load()!=nullptr; }
+    bool available() const { return ready[0].load() || ready[1].load(); }
+    // Called on the video thread. No published packet is inspected
+    // before ownership transfers. The slot metadata belongs to submit().
+    bool available(uint64_t sequence) const {
+        const auto* slot=ready[sequence&1].load();
+        return slot && slot->sequence==sequence && current(slot->generation);
+    }
     enum class Submitted { New, Replaced, Dropped };
     template<class Fill>
     Submitted submit(Fill fill){
@@ -118,6 +128,8 @@ public:
             s.packet.generation=generation.load();
             try { fill(s.packet); }
             catch(...){release(&s); throw;}
+            s.generation=s.packet.generation;
+            s.sequence=s.packet.sequence;
             auto old=pending.exchange(&s);
             release(old);
             wake();
@@ -125,14 +137,25 @@ public:
         }
         return Submitted::Dropped;
     }
-    bool take(Packet& out){
-        auto s=ready.exchange(nullptr);
-        if(!s) return false;
-        // Recheck here as well: invalidate can race the final publication.
-        const bool valid=s->packet.generation==generation.load();
-        if(valid) std::swap(out,s->packet);
-        release(s);
-        return valid;
+    bool take(Packet& out,uint64_t through=0){
+        Slot* best=nullptr;
+        for(auto& result:ready){
+            auto slot=result.load();
+            while(slot){
+                // A later picture is still waiting for its own draw.
+                // On seek discard stale generations regardless of sequence.
+                if(through && current(slot->generation) && slot->sequence>through)break;
+                if(!result.compare_exchange_strong(slot,nullptr))continue;
+                if(current(slot->generation) && (!best || slot->sequence>best->sequence))
+                    std::swap(slot,best);
+                release(slot);
+                break;
+            }
+        }
+        if(!best)return false;
+        std::swap(out,best->packet);
+        release(best);
+        return true;
     }
 };
 
@@ -143,6 +166,7 @@ struct DepthFrame {
     bool inspect=false,paused=false,ok=false,motion=false;
     std::vector<uint8_t> rgba;
     std::vector<float> raw;
+    uint64_t shot=0;
 };
 
 // Independent of normalized-depth history so a cut is visible even while
@@ -327,9 +351,54 @@ struct DepthTimeline {
 // The decoder clock can skip several pictures without crossing a shot.
 // Use the encoded period for VOD. A moving average of callbacks can learn
 // a dropped-frame cadence and subsequently accept a non-adjacent pair.
-inline int64_t vodPeriodNs(float fps,bool normal){
-    return normal && fps>=23.f && fps<=30.1f ? int64_t(1.e9/fps+.5) : 0;
+inline int64_t vodPeriodNs(float fps,bool normal,bool interpolating=false){
+    // 20 fps VOD has a 50 ms interval, within the held-frame drain window.
+    // Binding its own inference avoids warping the preceding frame on every
+    // exposure. Motion synthesis retains its independent 23 fps minimum.
+    return normal && fps>=(interpolating?23.f:19.9f) && fps<=30.1f ? int64_t(1.e9/fps+.5) : 0;
 }
+// Some DASH videos report no encoded rate during startup. A first
+// frame (including the new timebase after a poster) has no interval
+// to measure. This budget only holds that picture for its OWN job.
+// Do not infer adjacency or alternate jobs from the guessed interval.
+inline int64_t unknownVodBudgetNs(int64_t delta,bool afterPoster=false){
+    // The poster and the first exposure are not on a regular cadence.
+    // A positive gap can also cross the 55 ms drain boundary. Never let
+    // that delay enlarge the wait budget for subsequent exposures.
+    if(delta<=0 || (afterPoster && delta>=55000000))return 33333333;
+    return delta>=29000000 && delta<55000000?std::min<int64_t>(delta,50000000):0;
+}
+// A 518 inference fits two exposures of 48/50/59.94/60 fps video.
+// Keep the two actual pictures. This mode never synthesizes a midpoint.
+inline int64_t pairedPeriodNs(float fps,bool eligible){
+    return eligible && fps>=47.9f && fps<=60.1f ? int64_t(1.e9/fps+.5) : 0;
+}
+// Some sources never report their encoded rate. An overloaded decoder
+// may deliver 16, 33, 33, 16 ms even though the stream is 60 fps. Count
+// only real short intervals as evidence. A missed callback can preserve
+// the estimate but never qualifies two pictures as adjacent.
+struct ObservedCadence {
+    int64_t candidate=0,locked=0;
+    int missing=0;
+    int64_t update(int64_t delta,bool eligible){
+        if(!eligible || delta<=0 || delta>80000000){
+            *this={};
+        }else{
+            const int64_t fast=delta>=15500000 && delta<=17900000?16666667:
+                delta>=18900000 && delta<=21600000?20000000:0;
+            if(fast){
+                locked=candidate==fast?fast:0;
+                candidate=fast;
+                missing=0;
+            }else if(candidate){
+                const int64_t mult=(delta+candidate/2)/candidate;
+                if(++missing>=4 || mult<2 || mult>3 || std::abs(delta-mult*candidate)>1600000)
+                    *this={};
+            }
+        }
+        return locked;
+    }
+};
 inline int64_t measuredPeriodNs(int64_t old,int64_t delta,int64_t nominal){
     if(nominal)return nominal;
     if(delta<1000000 || delta>200000000)return old;
@@ -356,20 +425,28 @@ struct DepthTicket {
             now-submittedNs<2*period && now>=incomingNs && now-incomingNs<period;
     }
 };
-enum class DepthMatch { Missing, Exact, Previous };
+enum class DepthMatch { Missing, Exact, Previous, Paired };
 struct DepthBinding {
     DepthTicket output{},previous{};
     const std::vector<uint8_t>* guide=nullptr;
     int64_t period=0;
     bool allowWarp=false;
+    // The second picture of a planned pair has no inference job. Its
+    // ticket names the first picture, which must have actually been shown.
+    int64_t pairedPts=0;
 
     // Previous only authorizes checking an adjacent warp. The renderer
     // must still verify correspondence and actually run the two-way warp.
     DepthMatch match(const DepthFrame& d,int w,int h,int64_t pts) const {
-        if(!output || output.pts!=pts || !d.ok || d.w!=w || d.h!=h ||
+        if(!output || (pairedPts?pairedPts:output.pts)!=pts || !d.ok || d.w!=w || d.h!=h ||
            !guide || w<=0 || h<=0 || d.raw.size()!=size_t(w)*h ||
            d.rgba.size()!=d.raw.size()*4 || guide->size()!=d.rgba.size())
             return DepthMatch::Missing;
+        if(pairedPts){
+            if(allowWarp && output.identifies(d) && previous.identifies(d) && period>0 &&
+               consecutivePictures(pts-d.pts,period))return DepthMatch::Paired;
+            return DepthMatch::Missing;
+        }
         if(output.identifies(d) && *guide==d.rgba)return DepthMatch::Exact;
         if(allowWarp && previous.identifies(d) && output.generation==d.generation &&
            output.sequence==d.sequence+1 && output.capturedNs>d.capturedNs &&
@@ -405,7 +482,7 @@ inline bool verifyDepthPair(const DepthFrame& old,const std::vector<uint8_t>& cu
     return total>=64 && good*10>=7*total;
 }
 
-enum class DepthRequest { Infer, Reproject };
+enum class DepthRequest { Infer, Reproject, NewShot };
 
 // Only the mailbox is shared. Timeline, anchor and counters belong to
 // the video thread. This is also the entry point for the host simulator.
@@ -415,6 +492,7 @@ struct DepthStream {
     using DepthQueue=DepthMailbox<Packet>;
     DepthQueue depthQueue;
     DepthTimeline timeline;
+    uint64_t shot=0;
     Packet anchor;
     DepthTicket submitted{};
     DepthMatch match=DepthMatch::Missing;
@@ -446,7 +524,14 @@ struct DepthStream {
         const auto ns=[](Clock::time_point t){
             return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
         };
-        anchorFresh=depthQueue.take(anchor);
+        // A future job can already be complete when rendering the second
+        // picture of a pair. Keep the matching anchor until both draws have
+        // used it. A generation change still invalidates it immediately.
+        const bool retained=binding && binding->output.identifies(anchor) &&
+                            (binding->pairedPts || !redraw) && anchor.ok;
+        const uint64_t through=binding && depthQueue.current(binding->output.generation)
+            ?binding->output.sequence:0;
+        anchorFresh=!retained && depthQueue.take(anchor,through);
         if(!anchorFresh && anchor.ok && !depthQueue.current(anchor.generation)) anchor.ok=false;
         if(anchorFresh){
             if(anchor.ok) ++stats.received;
@@ -460,10 +545,15 @@ struct DepthStream {
         // A buffered frame still belongs to the preceding shot. Consume its
         // completed depth before resetting the worker for this new input.
         if(cutBeforeSubmit) depthQueue.invalidate();
+        // With two buffered pictures the previous shot may still have a
+        // valid frame in flight. Reset the model on the input side without
+        // discarding it. Keep the shot number if a pending job is replaced.
+        if(request==DepthRequest::NewShot)++shot;
         if(!redraw)submitted={};
         if(request!=DepthRequest::Reproject && !redraw && (binding || timeline.due(pts,throttle,paused))){
             const auto result=depthQueue.submit([&](Packet& job){
                 job.sequence=++timeline.sequence;
+                job.shot=shot;
                 job.w=w; job.h=h;
                 job.pts=pts; job.capturedNs=ns(started);
                 job.inspect=inspect; job.paused=paused; job.motion=motion;

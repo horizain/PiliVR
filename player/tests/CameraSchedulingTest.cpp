@@ -118,9 +118,123 @@ void verifyWarp(){
     d.raw.pop_back();
     check(match(bind)==DepthMatch::Missing,"short map accepted");
 }
+void readyOrder(){
+    Stream s([]{return Backend{};});
+    auto& queue=s.depthQueue;
+    auto submit=[&](uint64_t seq){
+        queue.submit([&](DepthFrame& packet){
+            packet.w=width;packet.h=height;packet.sequence=seq;
+            packet.rgba.assign(width*height*4,uint8_t(seq));
+        });
+        await([&]{return queue.available(seq);});
+    };
+    DepthFrame frame;
+    // Sample N is still in the older slot when N+1 finishes early.
+    submit(1);submit(2);
+    check(queue.take(frame,1) && frame.sequence==1 && frame.rgba[0]==1 &&
+          !queue.available(1) && queue.available(2),"early completion displaced an exact job");
+    check(!queue.take(frame,1) && queue.available(2),"consumed a future job");
+    check(queue.take(frame,2) && frame.sequence==2 && !queue.available(),
+          "future job was stranded");
+    submit(3);submit(4);submit(5);
+    check(!queue.available(3) && queue.available(4) && queue.available(5),
+          "unbounded or incorrectly evicted completions");
+    check(queue.take(frame) && frame.sequence==5 && !queue.available(),
+          "unbound playback must take the newest and release older results");
+    submit(6);submit(7);
+    const auto before=frame.generation;
+    queue.invalidate();
+    check(!queue.available() && !queue.take(frame,7),"stale completion crossed seek");
+    submit(1);
+    check(queue.take(frame,1) && before!=frame.generation && frame.sequence==1,
+          "sequence cannot restart after generation change");
+    std::puts("PASS two in-flight results, exact order, bounded replacement, seek and unbound drain");
+}
+void unknownRate(){
+    ObservedCadence source;
+    auto step=[&](int us){return source.update(int64_t(us)*1000,true);};
+    for(int dt:{33000,34000,40000,42000,50000,160000,-33000})
+        check(!step(dt) && !source.candidate,"ordinary VOD claimed a high frame rate");
+    check(!step(16683) && !step(33367) && !step(33367) && step(16683)==16666667,
+          "coalesced 59.94 fps callbacks never reached high rate");
+    check(!consecutivePictures(33367000,step(33367)) && consecutivePictures(16683000,step(16683)),
+          "inferred rate allowed a nonadjacent picture");
+    check(!step(20000) && step(20000)==20000000 && !consecutivePictures(40000000,step(40000)),
+          "50 fps switch or missing callback");
+    for(int i=0;i<3;i++)step(40000);
+    check(!source.candidate && !source.locked,"normal 25 fps playback retained the previous lock");
+    check(!step(20833) && step(20833) && !step(-1) && !step(20833) && step(20833),
+          "48 fps reversal retained a candidate");
+    check(!source.update(16667000,false) && !source.candidate && !step(16667),
+          "disabled mode leaked a stale observation");
+    check(!step(42000) && !step(16667) && !step(500000) && !source.candidate,
+          "irregular VOD triggered high rate");
+    std::puts("PASS metadata-free 48/50/60 fps, dropped callbacks, speed changes and reset");
+}
+void highRatePairs(){
+    const auto step=pairedPeriodNs(60,true);
+    check(step==16666667 && pairedPeriodNs(50,true)==20000000 &&
+          pairedPeriodNs(59.94f,true)>step && pairedPeriodNs(48,true)>20000000 &&
+          !pairedPeriodNs(30,true) && !pairedPeriodNs(60,false) && !pairedPeriodNs(90,true),
+          "unexpected high rate scheduling");
+    Guide a(width*height*4,32),b(a.size(),40),c(a.size(),190),d(a.size(),195);
+    Stream s([]{return Backend{};});
+    auto tick=[&](const Guide& in,int i,DepthRequest req,const DepthBinding& output){
+        const auto pts=i*step;
+        return s.sample(in,width,height,pts,Clock::now(),false,false,false,false,
+                        i>2?pts-2*step:0,false,false,req,&output);
+    };
+    check(!tick(a,1,DepthRequest::Infer,{}),"first picture invented a job");
+    const auto first=s.submitted;
+    await([&]{return s.depthQueue.available();});
+    check(!tick(b,2,DepthRequest::Reproject,{}) && !s.submitted,
+          "second picture submitted an extra job");
+    // A cut arrives at C. Both A and B are still visible, and C can
+    // finish inference before B is drawn. The cut must not erase A.
+    check(tick(c,3,DepthRequest::NewShot,{first,{},&a,step})==1.f &&
+          s.match==DepthMatch::Exact && first.identifies(s.anchor),"lost exact A");
+    const auto third=s.submitted;
+    await([&]{return s.depthQueue.available();});
+    const DepthBinding pair{first,first,&b,step,true,2*step};
+    check(tick(d,4,DepthRequest::Reproject,pair)==1.f && s.match==DepthMatch::Paired &&
+          s.depthQueue.available() && !s.anchorFresh && first.identifies(s.anchor),
+          "new job replaced the previous picture's depth before its partner");
+    for(int i=0;i<6;++i){
+        auto bad=pair;
+        switch(i){
+            case 0: bad.pairedPts+=step;break;
+            case 1: bad.previous={};break;
+            case 2: ++bad.previous.generation;break;
+            case 3: ++bad.output.sequence;break;
+            case 4: bad.allowWarp=false;break;
+            case 5: bad.pairedPts=first.pts;break;
+        }
+        check(bad.match(s.anchor,width,height,bad.pairedPts)==DepthMatch::Missing,
+              "paired across stale, skipped, repeated or unshown picture");
+    }
+    check(tick(d,5,DepthRequest::NewShot,{third,first,&c,step,false})==1.f &&
+          s.match==DepthMatch::Exact && third.identifies(s.anchor) && s.anchor.shot==1,
+          "new shot lost its own result");
+    s.reset();
+    check(!tick(d,6,DepthRequest::Infer,{third,third,&d,step,true,4*step}),
+          "paired with an invalidated generation after seek");
+    std::puts("PASS high rate real pairs, cut, early future completion, missing donor and seek");
+}
 void gapTiming(){
     check(vodPeriodNs(30,true)==period && !vodPeriodNs(30,false) && !vodPeriodNs(60,true),
           "nominal period selected for the wrong playback mode");
+    check(unknownVodBudgetNs(0)==period && unknownVodBudgetNs(-1)==period &&
+          unknownVodBudgetNs(40000000)==40000000 && !unknownVodBudgetNs(16666667) &&
+          !unknownVodBudgetNs(60000000),"invalid startup budget without an encoded rate");
+    check(unknownVodBudgetNs(51207000)==50000000 && unknownVodBudgetNs(54999999)==50000000 &&
+          !unknownVodBudgetNs(55000000) && unknownVodBudgetNs(100000000,true)==period &&
+          !unknownVodBudgetNs(16666667,true),"poster offset lost depth or extended the drain deadline");
+    const auto slow=vodPeriodNs(20,true);
+    check(slow==50000000 && vodPeriodNs(19.98f,true)>slow && !vodPeriodNs(20,false) &&
+          !vodPeriodNs(15,true) && !vodPeriodNs(20,true,true) && vodPeriodNs(24,true,true)>0,
+          "20 fps frame binding must stay inside the normal-speed single-frame budget");
+    check(consecutivePictures(slow,slow) && !consecutivePictures(2*slow,slow),
+          "skipped 20 fps exposure treated as adjacent");
     DepthTimeline clock;
     clock.lastPts=1000000000;
     int64_t estimate=0;
@@ -190,6 +304,9 @@ int main()try{
     gapTiming();
     frozenEvents("player/tests/data/stereo_gap_518.events");
     identityAndCuts();
+    readyOrder();
+    unknownRate();
+    highRatePairs();
     verifyWarp();
     std::puts("PASS camera scheduling: job 68, job 69, gaps, deadline, identity, cuts, pause, seek, two-way warp");
     return 0;

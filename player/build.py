@@ -27,6 +27,7 @@ VLC=T/"vlc"
 BUILD=ROOT/"build"
 APK=ROOT/"PiliVR-3D.apk"
 SIDE_BY_SIDE=False
+HYBRID_518=False
 KEYSTORE=None
 UNSIGNED=False
 TEST=False
@@ -76,9 +77,11 @@ def check_signing_key(apk,key):
     print("Matching certificate SHA-256",actual,flush=True)
 
 def native():
-    out=BUILD/"libpilivr.so"
+    out=(BUILD/"hybrid-518" if HYBRID_518 else BUILD)/"libpilivr.so"
+    out.parent.mkdir(exist_ok=True)
     run(NDK/exe("clang++"),"--target=aarch64-linux-android29","-std=c++17","-O3",
         "-DPILI_TEST="+str(int(TEST)),
+        *(["-DPILI_HYBRID_518=1"] if HYBRID_518 else []),
         *(["-DPILI_QNN_RAW_ONLY=1"] if RAW_ONLY else []),
         *(["-DPILI_DA2_E8=1"] if E8 else []),
         *(["-DPILI_DA2_E7=1"] if E7 else []),
@@ -100,7 +103,10 @@ def javac(tmp):
     classes=tmp/"classes"
     classes.mkdir()
     flags=tmp/"Flags.java"
-    flags.write_text("package dev.pilivr.zipplayer; final class Flags { static final boolean TEST="+str(TEST).lower()+"; static final boolean STAGE_A="+str(bool(DA2)).lower()+"; }")
+    flags.write_text("package dev.pilivr.zipplayer; final class Flags {"
+                     f" static final boolean TEST={str(TEST).lower()};"
+                     f" static final boolean STAGE_A={str(bool(DA2)).lower()};"
+                     f" static final boolean HYBRID_518={str(HYBRID_518).lower()}; }}")
     # Kotlin sees Java source signatures. The Java compiler then consumes the generated classes.
     kotlin(classes,[*sorted((ROOT/"kotlin").rglob("*.kt")),*sorted((ROOT/"java").glob("*.java")),flags])
     run(JAVA/exe("javac"),"-J-Duser.language=en","-encoding","UTF-8","-source","8","-target","8",
@@ -185,9 +191,9 @@ def build(tmp):
         tree=ET.parse(manifest)
         root=tree.getroot()
         original=root.attrib["package"]
-        root.set("package",original+".mac")
+        root.set("package",original+(".hybrid" if HYBRID_518 else ".mac"))
         app=root.find("application")
-        app.set(android+"label","PiliVR 3D (Mac)")
+        app.set(android+"label","PiliVR 3D · 影院" if HYBRID_518 else "PiliVR 3D (Mac)")
         activity=app.find("activity")
         activity.set(android+"name",original+".MainActivity")
         manifest=tmp/"AndroidManifest.xml"
@@ -240,6 +246,8 @@ if __name__=="__main__":
     args.add_argument("--java",action="store_true")
     args.add_argument("--test",action="store_true",help="separate build for on-headset playback checks")
     variants=args.add_mutually_exclusive_group()
+    variants.add_argument("--hybrid-518",action="store_true",
+                          help="1x visibility-assisted 518 trial under dev.pilivr.zipplayer.hybrid")
     variants.add_argument("--e4-trial",choices=["raw","shared",*E4_TILE_HASHES],
                           help="Isolated 30 fps demo with pinned E4 448 and selected 518 context")
     variants.add_argument("--da2", choices=["e4","u8","mp","qat","a16","e5","e6","e7","e8"], help="Default a16 contexts: E4 448 and R6-A 518 (e7 uses E6 weights, e8 adds motion)")
@@ -262,7 +270,10 @@ if __name__=="__main__":
             check_signing_key(opts.match_apk.expanduser(),KEYSTORE or T/"pilivr-local.keystore")
         except (ValueError, FileNotFoundError, subprocess.CalledProcessError) as error:
             args.error(str(error))
-    SIDE_BY_SIDE=opts.side_by_side
+    HYBRID_518=opts.hybrid_518
+    if HYBRID_518 and opts.side_by_side:
+        args.error("--hybrid-518 already has its own application ID")
+    SIDE_BY_SIDE=opts.side_by_side or HYBRID_518
     if SIDE_BY_SIDE:
         if opts.e4_trial:
             args.error("--side-by-side does not support --e4-trial")
@@ -274,6 +285,9 @@ if __name__=="__main__":
     if opts.test:
         TEST=True
         APK=BUILD/("PiliVR-3D-mac-test.apk" if SIDE_BY_SIDE else "test.apk")
+    if HYBRID_518:
+        suffix="-test" if TEST else ""
+        APK=BUILD/f"PiliVR-3D-hybrid-518{suffix}.apk"
     if TRIAL:
         suffix="-test" if TEST else ""
         APK=BUILD/f"PiliVR-518-{TRIAL}-30fps{suffix}.apk"

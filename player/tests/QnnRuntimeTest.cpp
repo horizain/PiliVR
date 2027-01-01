@@ -1,7 +1,8 @@
-// Linux host test. The real QnnDepth sees fake assets, QNN entry points and
+// Host test. The real QnnDepth sees fake assets, QNN entry points and
 // FastRPC functions. The mock checks input bytes and returns a cached depth map.
 #include <cassert>
 #include <cstdarg>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -11,6 +12,9 @@
 #include <string>
 #include <vector>
 
+#ifdef __APPLE__
+using off64_t=int64_t;
+#endif
 struct AAssetManager {};
 using AAsset = AAssetManager;
 enum { AASSET_MODE_BUFFER, ANDROID_LOG_INFO, ANDROID_LOG_WARN, ANDROID_LOG_ERROR };
@@ -346,6 +350,18 @@ static void testR1(){
         failStateAlloc=false;
         const std::string path;
         const int before=executions;
+        {
+            std::atomic<int> selected{518};
+            pilivr::DepthBackend fromLibrary(&assets,path,0,&selected);
+            fromLibrary.power(false);
+            assert(!live && executions==before);
+            fromLibrary.power(true);
+            assert(live==4 && executions==before);
+            fromLibrary.power(false);
+            fromLibrary.power(true);
+            assert(live==4 && executions==before);
+        }
+        assert(!live);
         {
             pilivr::DepthBackend lazy(&assets,path);
             assert(!live && executions==before);

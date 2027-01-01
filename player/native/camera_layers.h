@@ -192,6 +192,7 @@ public:
     ~CameraLayers(){release();}
     CameraLayers(const CameraLayers&)=delete;
     CameraLayers& operator=(const CameraLayers&)=delete;
+    void prewarm(int){init();}
     void reset(){lastPts=-1;source=map=0;version=0;}
     void release(){
         clearImages();
