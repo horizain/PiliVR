@@ -126,6 +126,60 @@ final class PlaybackTiming {
         }
     }
 
+    // VLC can report Playing even though the DASH input has stopped sending
+    // data. Watch the decoder, the media clock and buffering together. Keep
+    // the retry budget across player replacement, including a CDN fallback.
+    static final class DashStall {
+        static final int WAIT = 0, RETRY = 1, FAILED = 2, COMPLETE = 3;
+        private long since = -1, frames, position;
+        private int highWater;
+        private boolean playing, retried, failed;
+
+        void reset(boolean newSelection) {
+            since = -1;
+            if (newSelection) retried = failed = false;
+        }
+
+        int observe(long now, boolean requested, boolean started, long latched, long ms, int buffer) {
+            if (failed) return WAIT;
+            if (!requested) {
+                since = -1;
+                return WAIT;
+            }
+            if (since < 0 || frames != latched || ms > position + 100 || (started && !playing)) {
+                frames = latched;
+                position = ms;
+                highWater = buffer;
+                playing = started;
+                since = now;
+            } else if (buffer > highWater) {
+                highWater = buffer;
+                since = now;
+            }
+            if (now - since < (retried || !started ? 12000 : 6000)) return WAIT;
+            return retry();
+        }
+
+        // A truncated DASH range can produce EndReached instead of an
+        // error. Compare against the length of this stream, never against
+        // the duration of a whole multi-part entry in the catalogue.
+        int end(long ms, long length, boolean rendered) {
+            if (failed) return WAIT;
+            if (length > 0 ? ms >= length - 2500 : rendered) return COMPLETE;
+            return retry();
+        }
+
+        private int retry() {
+            if (retried) {
+                failed = true;
+                return FAILED;
+            }
+            retried = true;
+            since = -1;
+            return RETRY;
+        }
+    }
+
     // A healthy VLC clock can hide a dead SurfaceTexture listener. Only
     // inspect VLC stats after a gap, then require continued video output.
     static final class VideoOutput {

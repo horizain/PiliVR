@@ -57,6 +57,7 @@ final class Playback implements Av1Video.Listener {
     long startAt=0,lastGoodTimeMs=0L;
     private long priorDashDurationMs;
     private final PlaybackTiming.DashSeek dashSeek=new PlaybackTiming.DashSeek();
+    private final PlaybackTiming.DashStall dashStall=new PlaybackTiming.DashStall();
     private final PlaybackTiming.VideoOutput videoOutput=new PlaybackTiming.VideoOutput();
     private final PlaybackTiming.LocalStartup startup=new PlaybackTiming.LocalStartup();
     private final long[] counts=new long[7], baseline=new long[7];
@@ -288,7 +289,11 @@ final class Playback implements Av1Video.Listener {
                 switch(event.type){
                     case MediaPlayer.Event.TimeChanged:
                         if(av1Ready)av1.audioTime(event.getTimeChanged());
-                        if(!isLive&&network!=null)app.onVideoPosition(reportedPosition(event.getTimeChanged()));
+                        if(!isLive&&network!=null){
+                            long ms=reportedPosition(event.getTimeChanged());
+                            if(ms>0)lastGoodTimeMs=ms;
+                            app.onVideoPosition(ms);
+                        }
                         break;
                     case MediaPlayer.Event.Buffering:
                         if(network!=null){
@@ -306,9 +311,11 @@ final class Playback implements Av1Video.Listener {
                         Log.i(MainActivity.TAG,"PAUSED stream="+stream+" ms="+p.getTime());
                         app.repaint();break;
                     case MediaPlayer.Event.EndReached:
-                        finishPlayback();
+                        if(dashVod())dashEnd(p);
+                        else finishPlayback();
                         break;
                     case MediaPlayer.Event.EncounteredError:
+                        if(retryPending||ended)break;
                         if(network==null){
                             recoverLocal(true);
                             break;
@@ -346,6 +353,32 @@ final class Playback implements Av1Video.Listener {
             close();app.error("无法读取影片，按 B 重新选取");
         }
     }
+    private void dashEnd(MediaPlayer source){
+        if(retryPending||ended||app.dead||source!=player)return;
+        app.frameCounters(counts);
+        long at=time(),length=duration();
+        boolean rendered=counts[1]>initialFrames;
+        int action=dashStall.end(at,length,rendered);
+        if(action==PlaybackTiming.DashStall.WAIT)return;
+        // Both retry and auto-next may release the current player. Leave
+        // its VLC callback before either can replace the video surface.
+        retryPending=true;
+        app.ui.post(()->{
+            if(app.dead||source!=player)return;
+            retryPending=false;
+            if(action==PlaybackTiming.DashStall.COMPLETE){
+                finishPlayback();
+                return;
+            }
+            boolean retry=action==PlaybackTiming.DashStall.RETRY;
+            Log.i(MainActivity.TAG,"DASH early end stream="+stream+" ms="+at+
+                    " length="+length+" rendered="+rendered+" retry="+retry);
+            if(retry){
+                Tracks backup=network.fallback();
+                reopenDash(backup!=null?backup:network,at);
+            }else app.error("视频加载中断，按 B 返回后重试");
+        });
+    }
     private void recoverLocal(boolean decoderError){
         if(network!=null||retryPending||ended||!hasMedia()||app.dead)return;
         app.frameCounters(counts);
@@ -382,6 +415,21 @@ final class Playback implements Av1Video.Listener {
         if(network==null&&startup.timedOut(now,counts[1],running,started)){
             recoverLocal(false);
             return;
+        }
+        if(dashVod()&&player!=null){
+            int action=dashStall.observe(now,running&&wantPlay&&!dashSeek.pending(),started,
+                    counts[1],player.getTime(),buffering);
+            if(action==PlaybackTiming.DashStall.RETRY){
+                long at=time();
+                Tracks other=network.fallback();
+                Log.i(MainActivity.TAG,"DASH no progress stream="+stream+" ms="+at+" alternate="+(other!=null));
+                reopenDash(other!=null?other:network,at);
+                return;
+            }
+            if(action==PlaybackTiming.DashStall.FAILED){
+                app.error("视频加载超时，按 B 返回后重试");
+                return;
+            }
         }
         if(dashVod()&&videoOutput.needsSample(now,counts[1],running&&started&&wantPlay&&buffering==100)){
             IMedia.Stats s=mediaStats();
@@ -454,6 +502,7 @@ final class Playback implements Av1Video.Listener {
                 app.stereoMode(resolvedStereoMode());
             }
             if(th!=1088||detected)size(tw,th,tsn,tsd);
+            if(dashVod()&&player.getLength()>0)priorDashDurationMs=player.getLength();
             Log.i(MainActivity.TAG,"TRACK stream="+stream+" video="+t.codec+" size="+t.width+"x"+t.height+
                 " orient="+t.orientation+" disp="+tw+"x"+th+
                 " fps="+t.frameRateNum+"/"+t.frameRateDen+" length="+player.getLength()+
@@ -569,6 +618,7 @@ final class Playback implements Av1Video.Listener {
         long ms=Math.max(0,target);
         if(duration()>0)ms=Math.min(ms,Math.max(0,duration()-500));
         if(dashVod()){
+            dashStall.reset(true);
             lastGoodTimeMs=ms;
             // Zero is a real bookmark here, unlike a transient startup tick.
             if(ms==0&&!muted)app.browser.record(item,0,duration(),false);
@@ -701,6 +751,7 @@ final class Playback implements Av1Video.Listener {
         appliedSpuDelayUs=Long.MIN_VALUE;
         if(!retryPending)save();
         dashSeek.clear();
+        dashStall.reset(!keepPicture);
         videoOutput.reset(!keepPicture);
         audioFallback=null;
         if(!keepPicture)presentation=0;

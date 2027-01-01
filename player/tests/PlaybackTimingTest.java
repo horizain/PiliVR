@@ -6,6 +6,7 @@ final class PlaybackTimingTest {
     }
 
     public static void main(String[] args) {
+        dashStall();
         check(PlaybackTiming.stickSeekTarget(250, 10000, 400) == 250, "short film must not rewind on forward");
         check(PlaybackTiming.stickSeekTarget(400, -5000, 400) == 0, "rewind from short film end");
         check(PlaybackTiming.stickSeekTarget(9990, 10000, 10000) == 9990, "inside end guard");
@@ -150,6 +151,51 @@ final class PlaybackTimingTest {
         check(!startup.timedOut(0, 130, true, true), "new stream");
         check(!startup.timedOut(300, 132, true, true), "video arrived");
         check(!startup.timedOut(30000, 132, true, true), "no startup retry mid-playback");
-        System.out.println("PASS overlay geometry, VOD clock, local startup and retry guards");
+        System.out.println("PASS overlay geometry, VOD clock, DASH stall recovery, local startup and retry guards");
+    }
+
+    private static void dashStall() {
+        PlaybackTiming.DashStall s = new PlaybackTiming.DashStall();
+        int wait = PlaybackTiming.DashStall.WAIT, retry = PlaybackTiming.DashStall.RETRY;
+        check(s.observe(0, true, false, 0, 0, 0) == wait, "opening DASH");
+        check(s.observe(11000, true, true, 0, 45000, 0) == wait, "new Playing window");
+        check(s.observe(16999, true, true, 0, 45000, 0) == wait, "slow startup");
+        check(s.observe(17000, true, true, 0, 45000, 0) == retry, "no frames at bookmark");
+        s.reset(false);
+        check(s.observe(18000, true, true, 0, 45000, 0) == wait, "alternate input");
+        check(s.observe(24000, true, true, 0, 45000, 0) == wait, "no retry loop");
+        check(s.observe(30000, true, true, 0, 45000, 0) == PlaybackTiming.DashStall.FAILED, "bounded wait");
+        check(s.observe(99000, true, true, 0, 45000, 0) == wait, "report once");
+        s.reset(true);
+        check(s.observe(0, true, true, 93, 3184, 0) == wait, "rebuffer");
+        check(s.observe(5500, true, true, 93, 3184, 30) == wait, "buffer progress");
+        check(s.observe(10000, true, true, 93, 3184, 0) == wait, "buffer went backwards");
+        check(s.observe(11500, true, true, 93, 3184, 30) == retry, "stuck below previous buffer peak");
+        s.reset(true);
+        check(s.observe(0, true, true, 1, 0, 100) == wait, "begin");
+        check(s.observe(4000, false, true, 1, 0, 100) == wait, "pause");
+        check(s.observe(60000, true, true, 1, 0, 100) == wait, "back in focus");
+        check(s.observe(65000, true, true, 1, 5000, 100) == wait, "clock moving");
+        check(s.observe(70000, true, true, 2, 5000, 100) == wait, "new frame");
+        check(s.observe(75000, true, true, 2, 5000, 100) == wait, "brief pause in data");
+        s.reset(true);
+        check(s.observe(0, true, false, 93, 0, 0) == wait, "no Playing event");
+        check(s.observe(12000, true, false, 93, 0, 0) == retry, "opening timeout");
+        s.reset(false);
+        check(s.end(45000, 85034, false) == PlaybackTiming.DashStall.FAILED,
+                "a timeout and early EOF share a single retry");
+        check(s.end(45000, 0, false) == wait, "late EOF after reporting failure");
+        s.reset(true);
+        check(s.end(45000, 85034, false) == retry, "truncated range at the initial bookmark");
+        s.reset(false);
+        check(s.end(84300, 85034, true) == PlaybackTiming.DashStall.COMPLETE,
+                "natural end on the alternate input");
+        s.reset(true);
+        check(s.end(3100, 85034, true) == retry, "partial stream must not advance the playlist");
+        s.reset(true);
+        check(s.end(4000, 0, true) == PlaybackTiming.DashStall.COMPLETE, "stream with unknown length");
+        check(s.end(4000, 0, false) == retry, "empty response with no duration");
+        s.reset(true);
+        check(s.end(0, 600, true) == PlaybackTiming.DashStall.COMPLETE, "very short clip");
     }
 }
