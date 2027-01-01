@@ -6,10 +6,13 @@ namespace cameraTest {
 using pilivr::CameraLayers;
 inline std::vector<uint8_t> draw(CameraLayers& renderer,GLuint rgb,int width,int height,
                                  float shift,float conv,float headY=0.f,
-                                 std::array<float,4> crop={0,0,1,1},int edgeMode=0){
+                                 std::array<float,4> crop={0,0,1,1},int edgeMode=0,
+                                 std::array<float,4> caption={}){
     Target target(width*2,height);
     glDisable(GL_BLEND);
-    renderer.draw(rgb,width,height,width,height,crop,shift,conv,0.f,headY,edgeMode);
+    const bool protectedText=renderer.draw(rgb,width,height,width,height,crop,shift,conv,
+                                          0.f,headY,edgeMode,.16f,caption);
+    require(protectedText==(caption[2]>caption[0]),"wrong caption compositor selected");
     std::vector<uint8_t> rows(width*height*8);
     glReadPixels(0,0,width*2,height,GL_RGBA,GL_UNSIGNED_BYTE,rows.data());
     checkGl("camera eye readback");
@@ -943,6 +946,358 @@ inline void thinProjection(){
     std::puts("PASS camera thin foreground, both eyes, mirrored RGB and two strengths");
 }
 
+// A linear red ramp is a ruler. A fold in the inverse produces a
+// backwards step in the rendered eye. Green is a frame tag: sampling
+// colour from history would leave the old tag in the new picture.
+inline void singleRayProjection(){
+    constexpr int W=864,H=480,w=518,h=294;
+    auto first=layeredDepth(w,h,[](int x,int y){
+        return x<w/2+(y%37-18)*2?.51f:.96f;
+    });
+    auto second=layeredDepth(w,h,[](int x,int y){
+        return ((x/23+y/33)%2)?.54f:.98f;
+    });
+    auto ramp=[](int tag){
+        std::vector<uint8_t> src(W*H*4,255);
+        for(int y=0;y<H;++y)for(int x=0;x<W;++x){
+            const int i=4*(y*W+x);
+            src[i]=uint8_t(255*x/(W-1));
+            src[i+1]=uint8_t(tag);
+        }
+        return createTexture2D(W,H,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,src.data());
+    };
+    const auto a=ramp(43),b=ramp(178);
+    CameraLayers layers;
+    layers.prewarm(w);
+    pilivr::CameraInput frame{a,first,W,H,w,h,0,1,true};
+    require(layers.prepare(frame),"single ray prepare");
+    auto check=[](const std::vector<uint8_t>& eye,int tag){
+        int worst=0;
+        for(int e:{0,1})for(int y=1;y<H-1;y+=2)for(int x=48;x<W-48;++x){
+            const auto i=4*(y*2*W+e*W+x);
+            worst=std::max(worst,int(eye[i])-int(eye[i+4]));
+            if(std::abs(int(eye[i+1])-tag)>1)throw std::runtime_error("stale surface colour");
+        }
+        require(worst<=1,"camera folded across foreground");
+    };
+    double previous=0.;
+    for(float shift:{.014f,.023f,.036f,.048f}){
+        auto pixels=draw(layers,a,W,H,shift,.14f);
+        check(pixels,43);
+        double span=0.;
+        for(int y=60;y<H-60;y+=4)for(int x=100;x<300;++x){
+            auto delta=[&](int u){
+                auto k=4*(y*2*W+u);
+                return int(pixels[k+4*W])-int(pixels[k]);
+            };
+            span+=delta(W-x)-delta(x);
+        }
+        span/=double((H-120)/4*200);
+        require(span>previous+1.,"single ray reversed or flattened strength ladder");
+        previous=span;
+    }
+    frame.rgb=b;frame.depth=second;frame.cut=false;frame.pts+=33333333;++frame.version;
+    require(layers.prepare(frame),"moving surface");
+    check(draw(layers,b,W,H,.048f,.16f,.008f),178);
+    // A hard edit, repeated timestamp, gap, overlay or high-rate bypass
+    // transition must not carry an old depth residual to a new shot.
+    frame.rgb=a;frame.depth=first;frame.cut=true;frame.pts+=33333333;++frame.version;
+    require(layers.prepare(frame),"first after cut");
+    const auto cold=draw(layers,a,W,H,.036f,.14f);
+    for(int mode=0;mode<4;++mode){
+        frame.cut=false;frame.depth=second;frame.pts+=33333333;++frame.version;
+        frame.overlay=mode==3?b:0;
+        require(layers.prepare(frame),"prior during reset test");
+        frame.depth=first;frame.cut=mode==0;frame.overlay=0;
+        frame.pts+=mode==1?0:mode==2?120000000:33333333;
+        ++frame.version;
+        require(layers.prepare(frame),"fresh surface");
+        require(draw(layers,a,W,H,.036f,.14f)==cold,"stale depth residual after discontinuity");
+    }
+    for(auto tex:{a,b,first,second})glDeleteTextures(1,&tex);
+    checkGl("single ray projection");
+    std::puts("PASS camera single ray order, strength, history, cut, duplicate, gap and overlay");
+}
+
+inline void rigidEdge(){
+    // A foreground band crosses a door frame. The dark mullion remains
+    // visible above and below the occluder. A second foreground stripe
+    // at the side makes a completely flat answer easy to distinguish.
+    constexpr int W=864,H=480,w=518,h=294;
+    CameraLayers renderer;
+    double worst=0.,minSpan=1e5;
+    for(int sign:{1,-1}){
+        const int line=sign==1?541:W-542,front=sign==1?110:W-111;
+        for(int mid:{234,203,167}){
+            auto physical=[&](int x,int y){
+                return std::abs(y-mid)<20 || std::abs(x-front)<62;
+            };
+            std::vector<uint8_t> pixels(W*H*4,255);
+            for(int y=0;y<H;++y)for(int x=0;x<W;++x){
+                bool mark=std::abs(x-front)<3 || (std::abs(x-line)<4 && !physical(x,y));
+                auto value=mark?24:physical(x,y)?226:122;
+                auto* p=pixels.data()+4*(y*W+x);
+                p[0]=p[1]=p[2]=uint8_t(value);
+            }
+            const auto rgb=createTexture2D(W,H,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,pixels.data());
+            const auto depth=layeredDepth(w,h,[&](int x,int y){
+                return physical((2*x+1)*W/(2*w),(2*y+1)*H/(2*h))?.94f:.55f;
+            });
+            const int n=235-mid;
+            pilivr::CameraInput frame{rgb,depth,W,H,w,h,n*1000000LL,uint64_t(n),mid==234};
+            require(renderer.prepare(frame),"mullion preparation");
+            auto locate=[&](const std::vector<uint8_t>& output,int e,int at,int y){
+                double sum=0.,mass=0.;
+                for(int x=at-29;x<=at+29;++x){
+                    int amount=std::max(0,92-int(wavePixel(output,W,e,x,y)[0]));
+                    mass+=amount;
+                    sum+=amount*(x-at);
+                }
+                require(mass>150.,"mullion or foreground marker missing");
+                return sum/mass;
+            };
+            double last=0.;
+            for(float shift:{.014f,.023f,.036f}){
+                auto eyes=draw(renderer,rgb,W,H,shift,.14f);
+                double span=0.;
+                for(int e:{0,1}){
+                    double lo=1e5,hi=-1e5;
+                    for(int y=50;y<H-50;y+=2)if(std::abs(y-mid)>21){
+                        double d=locate(eyes,e,line,y);
+                        lo=std::min(lo,d);hi=std::max(hi,d);
+                    }
+                    worst=std::max(worst,hi-lo);
+                    span+=(e?-1.:1.)*(locate(eyes,e,front,60)-locate(eyes,e,line,60));
+                }
+                minSpan=std::min(minSpan,span-last);
+                last=span;
+            }
+            glDeleteTextures(1,&rgb);glDeleteTextures(1,&depth);
+        }
+    }
+    checkGl("rigid edge");
+    require(worst<2.5,"door frame bent near moving band");
+    require(minSpan>3.,"foreground separation must increase at each strength");
+    std::printf("door span step=%.3f max drift=%.3f\n",minSpan,worst);
+}
+
+// A foreground object covers the lower part of a distant line. A dark
+// stripe on that object happens to line up with the remaining background.
+// The upper segment must stay straight while the occluder rises. Pinning
+// the whole column to one depth would make the two stripes coincide in 3D.
+inline void interruptedLine(){
+    constexpr int w=518,h=294;
+    for(bool tall:{false,true})for(bool mirror:{false,true}){
+        const int W=tall?480:856,H=tall?852:480;
+        auto reflect=[&](int x){return mirror?W-1-x:x;};
+        const int center=reflect(58*W/100),marker=reflect(W/5);
+        auto line=[&](int y){return center+(mirror?-1:1)*(tall?16:0)*y/H;};
+        CameraLayers renderer;
+        double bend=0.,jitter=0.,smallest=1.e4,step=1.e4;
+        double old[3]{};
+        for(int i=0;i<6;i++){
+            int edge=H*59/100-8*i;
+            auto front=[&](int x,int y){
+                return (y>edge && std::abs(x-center)<W/6) || std::abs(x-marker)<W/12;
+            };
+            std::vector<uint8_t> pixels(W*H*4,255);
+            for(int y=0;y<H;y++)for(int x=0;x<W;x++){
+                bool ink=std::abs(x-marker)<4 ||
+                    (std::abs(x-line(y))<4 && (y<edge || y>4*H/5));
+                auto* p=pixels.data()+4*(y*W+x);
+                p[0]=p[1]=p[2]=ink?(y>edge?48:18):front(x,y)?226:145;
+            }
+            const auto rgb=createTexture2D(W,H,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,pixels.data());
+            const auto depth=layeredDepth(w,h,[&](int x,int y){
+                return front((2*x+1)*W/(2*w),(2*y+1)*H/(2*h))?.94f:.55f;
+            });
+            pilivr::CameraInput f{rgb,depth,W,H,w,h,i*33333333LL,uint64_t(i+1),i==0};
+            require(renderer.prepare(f),"interrupted line prepare");
+            int level=0;
+            double previous=0.;
+            for(float shift:{.014f,.023f,.036f}){
+                auto pair=draw(renderer,rgb,W,H,shift,.14f);
+                auto offset=[&](int eye,int x,int y){
+                    double sum=0.,mass=0.;
+                    for(int u=x-23;u<=x+23;++u){
+                        int ink=std::max(0,121-int(wavePixel(pair,W,eye,u,y)[0]));
+                        mass+=ink;
+                        sum+=ink*(u-x);
+                    }
+                    require(mass>108.,"line disappeared");
+                    return sum/mass;
+                };
+                double wall=0.,stripe=0.,control=0.;
+                for(int e:{0,1}){
+                    double low=1.e4,high=-1.e4;
+                    for(int y=H/18;y<edge-H/18;y+=2){
+                        double x=offset(e,line(y),y);
+                        low=std::min(low,x);high=std::max(high,x);
+                    }
+                    bend=std::max(bend,high-low);
+                    double sign=e?-1.:1.;
+                    wall+=sign*offset(e,line(H/6),H/6);
+                    stripe+=sign*offset(e,line(H*5/6),H*5/6);
+                    control+=sign*offset(e,marker,H/6);
+                }
+                double separation=std::min(stripe,control)-wall;
+                smallest=std::min(smallest,separation/(W*double(shift)));
+                step=std::min(step,(separation-previous)*856./W);
+                previous=separation;
+                if(i)jitter=std::max(jitter,std::abs(wall-old[level]));
+                old[level++]=wall;
+            }
+            glDeleteTextures(1,&rgb);
+            glDeleteTextures(1,&depth);
+        }
+        checkGl("interrupted line");
+        std::printf("Interrupted %d mirror=%d bend=%.2f jitter=%.2f depth=%.2f step=%.2f\n",
+                    W,int(mirror),bend,jitter,smallest,step);
+        require(bend<1.6 && jitter<.65,"line bent or jumped near a foreground edge");
+        require(smallest>.4 && step>2.5,"aligned objects lost their depth or strength ladder");
+    }
+}
+
+inline void rateChange(){
+    constexpr int W=1152,H=648,w=518,h=294;
+    std::vector<uint8_t> pixels(W*H*4,255);
+    for(int y=0;y<H;y++)for(int x=0;x<W;x++){
+        int i=4*(y*W+x);
+        pixels[i]=uint8_t(x*255/(W-1));
+        pixels[i+1]=67;
+    }
+    auto rgb=createTexture2D(W,H,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,pixels.data());
+    auto depth=layeredDepth(w,h,[](int x,int y){return ((x/21+y/37)%2)?.50f:.94f;});
+    std::vector<uint8_t> mask(w*h,0);
+    for(int y=h-38;y<h-20;++y)for(int x=w/3;x<2*w/3;++x)mask[y*w+x]=255;
+    auto captionMask=createTexture2D(w,h,GL_R8,GL_RED,GL_UNSIGNED_BYTE,mask.data());
+    CameraLayers layers;
+    pilivr::CameraInput frame{rgb,depth,W,H,w,h,0,1,true};
+    auto render=[&](bool fast,bool caption){
+        frame.highRate=fast;
+        frame.overlay=caption?captionMask:0;
+        frame.captionOnly=caption;
+        require(layers.available(frame),"HD preallocation");
+        require(layers.continuousMaterial(frame)==fast,"high-rate material preflight");
+        require(layers.prepare(frame),"HD prepare during rate change");
+        auto eye=draw(layers,rgb,W,H,.041f,.15f);
+        GLint current=0;
+        glGetIntegerv(GL_CURRENT_PROGRAM,&current);
+        require(glGetUniformLocation(current,"surfaceMap")>=0,"lost continuous depth map");
+        require((glGetUniformLocation(current,"motionState")<0)==fast,
+                "wrong HD projection after frame rate change");
+        frame.cut=false;frame.pts+=fast?16666667:33333333;frame.version++;
+        return eye;
+    };
+    const auto first=render(false,false);
+    // The mask intentionally excludes the text from background
+    // observations. Compare each path against its own cold reference.
+    frame.cut=true;
+    const auto caption=render(false,true);
+    const auto fast=render(true,true);
+    require(fast!=first,"HD high rate did not switch to the continuous field");
+    require(render(false,true)==caption,"rate change leaked registration or stale depth");
+    require(render(true,false)==fast,"caption protection changed true surface");
+    require(render(false,false)==first,"return from high rate reused stale registration");
+    for(auto tex:{rgb,depth,captionMask})glDeleteTextures(1,&tex);
+    checkGl("HD rate change");
+    std::puts("PASS HD source rate changes, caption-only masks and cold re-entry");
+}
+
+inline void captionProjection(){
+    // A sharp pole crossing the protected caption must remain a single
+    // pole. A crossfade of shifted RGB with the original leaves two.
+    constexpr int W=864,H=486,w=518,h=294;
+    std::vector<uint8_t> src(W*H*4,255);
+    for(int y=0;y<H;++y)for(int x=0;x<W;++x){
+        auto* v=src.data()+4*(y*W+x);
+        v[0]=v[1]=v[2]=std::abs(x-W/2)<2?238:17;
+    }
+    const auto rgb=createTexture2D(W,H,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,src.data());
+    const auto depth=layeredDepth(w,h,[](int,int){return .96f;});
+    CameraLayers layers;
+    pilivr::CameraInput frame{rgb,depth,W,H,w,h,0,1,true};
+    frame.captionOnly=true;
+    require(layers.prepare(frame),"caption projection prepare");
+    for(float shift:{.014f,.023f,.036f}){
+        const auto eyes=draw(layers,rgb,W,H,shift,.13f,0.f,{0,0,1,1},0,{.28f,.72f,.74f,.82f});
+        for(int eye:{0,1}){
+            for(int y=H*6/10;y<H*9/10;++y){
+                int runs=0;bool bright=false;
+                for(int x=W/2-40;x<W/2+40;++x){
+                    const auto px=wavePixel(eyes,W,eye,x,y);
+                    const bool on=px[0]>55;
+                    if(on && !bright)++runs;
+                    bright=on;
+                    if(y>H*73/100 && y<H*81/100)
+                        require(std::abs(int(px[0])-int(src[4*(y*W+x)]))<=1,"caption moved");
+                }
+                require(runs==1,"duplicate or missing pole outside subtitle patch");
+            }
+            require(wavePixel(eyes,W,eye,W/2,H*6/10)[0]<55,"caption flattened distant scenery");
+        }
+    }
+    const auto plain=draw(layers,rgb,W,H,.036f,.13f);
+    require(wavePixel(plain,W,0,W/2,H*3/4)[0]<55,"caption protection outlived the text");
+    for(auto tex:{rgb,depth})glDeleteTextures(1,&tex);
+    checkGl("caption projection");
+    std::puts("PASS hard captions at zero disparity, single background edge and removal at all strengths");
+}
+
+inline void movingShot(){
+    constexpr int W=1088,H=612,w=518,h=294;
+    std::vector<uint8_t> pixels(W*H*4,255);
+    for(int i=0;i<W*H;++i){
+        pixels[4*i]=uint8_t((i%W)*255/(W-1));
+        pixels[4*i+1]=54;
+    }
+    const auto a=createTexture2D(W,H,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,pixels.data());
+    for(int i=0;i<W*H;++i)pixels[4*i+1]=180;
+    const auto b=createTexture2D(W,H,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,pixels.data());
+    const auto near=layeredDepth(w,h,[](int x,int){return x<w/2?.52f:.96f;});
+    const auto far=layeredDepth(w,h,[](int x,int){return x<w/2?.96f:.52f;});
+    CameraLayers layers;
+    pilivr::CameraInput frame{a,near,W,H,w,h,0,1,true};
+    auto next=[&](bool change){
+        frame.rgb=change?b:a;frame.depth=change?far:near;
+        require(layers.prepare(frame),"moving shot prepare");
+        frame.cut=false;frame.pts+=33333333;frame.version++;
+    };
+    next(false);
+    require(!layers.continuousMaterial(frame),"cold material missing edge evidence");
+    const auto cold=draw(layers,a,W,H,.036f,.15f);
+    for(int i=0;i<10;++i)next(i%2==0);
+    glFinish(); // the optional no-wait read must now see the completed vote
+    next(false);
+    require(layers.continuousMaterial(frame),"steady motion kept doing unused contour work");
+    auto altered=frame;
+    altered.pts+=100000000;
+    require(!layers.continuousMaterial(altered),"expired motion vote");
+    altered.pts=frame.pts-33333333;
+    require(!layers.continuousMaterial(altered),"redraw changed material model");
+    altered=frame;altered.cut=true;
+    require(!layers.continuousMaterial(altered),"cut reused the background decision");
+    altered=frame;altered.overlay=a;
+    require(!layers.continuousMaterial(altered),"HUD incorrectly lost contour work");
+    altered.captionOnly=true;
+    require(layers.continuousMaterial(altered),"protected text lost the active surface");
+    altered.interpolating=true;
+    require(!layers.continuousMaterial(altered),"interpolated frame omitted contour work");
+    const auto moving=draw(layers,a,W,H,.036f,.15f);
+    require(moving!=cold,"motion did not retire the second layer");
+    for(int i=0;i<8;++i)next(false);
+    require(draw(layers,a,W,H,.036f,.15f)==moving,"history changed a stationary shot");
+    frame.highRate=true;
+    next(false);
+    require(draw(layers,a,W,H,.036f,.15f)==moving,"retired layer still changed the eyes");
+    frame.highRate=false;frame.cut=true;
+    next(false);
+    require(draw(layers,a,W,H,.036f,.15f)==cold,"motion vote crossed the cut");
+    for(auto tex:{a,b,near,far})glDeleteTextures(1,&tex);
+    checkGl("moving shot release");
+    std::puts("PASS HD motion, stable projection and layer reset on a new shot");
+}
+
 inline void edgeDispatch(){
     constexpr int W=512,H=288;
     std::vector<uint8_t> pixels(W*H*4,140);
@@ -953,13 +1308,15 @@ inline void edgeDispatch(){
         auto depth=layeredDepth(w,h,[&](int x,int){return x<w/2?.25f:.75f;});
         pilivr::CameraInput frame{rgb,depth,W,H,w,h,0,1,true};
         auto render=[&](bool midpoint,bool expected){
+            require(layers.available(frame),"preallocate for material");
+            require(layers.continuousMaterial(frame)==expected,"compact material route");
             require(layers.prepare(frame,midpoint),"edge dispatch prepare");
             draw(layers,rgb,W,H,.035f,.04f);
             GLint program=0,bound=-1;
             glGetIntegerv(GL_CURRENT_PROGRAM,&program);
-            bool enabled=glGetUniformLocation(program,"structureMap")!=-1;
+            bool enabled=glGetUniformLocation(program,"surfaceMap")!=-1;
             require(enabled==expected,"edge assist enabled on the wrong path");
-            for(auto unit:{GL_TEXTURE6,GL_TEXTURE7,GL_TEXTURE8}){
+            for(auto unit:{GL_TEXTURE6,GL_TEXTURE7,GL_TEXTURE8,GL_TEXTURE9,GL_TEXTURE10}){
                 glActiveTexture(unit);glGetIntegerv(GL_TEXTURE_BINDING_2D,&bound);
                 require(!bound,"visibility texture leaked from eye pass");
             }
@@ -971,6 +1328,10 @@ inline void edgeDispatch(){
         render(false,false);render(true,false);
         frame.interpolating=false;
         frame.overlay=rgb;render(false,false);
+        frame.captionOnly=true;render(false,w==518);
+        frame.interpolating=true;render(false,false);
+        frame.interpolating=frame.captionOnly=false;
+        render(false,false);
         frame.overlay=0;render(false,w==518);
         layers.reset();render(false,w==518);
         frame.cut=true;render(false,w==518);
@@ -983,13 +1344,65 @@ inline void edgeDispatch(){
 }
 #endif
 
+inline void materialFailure(){
+    constexpr int w=96,h=54;
+    DisparityGpu gpu;
+    require(gpu.init() && gpu.pCameraHistory,"camera material program");
+    std::vector<uint8_t> pixels(4*w*h,128);
+    std::vector<float> z(w*h,.42f);
+    const GLuint guide=createTexture2D(w,h,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,pixels.data());
+    const GLuint map=cameraMap(w,h);
+    pilivr::TemporalFrameParams time;
+    time.enabled=true;
+    auto run=[&](bool continuous=false){
+        return gpu.run(z.data(),guide,map,w,h,.023f,16.f/9.f,&time,0,0,true,
+                       DisparityPreset::standard(),0,0,0,0,true,continuous);
+    };
+    require(run() && gpu.surfaceValid && gpu.tempHasHistory && gpu.bOutLast,"cold material");
+    time.reset=false;
+    // Inject a GL error without accessing an invalid image or buffer.
+    glEnable(GLenum(0xffff));
+    require(!run() && !gpu.surfaceValid && !gpu.tempHasHistory && !gpu.bOutLast,
+            "failed material dispatch published depth or kept history");
+    checkGl("camera material error consumed");
+    require(run() && gpu.surfaceValid && gpu.tempHasHistory && gpu.bOutLast,
+            "material did not recover on the next picture");
+#ifdef PILI_HYBRID_518
+    require(gpu.pContinuousHistory && run(true),"continuous camera material");
+    GLint program=0;
+    glGetIntegerv(GL_CURRENT_PROGRAM,&program);
+    require(GLuint(program)==gpu.pContinuousHistory,"continuous shader not selected");
+    glEnable(GLenum(0xffff));
+    require(!run(true) && !gpu.surfaceValid && !gpu.tempHasHistory && !gpu.bOutLast,
+            "failed continuous material published stale geometry");
+    const auto optional=gpu.pContinuousHistory;
+    gpu.pContinuousHistory=0;
+    require(run(true) && gpu.surfaceValid && gpu.tempHasHistory && gpu.bOutLast,
+            "material did not recover with the optional shader unavailable");
+    glGetIntegerv(GL_CURRENT_PROGRAM,&program);
+    require(GLuint(program)==gpu.pCameraHistory,"full camera fallback not selected");
+    gpu.pContinuousHistory=optional;
+    checkGl("continuous camera fallback");
+#endif
+    glDeleteTextures(1,&guide);
+    glDeleteTextures(1,&map);
+    std::puts("PASS camera material failure invalidation and recovery");
+}
+
 inline void unit(){
+    materialFailure();
 #ifdef PILI_HYBRID_518
     edgeEvidence();
     separatedObjects();
     structureEvidence();
     thinProjection();
     edgeDispatch();
+    singleRayProjection();
+    rigidEdge();
+    interruptedLine();
+    rateChange();
+    captionProjection();
+    movingShot();
 #endif
     smallSubject();
     midpointHistory();

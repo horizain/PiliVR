@@ -2635,6 +2635,11 @@ void main(){
         pilivr::CameraInput camera{target.rgbTex,zip.depth,rgbW,rgbH,zip.w,zip.h,
             renderPts,zip.depthVersion,boundary.cacheCut(cut),overlayMaskPtr?zip.overlayMaskTex:0};
         camera.interpolating=interpolation;
+        camera.highRate=fps>32.f;
+#ifdef PILI_HYBRID_518
+        camera.highRate=camera.highRate || observed.candidate;
+#endif
+        camera.captionOnly=captionBox && !hudEnabled;
         const auto& bounds=zip.lastActiveRect;
         if(bounds.valid())camera.active={float(bounds.x0)/zip.w,float(bounds.y0)/zip.h,
                                          float(bounds.x1)/zip.w,float(bounds.y1)/zip.h};
@@ -2647,7 +2652,8 @@ void main(){
         const bool gpuOk = disparityGpu.run(zip.smooth.data(),zip.small,zip.depth,zip.w,zip.h,effectiveShift,aspect,
                              runGpuTemp ? &zip.lastTempParams : nullptr,
                              curFlowOk ? motionMap[0] : 0, curFlowOk ? motionMap[1] : 0, true,preset,
-                             overlayMaskPtr ? zip.overlayMaskTex : 0, anchorFwd, anchorRev, direct?0:zip.pointBorderTex,direct);
+                             overlayMaskPtr ? zip.overlayMaskTex : 0, anchorFwd, anchorRev, direct?0:zip.pointBorderTex,direct,
+                             direct && cameraLayers.continuousMaterial(camera));
         zip.layered=gpuOk && effectiveShift>0.f;
         if(!gpuOk || !zip.layered){
             resetBgCache();
@@ -2897,9 +2903,14 @@ void main(){
         attach(fbo,frame.tex);
         glClearColor(0,0,0,edgeMode==1?0.f:1.f);
         glClear(GL_COLOR_BUFFER_BIT);
-        cameraLayers.draw(sharpened?sharpColor:input.rgb,W,H,w,h,crop,shift,conv,
-                          pose.clampedHpX(),pose.hpRawY,edgeMode,fadeStrength);
-        if(cap)captions.protect(input.rgb,cap,input.depthW,input.depthH,shift,W,H,w,h);
+        std::array<float,4> text{};
+        if(cap && input.captionOnly){
+            text={float(cap.left)/input.depthW,float(cap.top)/input.depthH,
+                  float(cap.right)/input.depthW,float(cap.bottom)/input.depthH};
+        }
+        const bool protectedText=cameraLayers.draw(sharpened?sharpColor:input.rgb,W,H,w,h,crop,shift,conv,
+                                                  pose.clampedHpX(),pose.hpRawY,edgeMode,fadeStrength,text);
+        if(cap && !protectedText)captions.protect(input.rgb,cap,input.depthW,input.depthH,shift,W,H,w,h);
         drawTextLayers(W,H,w,h,referenceShift);
     }
     void draw2d(Frame& frame,GLuint source,GLuint depthTex,int W,float aspect,int strength,

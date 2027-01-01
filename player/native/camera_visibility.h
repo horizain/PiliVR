@@ -268,6 +268,10 @@ inline constexpr char edgeResolve[]=R"glsl(
 layout(binding=6) uniform highp sampler2D observed;
 layout(binding=7) uniform highp sampler2D structureMap;
 layout(binding=8) uniform highp sampler2D ribbons;
+layout(binding=9) uniform highp sampler2D surfaceMap;
+layout(binding=10) uniform highp sampler2D motionState;
+layout(location=6) uniform int singleRay;
+layout(location=7) uniform vec4 captionRect;
 vec2 chroma(vec3 c){return c.rb-c.gg;}
 float chromaRange(vec2 u){return max(max(abs(u.x),abs(u.y)),abs(u.x-u.y));}
 float agree(vec3 c,vec2 key){
@@ -456,11 +460,12 @@ vec3 assistedFill(vec2 p,vec2 f,vec2 b,vec4 df,vec4 db,vec2 pair,float span,vec4
 }
 )glsl";
 
-inline std::string withEdgeAssist(std::string program){
+inline std::string withEdgeAssist(std::string program,bool surfaceOnly=false){
     constexpr char marker[]="// PILI EDGE ASSIST";
     const auto pos=program.find(marker);
     if(pos==std::string::npos)return {};
     program.replace(pos,sizeof(marker)-1,edgeResolve);
+    if(surfaceOnly)program.insert(pos,"#define PILI_SURFACE_ONLY 1\n");
     return program;
 }
 

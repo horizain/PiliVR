@@ -42,7 +42,7 @@ struct DisparityGpu {
     struct ProgLoc {
         GLint uW=-1, uH=-1, uGuide=-1, uExtra1=-1, uExtra2=-1, uExtra3=-1, uExtra4=-1;
     };
-    GLuint pTemporal=0,pSurfaceHistory=0,pCameraHistory=0;
+    GLuint pTemporal=0,pSurfaceHistory=0,pCameraHistory=0,pContinuousHistory=0;
     GLuint bSurfaceHistory[2]{};
     int surfaceSlot=0;
     bool surfaceValid=false;
@@ -1188,6 +1188,11 @@ void main(){
         pCameraHistory=compileCompute(pilivr::kSurfaceHistory,"cameraHistory",
                                      "#version 310 es\n#define CAMERA_MATERIAL_ONLY 1\n");
 
+#ifdef PILI_HYBRID_518
+        pContinuousHistory=compileCompute(pilivr::kSurfaceHistory,"continuousHistory",
+                "#version 310 es\n#define CAMERA_MATERIAL_ONLY 1\n#define CONTINUOUS_MATERIAL 1\n");
+#endif
+
         // 9c. Adaptive bilateral narrow-foreground protection (single-pass shared-tile 1D)
         pNarrowProtect=compileCompute(R"glsl(#version 310 es
 layout(local_size_x=64,local_size_y=1,local_size_z=1) in;
@@ -1721,7 +1726,7 @@ void main(){
              bool outRgba16f=false, DisparityPreset preset=DisparityPreset::standard(),
              GLuint overlayMaskTex=0,
              GLuint anchorFwd=0, GLuint anchorRev=0,
-             GLuint outPointBorderTex=0,bool cameraOnly=false){
+             GLuint outPointBorderTex=0,bool cameraOnly=false,bool continuous=false){
         if(!init()||!rawDepth||!outDepthTex||w<=0||h<=0||!std::isfinite(shift)||shift<=0.f) return false;
         if(outRgba16f&&!hasImgStore) return false;
         if(!std::isfinite(aspect)||aspect<=0.f) aspect=float(w)/float(std::max(1,h));
@@ -1815,47 +1820,53 @@ void main(){
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
         // 2. guidedInit + boxR2H (vec4) -> bVec4Tmp
-        bindProg(pGuidedInitH4,lGuidedInitH4);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bClean);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bVec4Tmp);
-        glDispatchCompute(gx,gy,1);
-        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+        // The continuous projection already estimates one surface per
+        // sample. It has no foreground cutout to sharpen or extend.
+        // Keep both temporal stages, despiking and the 15x15 relief.
+        const bool simple=continuous && cameraOnly && projected && pContinuousHistory &&
+            pCameraHistory && !outPointBorderTex;
+        const GLuint refined=projected && !simple ? bAB : bClean;
+        const GLuint scalarRem=bDRD;
+        if(!simple){
+            bindProg(pGuidedInitH4,lGuidedInitH4);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bClean);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bVec4Tmp);
+            glDispatchCompute(gx,gy,1);
+            glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
-        // 3. boxR2V (vec4) + guidedAB -> bAB
-        bindProg(pGuidedV4AB,lGuidedV4AB);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bVec4Tmp);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bAB);
-        glDispatchCompute(gx,gy,1);
-        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+            // 3. boxR2V (vec4) + guidedAB -> bAB
+            bindProg(pGuidedV4AB,lGuidedV4AB);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bVec4Tmp);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bAB);
+            glDispatchCompute(gx,gy,1);
+            glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
-        // 4. boxMeanR2 (vec2 a,b) fused -> bABTmp (mAB)
-        bindProg(pBoxR2AB,lBoxR2AB);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bAB);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bABTmp);
-        glDispatchCompute((GLuint(w)+15u)/16u,gy,1);
-        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+            // 4. boxMeanR2 (vec2 a,b) fused -> bABTmp (mAB)
+            bindProg(pBoxR2AB,lBoxR2AB);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bAB);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bABTmp);
+            glDispatchCompute((GLuint(w)+15u)/16u,gy,1);
+            glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
-        // 5. chromaDist + chromaBlend -> bDRD, bV (vBuf)
-        bindProg(pChromaDistBlend,lChromaDistBlend);
-        glUniform1f(lChromaDistBlend.uExtra4,preset.chromaTrustScale);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bABTmp);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bClean);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,2,bDRD);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,3,bV);
-        glDispatchCompute(gx,gy,1);
-        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+            // 5. chromaDist + chromaBlend -> bDRD, bV (vBuf)
+            bindProg(pChromaDistBlend,lChromaDistBlend);
+            glUniform1f(lChromaDistBlend.uExtra4,preset.chromaTrustScale);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bABTmp);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bClean);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER,2,bDRD);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER,3,bV);
+            glDispatchCompute(gx,gy,1);
+            glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
-        // 6. Reuse the spent vec2 coefficient buffers as scalar maps so
-        // projected frames retain despiked depth in bClean through pass 7b.
-        const GLuint refined = projected ? bAB : bClean;
-        // bDRD is free once the bilateral pass below completes.
-        const GLuint scalarRem = bDRD;
-        bindProg(pChromaBilat,lChromaBilat);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bV);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bDRD);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER,2,refined);
-        glDispatchCompute(gx,gy,1);
-        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+            // 6. Reuse the spent vec2 coefficient buffers as scalar maps so
+            // projected frames retain despiked depth in bClean through pass 7b.
+            bindProg(pChromaBilat,lChromaBilat);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bV);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bDRD);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER,2,refined);
+            glDispatchCompute(gx,gy,1);
+            glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+        }
 
         const float dx=std::min(Disparity::kLipDx,Disparity::kLipDxShift*shift)/(shift*w);
         const float dy=std::min(Disparity::kLipDy,Disparity::kLipDyShift*shift)/(shift*h*aspect);
@@ -1874,7 +1885,7 @@ void main(){
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
         // 7b. Produce camera depth before reconstruction overwrites bClean.
-        if(projected){
+        if(projected && !simple){
             bindProg(pCameraDepth,lCameraDepth);
             glUniform1f(lCameraDepth.uExtra1,halfLimit);
             glUniform1f(lCameraDepth.uExtra2,preset.depthScale);
@@ -1891,22 +1902,24 @@ void main(){
             glBindImageTexture(0,0,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA16F);
         }
 
-        // Both paths track exactly the same unbounded material from bBoxTmp.
+        // Keep the same temporal history in either case. The continuous
+        // field starts from the relief map instead of the lifted contour.
         // A camera-only frame does not need the six serial scanline passes
         // or the separate scalar width limiter. Preserve the full fallback.
         auto trackSurface=[&](bool direct){
             const bool track=temporal && temporal->enabled;
             const bool reuse=track && surfaceValid && !temporal->reset && !temporal->sceneCut;
             const bool flow=reuse && forward && reverse;
-            glUseProgram(direct?pCameraHistory:pSurfaceHistory);
+            glUseProgram(simple?pContinuousHistory:(direct?pCameraHistory:pSurfaceHistory));
             glUniform2i(0,w,h);
             glUniform1i(1,reuse);
             glUniform1i(2,flow);
             glActiveTexture(GL_TEXTURE1);glBindTexture(GL_TEXTURE_2D,flow?forward:guideTex);
             glActiveTexture(GL_TEXTURE2);glBindTexture(GL_TEXTURE_2D,flow?reverse:guideTex);
             glActiveTexture(GL_TEXTURE0);
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bBoxTmp);
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,bBoxTmp);
+            const GLuint material=simple?bABTmp:bBoxTmp;
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,material);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,material);
             glBindBufferBase(GL_SHADER_STORAGE_BUFFER,2,bSurfaceHistory[surfaceSlot]);
             surfaceSlot^=1;
             glBindBufferBase(GL_SHADER_STORAGE_BUFFER,3,bSurfaceHistory[surfaceSlot]);
@@ -1924,7 +1937,9 @@ void main(){
         };
         if(cameraOnly && projected && pCameraHistory){
             trackSurface(true);
-            return true;
+            // A failed camera dispatch must take the same fallback as
+            // the scalar path. Its texture may still contain the last shot.
+            return dispatchSucceeded();
         }
 
         int rads[4];
@@ -2147,7 +2162,7 @@ void main(){
     }
 
     ~DisparityGpu(){
-        GLuint progs[]={pAlignDepth,pTemporal,pSurfaceHistory,pCameraHistory,pDespike,pGuidedInitH4,pGuidedV4AB,pBoxR2AB,
+        GLuint progs[]={pAlignDepth,pTemporal,pSurfaceHistory,pCameraHistory,pContinuousHistory,pDespike,pGuidedInitH4,pGuidedV4AB,pBoxR2AB,
                         pChromaDistBlend,pChromaBilat,pBox7Relief,pCameraDepth,pSeed,pReconstruct,pShape,pLipH,pLipV,
                         pNarrowProtect,pLipProtH,pLipProtV,pLipProtVImg,
                         pDepthPropagate,pLipVImg};

@@ -174,8 +174,13 @@ def collect_variants():
             if "// PILI EDGE ASSIST" in src:
                 snippet = shader_literal("camera_visibility.h", "edgeResolve")
                 variants.append(("_hybrid_518", src.replace("// PILI EDGE ASSIST", snippet)))
+                variants.append(("_hybrid_surface", src.replace(
+                    "// PILI EDGE ASSIST", "#define PILI_SURFACE_ONLY 1\n" + snippet)))
             if "#ifdef CAMERA_MATERIAL_ONLY" in src:
-                variants.append(("_camera_material", define("CAMERA_MATERIAL_ONLY")))
+                material = define("CAMERA_MATERIAL_ONLY")
+                variants.append(("_camera_material", material))
+                if "#ifdef CONTINUOUS_MATERIAL" in src:
+                    variants.append(("_continuous_material", define("CONTINUOUS_MATERIAL", material)))
             if "#ifdef DA2_FLOW" in src:
                 variants.append(("_flow", define("DA2_FLOW")))
             if "PILI_GUIDED_EYES" in src:

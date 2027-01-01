@@ -44,12 +44,16 @@ def instrument(destination):
     replace(layers, "bool prepare(const CameraInput& frame,bool midpoint=false){",
             "bool prepare(const CameraInput& frame,CameraTiming& timer,bool midpoint=false){")
     after(layers, "        if(!available(frame) || (midpoint && !reserveMidpoint())){reset();return false;}", "        timer.point(1);")
+    # The continuous projection returns before the matte, registration and
+    # fill passes. End the layer interval here. Leave the two skipped scopes
+    # unreported rather than counting them as zero-duration GPU work.
+    before(layers, "                finish(frame,false);", "                timer.point(2);")
     after(layers, "        store(front,W,H);", "        timer.point(2);")
     after(layers, "        store(observations[slot],bg.w,bg.h);", "        timer.point(3);")
     after(layers, "        fill();", "        timer.point(4);")
     after(video, "           cameraLayers.matches(source,depthTex,captured->depthVersion)){", "            timer.point(5);")
-    before(video, "        cameraLayers.draw(sharpened?", "        timer.point(6);")
-    after(video, "                          pose.clampedHpX(),pose.hpRawY,edgeMode,fadeStrength);", "        timer.point(7);")
+    before(video, "        const bool protectedText=cameraLayers.draw(sharpened?", "        timer.point(6);")
+    after(video, "pose.clampedHpX(),pose.hpRawY,edgeMode,fadeStrength,text);", "        timer.point(7);")
     after(video, "                           nullptr,0,bgColor,bgGeom);", "                    timer.cancel();")
 
     # Sequence resets on seek. The capture time, generation and PTS must

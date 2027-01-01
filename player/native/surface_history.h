@@ -165,6 +165,14 @@ float connectedRidge(ivec2 p,int at,float z){
 }
 
 void main(){
+#ifdef CONTINUOUS_MATERIAL
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(p,dims)))return;
+    int i=p.y*dims.x+p.x;
+    vec3 c=texelFetch(rgb,p,0).rgb;
+    float z=raw[i];
+    float coverage=0.;
+#else
     int start=int(gl_WorkGroupID.x)*64;
     int lane=int(gl_LocalInvocationID.x);
     ivec2 p=ivec2(gl_GlobalInvocationID.xy);
@@ -190,6 +198,7 @@ void main(){
     float ridge=connectedRidge(p,at,z);
     float coverage=smoothstep(.025,.075,ridge-z);
     z=ridge;
+#endif
     float observation=raw[i];
     vec2 size=vec2(dims);
     vec2 uv=(vec2(p)+.5)/size;

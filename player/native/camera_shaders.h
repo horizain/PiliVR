@@ -812,20 +812,26 @@ vec3 resolvedBackground(vec2 p,vec2 f,vec2 b,vec3 visible,vec4 wall){
         supported=max(supported,min(flank(f,-dx,here),flank(f,dx,here)));
     return mix(saved,here,conflict*continuous*supported);
 }
-void main(){
-    vec2 p=rect.xy+uv*rect.zw;
-    vec2 fade=smoothstep(vec2(0.),edgeFade,min(uv,1.-uv));
-    float alpha=fade.x*fade.y;
-    // Bars are part of the decoded picture, including burned-in captions.
-    // Keep them at zero disparity and out of the background fill path.
-    if(any(lessThan(p,activeRect.xy)) || any(greaterThanEqual(p,activeRect.zw))){
-        color=vec4(textureLod(original,p,0.).rgb*alpha,alpha);
-        return;
+vec3 projectPicture(vec2 p,vec2 ray,out float z){
+#ifdef PILI_EDGE_ASSIST
+    // The map describes the source, not the monitor pixel. Refine both
+    // eyes on this same bounded surface. Sampling only at p makes a
+    // slanted feature drift in the same direction in both eyes.
+    float base=projectComfort(textureLod(surfaceMap,p,0.).r);
+    base=projectComfort(textureLod(surfaceMap,bound(p+ray*base),0.).r);
+    base=projectComfort(textureLod(surfaceMap,bound(p+ray*base),0.).r);
+#ifdef PILI_SURFACE_ONLY
+    const float layers=0.;
+#else
+    float layers=singleRay!=0?0.:texelFetch(motionState,ivec2(0),0).r;
+#endif
+    if(layers<.001){
+        z=base;
+        return textureLod(movie,bound(p+ray*z),0.).rgb;
     }
-    float offset=uProjection.x;
-    vec2 ray=vec2(offset+parallax.x,-parallax.y)*rect.zw;
+#endif
     vec4 g=textureLod(field,p,0.);
-    float z=projectComfort(g.b);
+    z=projectComfort(g.b);
     // The map checks the source. Check the other end of the inverse
     // too: an opaque hit across a contour is not an interior reprojection.
     float inside=smoothstep(.60,.90,(g.b-g.r)/max(.001,g.g-g.r));
@@ -834,6 +840,13 @@ void main(){
         vec2 q=bound(p+ray*z);
         z=projectComfort(textureLod(field,q,0.).b+inside*textureLod(interiorMap,q,0.).g);
         rgb=textureLod(movie,bound(p+ray*z),0.).rgb;
+#ifdef PILI_EDGE_ASSIST
+        projectEdges(p,ray,g.r,rgb,z);
+        if(layers<.999){
+            z=mix(base,z,layers);
+            rgb=mix(textureLod(movie,bound(p+ray*z),0.).rgb,rgb,smoothstep(.76,1.,layers));
+        }
+#endif
     }else{
         // Each layer refines its own inverse at its own source position.
         // Both eyes use the same camera-space surface evidence.
@@ -848,6 +861,12 @@ void main(){
         vec2 trust=1.-smoothstep(vec2(.14*span),vec2(.42*span),error);
         vec2 pair=mix(g.rg,vec2(nb.r,nf.g),trust);
         float nearD=projectComfort(pair.g),farD=projectComfort(pair.r);
+#ifdef PILI_EDGE_ASSIST
+        // Bring sampling positions together before withdrawing the far
+        // layer. Fading two fully separated pictures leaves a double edge.
+        nearD=mix(base,nearD,layers);
+        farD=mix(base,farD,layers);
+#endif
         f=bound(p+ray*nearD);
         b=bound(p+ray*farD);
         vec4 fore=textureLod(front,f,0.);
@@ -859,8 +878,11 @@ void main(){
         }
         if(fore.a>.999){
             float dz=inside*textureLod(interiorMap,f,0.).r;
-            vec2 sampleAt=bound(p+ray*projectComfort(pair.g+trust.y*dz));
-            rgb=textureLod(movie,sampleAt,0.).rgb;
+            float detail=projectComfort(pair.g+trust.y*dz);
+#ifdef PILI_EDGE_ASSIST
+            detail=mix(base,detail,layers);
+#endif
+            rgb=textureLod(movie,bound(p+ray*detail),0.).rgb;
         }else{
             vec3 back=textureLod(movie,b,0.).rgb;
             vec4 db=textureLod(field,b,0.);
@@ -877,10 +899,52 @@ void main(){
             rgb=fore.rgb+(1.-fore.a)*back;
         }
         z=mix(farD,nearD,fore.a);
-    }
 #ifdef PILI_EDGE_ASSIST
-    projectEdges(p,ray,g.r,rgb,z);
+        if(layers<.999){
+            // Do not alpha blend two complete exposures while changing
+            // projection. Keep a single ray through a transitional matte.
+            rgb=mix(textureLod(movie,bound(p+ray*z),0.).rgb,rgb,smoothstep(.70,1.,layers));
+        }
+        if(layers>.8){
+            vec3 edge=rgb;
+            float edgeZ=z;
+            projectEdges(p,ray,g.r,edge,edgeZ);
+            float amount=smoothstep(.8,1.,layers);
+            rgb=mix(rgb,edge,amount);
+            z=mix(z,edgeZ,amount);
+        }
 #endif
+    }
+    return rgb;
+}
+void main(){
+    vec2 p=rect.xy+uv*rect.zw;
+    vec2 fade=smoothstep(vec2(0.),edgeFade,min(uv,1.-uv));
+    float alpha=fade.x*fade.y;
+    // Bars are part of the decoded picture, including burned-in captions.
+    // Keep them at zero disparity and out of the background fill path.
+    if(any(lessThan(p,activeRect.xy)) || any(greaterThanEqual(p,activeRect.zw))){
+        color=vec4(textureLod(original,p,0.).rgb*alpha,alpha);
+        return;
+    }
+    float offset=uProjection.x;
+    vec2 ray=vec2(offset+parallax.x,-parallax.y)*rect.zw;
+#ifdef PILI_EDGE_ASSIST
+    // Burned-in lettering is part of the source. Bring the two sampling
+    // positions together around it. Blending shifted and unshifted RGB
+    // here can make a second image of every edge behind the text.
+    if(captionRect.z>captionRect.x){
+        vec2 d=max(max(captionRect.xy-p,p-captionRect.zw),vec2(0.));
+        if(max(d.x,d.y)<=0.){
+            color=vec4(textureLod(original,p,0.).rgb*alpha,alpha);
+            return;
+        }
+        vec2 width=max(vec2(.025,.035),vec2(1.8*(abs(offset)+abs(parallax.x)),abs(offset)));
+        ray*=smoothstep(0.,1.,length(d/(width*rect.zw)));
+    }
+#endif
+    float z;
+    vec3 rgb=projectPicture(p,ray,z);
     float x=p.x+ray.x*z;
     float outside=abs(x-clamp(x,rect.x,rect.x+rect.z))/max(rect.z,1.e-4);
     float distanceToEdge=offset<0.?uv.x:1.-uv.x;
