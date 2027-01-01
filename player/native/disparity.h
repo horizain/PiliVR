@@ -44,6 +44,35 @@ inline float baseStereoShift(int strength,int baseline,int spaceDepth){
     return eyeShift(strength,baseline)*float(std::clamp(spaceDepth,75,135))*.01f;
 }
 
+// Only the eye projection changes when switching between active 3D levels.
+// Interpolate the nominal baseline before applying the screen and head limits.
+// One sample per video worker iteration feeds both eyes and any motion frame.
+class StereoLevelTransition {
+    static constexpr int64_t durationNs=240000000;
+    int64_t start=0;
+    float origin=0.f,target=0.f;
+    float at(int64_t now) const {
+        if(origin==target || now-start>=durationNs)return target;
+        const float t=std::clamp(float(now-start)/float(durationNs),0.f,1.f);
+        return origin+(target-origin)*(t*t*(3.f-2.f*t));
+    }
+public:
+    float gain(int level,int64_t now,bool continuous){
+        const float end=eyeShift(level,10000);
+        if(!continuous || !end || !target || now<start){
+            origin=target=end;
+            start=now;
+            return 1.f;
+        }
+        if(target!=end){
+            origin=at(now);
+            target=end;
+            start=now;
+        }
+        return at(now)/end;
+    }
+};
+
 // Cap tracked scene shift at 0.048 after scene/confidence scaling.
 // The eye shaders separately bound horizontal head displacement.
 inline float sceneShift(float base,float scale,bool tracked){
@@ -88,8 +117,9 @@ inline float projectionConvergence(float autoConv,int biasMilli,float shift,floa
 }
 
 inline StereoProjection stereoProjection(int strength,int baseline,int spaceDepth,float sceneScale,
-                                         float autoConv,int biasMilli,float width,float distance,bool tracked){
-    const float base=computeFovSafeShift(baseStereoShift(strength,baseline,spaceDepth),width,distance);
+                                         float autoConv,int biasMilli,float width,float distance,bool tracked,
+                                         float levelGain=1.f){
+    const float base=computeFovSafeShift(baseStereoShift(strength,baseline,spaceDepth)*levelGain,width,distance);
     const float shift=sceneShift(base,sceneScale,tracked);
     return {shift,projectionConvergence(autoConv,biasMilli,shift,width,distance),sceneShift(base,1.f,tracked)};
 }

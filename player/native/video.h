@@ -2750,15 +2750,17 @@ void main(){
         if (app.screen.width > 0) scrW = app.screen.width * 0.1f;
         if (app.screen.distance > 0) scrD = app.screen.distance * 0.1f;
     }
+    StereoLevelTransition levelTransition;
+    float levelGain=1.f;
     float fovBaseShift(int strength,int baseline,int spaceDepth){
         float w,d;
         readScreenMetrics(w,d);
-        return computeFovSafeShift(baseStereoShift(strength,baseline,spaceDepth),w,d);
+        return computeFovSafeShift(baseStereoShift(strength,baseline,spaceDepth)*levelGain,w,d);
     }
     StereoProjection projection(int strength,int baseline,int spaceDepth,float scale,float conv,bool tracked){
         float w,d;
         readScreenMetrics(w,d);
-        return stereoProjection(strength,baseline,spaceDepth,scale,conv,app.convBias.load(),w,d,tracked);
+        return stereoProjection(strength,baseline,spaceDepth,scale,conv,app.convBias.load(),w,d,tracked,levelGain);
     }
     // Donor tiles and LDI ranges must describe the pose used by both eye passes.
     struct PreparedProjection {
@@ -3542,10 +3544,20 @@ void main(){
             const bool isLiveNow=app.isLiveStream.load();
             const int presetNow=app.contentPreset.load();
             const bool parallaxNow=app.headParallax.load();
-            const bool reset=sourceChanged||lastInspect!=inspect||captionsNow!=lastCaptionMode||mode!=lastMode||strength!=lastStrength||
+            // A camera-space source does not depend on the requested eye separation.
+            // Cancelling its queued decoder frame here would restart recurrent depth
+            // and briefly display the same flat picture to both eyes on every click.
+            const bool projecting=Zip::isDa2 && cameraSource.rgb && app.playing.load() &&
+                !isLiveNow && !inspect && !videoSbs && canStageCaptions(captionsNow,mode,interpolation) &&
+                strength>0 && lastStrength>0;
+            const bool levelChanged=strength!=lastStrength;
+            const bool reset=sourceChanged||lastInspect!=inspect||captionsNow!=lastCaptionMode||mode!=lastMode||(levelChanged&&!projecting)||
                 baseline!=lastBaseline||spaceDepth!=lastSpaceDepth||convBias!=lastConvBias||W!=lastWidth||
                 interpolation!=lastInterpolation||stereoModeNow!=lastVideoSbs||
                 isLiveNow!=lastLiveStream||period!=ecoPeriod||presetNow!=lastPreset||parallaxNow!=lastParallax;
+            const auto nowNs=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+            levelGain=levelTransition.gain(strength,nowNs,!reset && app.playing.load());
+            if(levelChanged && !reset && !signalFresh)changed=false;
             if(interpolation!=lastInterpolation)
                 LOGI("INTERPOLATE active=%d requested=%d capability=%d",interpolation?1:0,app.interpolate?1:0,motionReady?1:0);
             if(reset){

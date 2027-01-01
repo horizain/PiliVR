@@ -5,6 +5,34 @@
 #include <iostream>
 #include <vector>
 
+static void testStrengthChanges(){
+    constexpr int64_t ms=1000000;
+    for(int a:{1,2,3})for(int b:{1,2,3}){
+        StereoLevelTransition ramp;
+        const float first=eyeShift(a,10000),last=eyeShift(b,10000);
+        assert(ramp.gain(a,0,false)==1.f);
+        float prev=first;
+        for(int i=0;i<=300;i+=10){
+            const float gain=ramp.gain(b,ms*(i+1),true);
+            const float cur=gain*last;
+            assert((cur-prev)*(last-first)>=-1.e-9f);
+            assert(std::abs(cur-prev)<.0015f);
+            if(!i)assert(std::abs(cur-first)<1.e-7f);
+            if(i>=240)assert(gain==1.f);
+            const auto p=stereoProjection(b,12500,135,1.12f,.27f,0,5.2f,3.1f,true,gain);
+            assert(p.shift<=.048f && -2.f*p.leftOffset(.5f)*5.2f<=.056001f);
+            prev=cur;
+        }
+        ramp.gain(a,320*ms,true);
+        const float midway=first*ramp.gain(a,440*ms,true);
+        assert(std::abs(midway-last*ramp.gain(b,440*ms,true))<1.e-7f);
+        assert(ramp.gain(a,443*ms,false)==1.f);
+        assert(ramp.gain(0,445*ms,true)==1.f);
+        assert(ramp.gain(b,450*ms,true)==1.f);
+    }
+    std::cout<<"PASS stereo level transitions, reversals and history resets\n";
+}
+
 static void testProjection(){
     int cases=0;
     for(int level:{0,1,2,3})for(int baseline:{8000,10000,12500})for(int pct:{75,100,115,135})
@@ -234,6 +262,7 @@ static void testBimodalNormalization(){
 }
 
 int main(){
+  testStrengthChanges();
   testBimodalNormalization();
   testProjection();
   testFramingAndSmallSubject();
