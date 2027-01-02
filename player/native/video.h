@@ -3483,7 +3483,7 @@ void main(){
         };
         double inferTotal=0,ncnnTotal=0,motionTotal=0,dispTotal=0,work=0,maxMs=0;
         int frames=0,captures=0,skips=0,pboMiss=0,pboWaits=0;
-        auto latch=[&](uint64_t signal,bool reset,bool interpolate){
+        auto latch=[&](uint64_t signal,bool reset,bool useSurfaceClock){
             const bool single=signal==got+1;
             const auto next=pilivr::nextSurfaceSignal(got,signal,app.orderedSurface.load());
             skips+=next>got?int(next-got-1):0;
@@ -3503,7 +3503,7 @@ void main(){
             }
             rawTimestamp=timestamp=now;
             const float fps=app.trackFps.load();
-            if(interpolate && !app.orderedSurface && !app.isLiveStream && app.normalRate &&
+            if(useSurfaceClock && !app.orderedSurface && !app.isLiveStream && app.normalRate &&
                app.playing && !app.preview && fps>=20.f && fps<=60.f){
                 const int64_t arrival=std::chrono::duration_cast<std::chrono::nanoseconds>(
                     Clock::now().time_since_epoch()).count();
@@ -3933,7 +3933,10 @@ void main(){
                         copySource(0);
                         captured={0,captured.pts};
                     }
-                    fresh=latch(signal,reset,interpolation);
+                    // Timed and immediate releases may use different clocks even
+                    // without interpolation. Only normal stereo needs the history.
+                    const bool stereoHistory=Zip::isDa2 && strength>0 && !videoSbs && inspect==0;
+                    fresh=latch(signal,reset,interpolation || stereoHistory);
                 }else if(changed&&latched&&!sourceChanged){
                     fresh=true;
                 }
