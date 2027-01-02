@@ -483,6 +483,12 @@ int main(){
     check(nextSurfaceSignal(consumed,8,true)==8,"ordered surface overrun");
     check(nextSurfaceSignal(5,8,false)==8,"latest-image surface must coalesce");
     check(nextSurfaceSignal(8,0,true)==0,"surface recreation");
+    CapturedPicture paused{1,33000000};
+    check(paused.reuse(false,false),"paused redraw lost the captured RGB");
+    check(!paused.reuse(false,true),"seek preview retained a different picture");
+    check(!paused.reuse(true,false),"resume retained frozen RGB");
+    paused={};
+    check(!paused.reuse(false,false),"source change kept a retired slot");
     check(sourcePassOffsetNs(33333333,false,false)==16666666,"30 fps pass timing");
     check(sourcePassOffsetNs(41666666,false,false)==20833333,"24 fps pass timing");
     check(!sourcePassOffsetNs(33333333,true,false)&&!sourcePassOffsetNs(33333333,false,true),

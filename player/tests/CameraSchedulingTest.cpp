@@ -229,6 +229,13 @@ void gapTiming(){
     check(unknownVodBudgetNs(51207000)==50000000 && unknownVodBudgetNs(54999999)==50000000 &&
           !unknownVodBudgetNs(55000000) && unknownVodBudgetNs(100000000,true)==period &&
           !unknownVodBudgetNs(16666667,true),"poster offset lost depth or extended the drain deadline");
+    DepthTimeline resume;
+    resume.lastPts=4746667001000LL;
+    const int64_t timed=263925473878000LL;
+    check(unknownVodBudgetNs(1775558000,true)==period &&
+          unknownVodBudgetNs(timed-resume.lastPts,resume.discontinuity(timed))==period &&
+          !unknownVodBudgetNs(60000000,resume.discontinuity(resume.lastPts+60000000)),
+          "unrated resume must bind across the media to display clock switch only");
     const auto slow=vodPeriodNs(20,true);
     check(slow==50000000 && vodPeriodNs(19.98f,true)>slow && !vodPeriodNs(20,false) &&
           !vodPeriodNs(15,true) && !vodPeriodNs(20,true,true) && vodPeriodNs(24,true,true)>0,

@@ -87,6 +87,17 @@ inline uint64_t nextSurfaceSignal(uint64_t consumed,uint64_t signaled,bool order
     return ordered&&signaled>consumed?consumed+1:signaled;
 }
 
+// The decoder may release several buffers after pause. They must still
+// be acquired, but only an accepted picture owns an RGB slot and PTS.
+// The slot stays intact until the next capture, resize or source change.
+struct CapturedPicture {
+    int index=-1;
+    int64_t pts=0;
+    bool reuse(bool playing,bool preview) const {
+        return index>=0 && !playing && !preview;
+    }
+};
+
 // On an unordered VOD surface, a timed decoder release can carry a
 // monotonic display timestamp while an immediate release carries media
 // PTS. They are two clocks for the same frames. Keep real deltas within

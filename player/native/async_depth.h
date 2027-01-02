@@ -357,15 +357,12 @@ inline int64_t vodPeriodNs(float fps,bool normal,bool interpolating=false){
     // exposure. Motion synthesis retains its independent 23 fps minimum.
     return normal && fps>=(interpolating?23.f:19.9f) && fps<=30.1f ? int64_t(1.e9/fps+.5) : 0;
 }
-// Some DASH videos report no encoded rate during startup. A first
-// frame (including the new timebase after a poster) has no interval
-// to measure. This budget only holds that picture for its OWN job.
+// Some videos never report an encoded rate. The first picture after
+// a drain or a clock change has no reliable interval. Hold that
+// picture for its own job within a fixed budget.
 // Do not infer adjacency or alternate jobs from the guessed interval.
-inline int64_t unknownVodBudgetNs(int64_t delta,bool afterPoster=false){
-    // The poster and the first exposure are not on a regular cadence.
-    // A positive gap can also cross the 55 ms drain boundary. Never let
-    // that delay enlarge the wait budget for subsequent exposures.
-    if(delta<=0 || (afterPoster && delta>=55000000))return 33333333;
+inline int64_t unknownVodBudgetNs(int64_t delta,bool restart=false){
+    if(delta<=0 || (restart && delta>=55000000))return 33333333;
     return delta>=29000000 && delta<55000000?std::min<int64_t>(delta,50000000):0;
 }
 // A 518 inference fits two exposures of 48/50/59.94/60 fps video.
@@ -506,6 +503,12 @@ struct DepthStream {
 
     template<class Factory>
     explicit DepthStream(Factory make):depthQueue(make){}
+    // An older completion may wake the consumer first. A failed result
+    // still completes its ticket and must not leave a pause waiting forever.
+    bool awaiting(int64_t pts) const {
+        return submitted && submitted.pts==pts && depthQueue.current(submitted.generation) &&
+               !submitted.identifies(anchor);
+    }
     void reset(){
         depthQueue.invalidate();
         anchor.ok=anchorFresh=false;

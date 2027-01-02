@@ -160,12 +160,20 @@ static void policy(){
     scene.reset(); assert(!cut());
     Stream stream([]{return SlowDepth{5};});
     assert(stream.sample(frame,64,64,1,Clock::now(),true,false,false)==0);
+    assert(stream.awaiting(1) && !stream.awaiting(2));
     const auto deadline=Clock::now()+2s;
     while(!stream.depthQueue.available()){assert(Clock::now()<deadline);std::this_thread::yield();}
+    // The mailbox is ready but the video thread has not taken the job yet.
+    assert(stream.awaiting(1));
     assert(stream.sample(frame,64,64,1,Clock::now(),true,false,false,true)==1);
+    assert(!stream.awaiting(1));
     assert(stream.stats.submitted==1); // no self-perpetuating preview redraw
+    stream.anchor.ok=false;
+    assert(!stream.awaiting(1)); // a failed inference is a completed ticket too
+    assert(stream.sample(frame,64,64,1,Clock::now(),true,false,false)==0);
+    assert(stream.awaiting(1)); // the same timestamp on a different capture
     stream.reset();
-    assert(!stream.anchor.ok && !stream.depthQueue.available());
+    assert(!stream.awaiting(1) && !stream.anchor.ok && !stream.depthQueue.available());
     std::puts("[PASS] cuts, PTS gaps, wrong tier, expiry, paused redraw and reset");
 }
 

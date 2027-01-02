@@ -2402,9 +2402,12 @@ void main(){
 #ifdef PILI_HYBRID_518
         if(!period && canHold && !paused && !interpolation && zip.w==518 && !pending.reproject &&
            app.normalRate && app.decoupledDepth && !app.depthLayout() && fps==0.f)
-            // The first short exposure still needs a complete depth job.
+            // A resume can return both a media timestamp and a timed
+            // release. Even with the first picture held, the clock switch
+            // is not a measured interval for the second one.
             period=observed.candidate && !observed.missing?33333333:
-                pilivr::unknownVodBudgetNs(delta,held.index<0 && depthStream.timeline.sequence<=1);
+                pilivr::unknownVodBudgetNs(delta,held.index<0 ||
+                    depthStream.timeline.discontinuity(pending.timestamp));
 #endif
         const auto timing=pilivr::motionTiming(fps,app.orderedSurface.load(),app.normalRate.load(),ecoPeriod!=0);
         const bool motionHold=canHold && interpolation && timing &&
@@ -2563,13 +2566,10 @@ void main(){
         motionMs=0;
         const bool noDepth=confidence<=0.f || !zip.history;
 #ifdef PILI_HYBRID_518
-        // Pause can catch a real picture between readback and staging.
-        // Keep the last stereo pair on screen until the paused redraw.
-        // A failed job, redraw, drain or missing ticket must still emit.
-        if(noDepth && !app.playing.load() && !pending.depthRedraw && !pending.drain &&
-           !interpolation && zip.w==518 && !app.isLiveStream && !app.depthLayout() &&
-           depthStream.submitted && depthStream.submitted.pts==renderPts &&
-           depthStream.depthQueue.current(depthStream.submitted.generation)){
+        // A pause can overtake the last inference, including on a drain.
+        // Leave the complete stereo pair visible until its replacement is ready.
+        if(noDepth && !app.playing.load() && zip.w==518 && !app.isLiveStream &&
+           !app.depthLayout() && depthStream.awaiting(renderPts)){
             target.emitReady=false;
             aiMs=millis(t);
             return true;
@@ -3428,6 +3428,7 @@ void main(){
         // interpolated can be one source interval behind it.
         int64_t timestamp=0,rawTimestamp=0,previousPts=0,sourcePeriod=0,lastOutputPts=-1;
         pilivr::SurfaceClock surfaceClock;
+        pilivr::CapturedPicture captured;
         int clockBridges=0;
         bool latched=false,havePrevious=false,lastInterpolation=false;
         bool havePriorFlow=false;
@@ -3523,7 +3524,9 @@ void main(){
             const auto rev=app.revision.load(), signal=app.signaled.load();
             // A paused/preview frame has no next decoder signal. Re-render
             // once on completion, without posting another job or counting FPS.
-            const bool depthRedraw=!pending.valid && signal==got && rev==serial &&
+            // A held capture consumes this very completion in the drain.
+            // Never schedule a second draw against the tail of the decoder.
+            const bool depthRedraw=!pending.valid && held.index<0 && signal==got && rev==serial &&
                 !app.playing.load() && depthStream.timeline.sequence && depthStream.depthQueue.available() && latched;
             // Drain a final frame on pause, end of stream or a decoder stall.
             if(!pending.valid && held.index>=0 && signal==got && rev==serial &&
@@ -3552,6 +3555,7 @@ void main(){
             const int64_t period=economy&&interpolation?pilivr::EcoCadence::interval(fps):0;
             bool videoSbs=stereoModeNow!=0;
             bool sourceChanged=stream!=lastStream||epoch!=lastEpoch;
+            if(sourceChanged){captured={};latched=false;}
             const int captionsNow=app.captionMode.load();
             const bool isLiveNow=app.isLiveStream.load();
             const int presetNow=app.contentPreset.load();
@@ -3559,7 +3563,11 @@ void main(){
             // A camera-space source does not depend on the requested eye separation.
             // Cancelling its queued decoder frame here would restart recurrent depth
             // and briefly display the same flat picture to both eyes on every click.
-            const bool projecting=Zip::isDa2 && cameraSource.rgb && app.playing.load() &&
+            const bool pausedCamera=captured.reuse(app.playing.load(),app.preview.load()) && !pending.valid &&
+                !depthRedraw && held.index<0 && prevScale>0 && cameraSource.pts==captured.pts &&
+                cameraSource.rgb==rgb[captured.index] &&
+                cameraLayers.matches(cameraSource.rgb,cameraSource.depth,cameraSource.version);
+            const bool projecting=Zip::isDa2 && cameraSource.rgb && (app.playing.load() || pausedCamera) &&
                 !isLiveNow && !inspect && !videoSbs && canStageCaptions(captionsNow,mode,interpolation) &&
                 strength>0 && lastStrength>0;
             const bool levelChanged=strength!=lastStrength;
@@ -3569,7 +3577,7 @@ void main(){
                 isLiveNow!=lastLiveStream||period!=ecoPeriod||presetNow!=lastPreset||parallaxNow!=lastParallax;
             const auto nowNs=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
             levelGain=levelTransition.gain(strength,nowNs,!reset && app.playing.load());
-            if(levelChanged && !reset && !signalFresh)changed=false;
+            if(levelChanged && !reset && !signalFresh && !pausedCamera)changed=false;
             if(interpolation!=lastInterpolation)
                 LOGI("INTERPOLATE active=%d requested=%d capability=%d",interpolation?1:0,app.interpolate?1:0,motionReady?1:0);
             if(reset){
@@ -3622,6 +3630,7 @@ void main(){
                 havePriorFlow=false;prevScale=0.f;lastOutputPts=-1;
             }
             if (ensureSourceTextures(app.sourceWidth.load(), app.sourceHeight.load(), W, stereoModeNow)) {
+                captured={};
                 invalidateDepth();
                 if(pending.valid){
                     rgbaReadback.cancel(pending.rgbaToken);
@@ -3900,12 +3909,28 @@ void main(){
             if(!latched)continue;
 
             const auto started=Clock::now();
-            const int cur=previousIndex<0?0:(previousIndex+1)&1;
-            if(videoSbs || strength>0 || inspect!=0)copySource(cur);
+            const bool reuse=captured.reuse(app.playing.load(),preview);
+            const int cur=reuse?captured.index:previousIndex<0?0:(previousIndex+1)&1;
+            if(reuse){
+                timestamp=captured.pts;
+                // Reproject the same camera and depth for a paused level
+                // change. Running inference again would lose temporal state.
+                if(pausedCamera && !reset && projecting){
+                    int slot=reserveFrame();if(slot<0)break;
+                    auto& frame=app.frames[slot];
+                    draw2d(frame,cameraSource.rgb,cameraSource.depth,W,app.aspect.load(),strength,
+                           baseline,0,spaceDepth,0,prevConv,prevScale,&getZip(mode),coverFit,edgeMode,fadeStrength);
+                    if(!publish(frame,slot,stream,mode,strength,timestamp,count,started,epoch))break;
+                    continue;
+                }
+            }else if(videoSbs || strength>0 || inspect!=0){
+                copySource(cur);
+                captured={cur,timestamp};
+            }else captured={};
             if(videoSbs || (strength==0 && inspect==0)){
                 int slot=reserveFrame();if(slot<0)break;
                 auto& frame=app.frames[slot];
-                if(videoSbs)draw2d(frame,rgb[cur],0,W,app.aspect.load(),0,baseline,inspect,spaceDepth,stereoModeNow,
+                if(videoSbs || reuse)draw2d(frame,rgb[cur],0,W,app.aspect.load(),0,baseline,inspect,spaceDepth,stereoModeNow,
                     0.06f,1.f,nullptr,coverFit,edgeMode,fadeStrength);
                 else drawFlat(frame,W,app.aspect.load(),coverFit,edgeMode,fadeStrength);
                 if(!publish(frame,slot,stream,mode,0,timestamp,count,started,epoch))break;
