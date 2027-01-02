@@ -29,15 +29,19 @@ void main(){
     vec2 p=clamp((vec2(i)+.5)*stepUV,lo,hi);
     vec2 dx=vec2(stepUV.x,0.);
     vec2 sum=vec2(0.);
+    // The near-biased mean helps at silhouettes. Also carry its lower
+    // bound, so a row of solid foreground can survive vertical smoothing.
+    float farthest=1.;
     for(int k=-8;k<=8;++k){
         float x=float(k)*.75;
         float z=textureLod(material,clamp(p+dx*x,lo,hi),0.).b;
         sum+=exp2(-.032*x*x+21.*(z-.75))*vec2(1.,z);
+        farthest=min(farthest,z);
     }
     float raw=textureLod(material,p,0.).b;
     float c=luma(p);
     float edge=max(abs(luma(max(lo,p-.77*dx))-c),abs(luma(min(hi,p+.77*dx))-c));
-    imageStore(result,i,vec4(sum.y/sum.x,raw,edge,0.));
+    imageStore(result,i,vec4(sum.y/sum.x,raw,edge,farthest));
 }
 )glsl";
 
@@ -56,7 +60,7 @@ layout(rgba16f,binding=0) writeonly uniform highp image2D result;
 void main(){
     ivec2 i=ivec2(gl_GlobalInvocationID.xy),size=imageSize(result);
     if(any(greaterThanEqual(i,size)))return;
-    vec3 here=texelFetch(profile,i,0).rgb;
+    vec4 here=texelFetch(profile,i,0);
     int nextY=min(i.y+1,size.y-1);
     float change=0.,spread=0.,peak=0.;
     vec2 contrast=vec2(0.);
@@ -78,11 +82,18 @@ void main(){
     // Use vertical support before propagating a near value. Otherwise
     // a raised hand can drag an entire stationary post towards the viewer.
     vec2 sum=vec2(0.);
+    // Use the same +/-6 cell footprint as the horizontal profile. The
+    // wider vertical filter below can include the wall on both sides of
+    // a raised arm. A single isolated near row must not set the bound.
+    float supported=0.;
     for(int k=-12;k<=12;++k){
         ivec2 j=ivec2(i.x,clamp(i.y+2*k,0,size.y-1));
-        sum+=exp2(-.016*float(k*k))*vec2(1.,texelFetch(profile,j,0).r);
+        vec4 neighbour=texelFetch(profile,j,0);
+        sum+=exp2(-.016*float(k*k))*vec2(1.,neighbour.r);
+        if(abs(k)<=3)supported+=neighbour.a/7.;
     }
-    imageStore(result,i,vec4(min(here.r,sum.y/sum.x),stepX,stepY,0.));
+    // Never push this bound into a row that also sees background.
+    imageStore(result,i,vec4(min(here.r,sum.y/sum.x),stepX,stepY,min(here.a,supported)));
 }
 )glsl";
 
@@ -103,7 +114,8 @@ layout(rgba16f,binding=0) writeonly uniform highp image2D result;
 void main(){
     ivec2 i=ivec2(gl_GlobalInvocationID.xy),size=imageSize(result);
     if(any(greaterThanEqual(i,size)))return;
-    vec3 here=texelFetch(field,i,0).rgb;
+    vec4 pixel=texelFetch(field,i,0);
+    vec3 here=pixel.rgb;
     if(horizontal==2){
         // A matched region can move as a unit while its neighbour is new.
         // Re-establish ordering after temporal transport. Both envelopes
@@ -143,7 +155,7 @@ void main(){
             prev=v;
         }
     }
-    imageStore(result,i,vec4(z,crossSlope.y/crossSlope.x,here.b,1.));
+    imageStore(result,i,vec4(z,crossSlope.y/crossSlope.x,here.b,pixel.a));
 }
 )glsl";
 
@@ -190,7 +202,9 @@ void main(){
         d+=exp2(-elapsed/.42)*sum.z/max(.05,sum.y)*keep;
         transient=exp2(-elapsed*30.)*sum.w/sum.x*(1.-keep);
     }
-    imageStore(result,i,vec4(clamp(d+transient,.5,1.),here.gba));
+    // The foreground bound belongs to this exposure. Apply it before
+    // the final horizontal slope limit and keep it out of history.
+    imageStore(result,i,vec4(clamp(d+transient,max(.5,here.a),1.),here.gba));
     imageStore(nextFrame,i,vec4(sampleRGB(i,stepUV),d));
 }
 )glsl";

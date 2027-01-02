@@ -1143,6 +1143,67 @@ inline void stationaryReveal(){
     require(drop<=1,"the newly visible boundary folded");
 }
 
+// A horizontally outstretched sleeve crosses a textured wall. Test the
+// sleeve itself, not just a tall reference post next to a horizontal band.
+// The wall and the middle of the sleeve carry independent dark markers.
+inline void shortForeground(){
+    constexpr int W=864,H=480,w=518,h=294;
+    CameraLayers camera;
+    double before[3][2]{},worst=0.,minimum=1.;
+    int64_t pts=0;
+    for(int i=0;i<5;++i){
+        int center=W/2+std::min(i-2,0)*W/9;
+        auto near=[&](int x,int y){return std::abs(y-H/2)<H/24 && std::abs(x-center)<W/6;};
+        std::vector<uint8_t> color(W*H*4,255);
+        for(int y=0;y<H;++y)for(int x=0;x<W;++x){
+            bool front=near(x,y);
+            bool marked=std::abs(x-(front?center:W/2))<=2;
+            auto *p=&color[4*(y*W+x)];
+            p[0]=p[1]=p[2]=marked?12:front?218:100+40*((x/11)%2);
+        }
+        const auto rgb=createTexture2D(W,H,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,color.data());
+        const auto depth=layeredDepth(w,h,[&](int x,int y){
+            return near((2*x+1)*W/(2*w),(2*y+1)*H/(2*h))?.94f:.54f;
+        });
+        pts+=i==4?90000000:41666667;
+        pilivr::CameraInput frame{rgb,depth,W,H,w,h,pts,uint64_t(i+1),i==0};
+        require(camera.prepare(frame),"short foreground prepare");
+        if(i>=2){
+            int level=0;
+            double previous=0.;
+            for(float shift:{.014f,.023f,.036f}){
+                auto pair=draw(camera,rgb,W,H,shift,.15f);
+                auto marker=[&](int e,int y){
+                    double pos=0.,mass=0.;
+                    for(int x=-18;x<=18;++x){
+                        double weight=std::max(0,75-int(wavePixel(pair,W,e,W/2+x,y)[0]));
+                        mass+=weight;
+                        pos+=weight*x;
+                    }
+                    require(mass>70.,"short foreground marker disappeared");
+                    return pos/mass;
+                };
+                double disparity=0.;
+                for(int e:{0,1}){
+                    double delta=marker(e,H/2)-marker(e,H/4);
+                    disparity+=(e?-1.:1.)*delta;
+                    if(i==4)worst=std::max(worst,std::abs(delta-before[level][e]));
+                    before[level][e]=delta;
+                }
+                minimum=std::min(minimum,disparity/(2.*W*shift*(.94-.54)));
+                require(disparity>previous+1.,"collapsed short foreground strength");
+                previous=disparity;
+                ++level;
+            }
+        }
+        glDeleteTextures(1,&rgb);glDeleteTextures(1,&depth);
+    }
+    checkGl("short foreground");
+    std::printf("short foreground: minimum=%.3f, gap=%.3f\n",minimum,worst);
+    require(minimum>.65,"short foreground lost its depth");
+    require(worst<=2.*W/1920.,"stationary foreground jumped on decoder gap");
+}
+
 inline void rigidEdge(){
     // A foreground band crosses a door frame. The dark mullion remains
     // visible above and below the occluder. A second foreground stripe
@@ -1653,6 +1714,7 @@ inline void unit(){
     interruptedBars();
     singleRayProjection();
     stationaryReveal();
+    shortForeground();
     rigidEdge();
     interruptedLine();
     wallAboveSubject();
