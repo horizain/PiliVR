@@ -149,7 +149,7 @@ class CameraLayers {
             glDeleteTextures(2,history);glDeleteTextures(2,state);glDeleteTextures(2,samples);
             surface=scratch=history[0]=history[1]=state[0]=state[1]=samples[0]=samples[1]=0;
         }
-        void prepare(const CameraInput& frame,float elapsed,bool single){
+        void prepare(const CameraInput& frame,float elapsed,bool single,float shotStep){
             const int nx=(frame.depthW/2+7)/8,ny=(frame.depthH/2+7)/8;
             auto output=[](GLuint tex){
                 glBindImageTexture(1,tex,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA16F);
@@ -159,10 +159,10 @@ class CameraLayers {
             if(!single){
                 glUseProgram(activity);
                 bind(2,state[0]);bind(3,samples[0]);
-                glUniform1f(0,elapsed);
+                glUniform1f(0,shotStep);
                 glUniform4fv(1,1,frame.active.data());
                 output(samples[1]);
-                nextProbe=elapsed<=0.f?.25f:nextProbe-elapsed;
+                nextProbe=shotStep<=0.f?.25f:nextProbe-shotStep;
                 const bool probe=nextProbe<=0.f && !fence;
                 glUniform1i(2,int(probe));
                 glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,choice);
@@ -546,7 +546,11 @@ public:
         // lighter continuous path even on HD and avoid mixing in a stale
         // background. The frame rate can arrive after the first picture.
         const bool single=!augmented || frame.highRate;
-        interval=camera::structureInterval(assist && single==forceSingle,elapsed);
+        // A skipped decoder frame can expire registration and temporal
+        // residuals without starting a new shot. Do not bring a retired
+        // colour layer back just because those correspondences expired.
+        const float shotStep=assist && single==forceSingle?elapsed:0.f;
+        interval=camera::structureInterval(true,shotStep);
         forceSingle=single;
         // A single-ray frame produced no registration or background.
         // Do not use its timestamp to validate a stale colour history.
@@ -557,12 +561,12 @@ public:
         assist=warp.surface && !midpoint && !frame.interpolating &&
             (!frame.overlay || frame.captionOnly);
         const bool wasSingle=singleRay;
-        singleRay=assist && (single || warp.skipLayers(interval));
+        singleRay=assist && (single || warp.skipLayers(shotStep));
         if(assist){
             // Reuse only geometry. The matte, background observations,
             // and projection must still see the latest source colours.
             repeated=warp.repeated(frame,guide,wasSingle==singleRay && interval>0.f);
-            if(!repeated)warp.prepare(frame,interval,singleRay);
+            if(!repeated)warp.prepare(frame,interval,singleRay,shotStep);
             if(singleRay){
                 registered=false;
                 drawFit=fit;

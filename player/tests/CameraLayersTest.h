@@ -1494,6 +1494,13 @@ inline void movingShot(){
     require(!layers.continuousMaterial(altered),"interpolated frame omitted contour work");
     const auto moving=draw(layers,a,W,H,.036f,.15f);
     require(moving!=cold,"motion did not retire the second layer");
+    // One missed frame at 24 Hz falls just below the registration limit.
+    // A slightly later callback expires registration, not the projection.
+    for(int64_t delta:{83333333LL,90000000LL}){
+        frame.pts+=delta-33333333;
+        next(false);
+        require(draw(layers,a,W,H,.036f,.15f)==moving,"missed frame changed projection");
+    }
     for(int i=0;i<8;++i)next(false);
     require(draw(layers,a,W,H,.036f,.15f)==moving,"history changed a stationary shot");
     frame.highRate=true;
