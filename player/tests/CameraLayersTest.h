@@ -1347,6 +1347,43 @@ inline void movingShot(){
     std::puts("PASS HD motion, stable projection and layer reset on a new shot");
 }
 
+// An animated overlay on one side and a depth correction on the other
+// are not evidence that the whole shot needs a new projection. The vote
+// must respond to the same amount of change when both move together.
+inline void localMotionVote(){
+    constexpr int W=1088,H=612,w=518,h=294;
+    std::vector<uint8_t> src(4*W*H,255);
+    auto colour=[&](int x0){
+        for(int y=0;y<H;++y)for(int x=0;x<W;++x)
+            src[4*(y*W+x)]=x>=x0 && x<x0+W/8?200:50;
+        return createTexture2D(W,H,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,src.data());
+    };
+    const auto idle=colour(W),left=colour(W/8),right=colour(3*W/4);
+    const auto flat=layeredDepth(w,h,[](int,int){return .58f;});
+    const auto patch=layeredDepth(w,h,[](int x,int){
+        return x>=3*w/4 && x<7*w/8?.92f:.58f;
+    });
+    CameraLayers layers;
+    pilivr::CameraInput f{idle,flat,W,H,w,h,0,1,true};
+    for(auto changed:{left,right}){
+        for(int i=0;i<=11;++i){
+            f.cut=i==0;
+            f.rgb=i%2?changed:idle;
+            f.depth=i%2?patch:flat;
+            require(layers.prepare(f),"motion evidence prepare");
+            // Resolve any outstanding GPU vote before the next real frame.
+            if(i==10)glFinish();
+            f.pts+=33333333;
+            ++f.version;
+        }
+        require(layers.continuousMaterial(f)==(changed==right),
+                "motion decision ignored the location of the colour and depth changes");
+    }
+    for(auto tex:{idle,left,right,flat,patch})glDeleteTextures(1,&tex);
+    checkGl("local motion vote");
+    std::puts("PASS independent and co-located colour and depth changes");
+}
+
 inline void edgeDispatch(){
     constexpr int W=512,H=288;
     std::vector<uint8_t> pixels(W*H*4,140);
@@ -1453,6 +1490,7 @@ inline void unit(){
     rateChange();
     captionProjection();
     movingShot();
+    localMotionVote();
 #endif
     smallSubject();
     midpointHistory();

@@ -370,7 +370,14 @@ void main(){
         float weight=1.,activity=0.;
         if(elapsed>0.){
             vec4 last=texelFetch(lastState,ivec2(0),0);
-            float motion=max(dev.z,.42*min(dev.x,dev.y))*clamp(.0333/elapsed,.35,2.);
+            // A local change in brightness is not enough to invalidate the
+            // whole background. Compare colour changes that also move in
+            // depth with the remaining colour changes. Keep broad camera
+            // motion responsive even when the overlap is sparse.
+            float joint=dev.z;
+            float colourOnly=max(0.,dev.x-joint);
+            float coupled=min(1.,joint/max(colourOnly,1./4096.));
+            float motion=joint*max(dev.x,coupled)*clamp(.0333/elapsed,.35,2.);
             activity=mix(min(.048,motion),last.z,exp2(-elapsed/.10));
             // After a release the colour history will stop advancing.
             // Only a fresh shot can safely start observing the wall again.
