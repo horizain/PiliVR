@@ -247,7 +247,7 @@ if __name__=="__main__":
     args.add_argument("--test",action="store_true",help="separate build for on-headset playback checks")
     variants=args.add_mutually_exclusive_group()
     variants.add_argument("--hybrid-518",action="store_true",
-                          help="1x visibility-assisted 518 trial under dev.pilivr.zipplayer.hybrid")
+                          help="continuous 518 stereo projection under dev.pilivr.zipplayer.hybrid")
     variants.add_argument("--e4-trial",choices=["raw","shared",*E4_TILE_HASHES],
                           help="Isolated 30 fps demo with pinned E4 448 and selected 518 context")
     variants.add_argument("--da2", choices=["e4","u8","mp","qat","a16","e5","e6","e7","e8"], help="Default a16 contexts: E4 448 and R6-A 518 (e7 uses E6 weights, e8 adds motion)")
