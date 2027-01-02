@@ -93,6 +93,10 @@ inline uint64_t nextSurfaceSignal(uint64_t consumed,uint64_t signaled,bool order
 struct CapturedPicture {
     int index=-1;
     int64_t pts=0;
+    bool onSurface=false;
+    bool snapshotBeforeLatch(bool playing,bool preview) const {
+        return onSurface && !playing && !preview;
+    }
     bool reuse(bool playing,bool preview) const {
         return index>=0 && !playing && !preview;
     }

@@ -489,6 +489,13 @@ int main(){
     check(!paused.reuse(true,false),"resume retained frozen RGB");
     paused={};
     check(!paused.reuse(false,false),"source change kept a retired slot");
+    paused={-1,33000000,true};
+    check(paused.snapshotBeforeLatch(false,false),"late decoder tail replaced a flat pause");
+    check(!paused.snapshotBeforeLatch(true,false)&&!paused.snapshotBeforeLatch(false,true),
+          "snapshotted flat video during playback or seek");
+    paused={0,paused.pts};
+    check(!paused.snapshotBeforeLatch(false,false)&&paused.reuse(false,false)&&paused.pts==33000000,
+          "the first stereo frame did not retain the paused 2D exposure");
     check(sourcePassOffsetNs(33333333,false,false)==16666666,"30 fps pass timing");
     check(sourcePassOffsetNs(41666666,false,false)==20833333,"24 fps pass timing");
     check(!sourcePassOffsetNs(33333333,true,false)&&!sourcePassOffsetNs(33333333,false,true),

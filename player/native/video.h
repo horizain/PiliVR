@@ -3898,6 +3898,14 @@ void main(){
             bool fresh=false;
             if(signalFresh||changed){
                 if(signalFresh){
+                    // Flat playback samples the decoder texture directly. If a
+                    // tail callback arrives after pause, save the visible RGB
+                    // once before replacing it. A paused switch to 3D must
+                    // use that picture, even when no depth was requested yet.
+                    if(latched && captured.snapshotBeforeLatch(app.playing.load(),app.preview.load())){
+                        copySource(0);
+                        captured={0,captured.pts};
+                    }
                     fresh=latch(signal,reset,interpolation);
                 }else if(changed&&latched&&!sourceChanged){
                     fresh=true;
@@ -3926,7 +3934,7 @@ void main(){
             }else if(videoSbs || strength>0 || inspect!=0){
                 copySource(cur);
                 captured={cur,timestamp};
-            }else captured={};
+            }else captured={-1,timestamp,true};
             if(videoSbs || (strength==0 && inspect==0)){
                 int slot=reserveFrame();if(slot<0)break;
                 auto& frame=app.frames[slot];
