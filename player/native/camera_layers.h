@@ -108,8 +108,9 @@ class CameraLayers {
                      const std::vector<uint8_t>& guide){
             // A synthetic picture can read the last observation, but must
             // not replace its timestamp, guide, display map or history.
-            const bool masked=frame.overlay && !frame.captionOnly;
-            if(!historyValid || masked || elapsed>.085f)elapsed=0.f;
+            // HUD and caption masks are local to the current material.
+            // Their presence must not discard history for the whole frame.
+            if(!historyValid || elapsed>.085f)elapsed=0.f;
             GLuint& target=midpoint?intermediate:surface;
             if(!midpoint && repeated(frame,guide,elapsed>0.f)){
                 current=surface;
@@ -149,7 +150,7 @@ class CameraLayers {
             output(0);
             if(!midpoint){
                 std::swap(history[0],history[1]);
-                historyValid=!masked;
+                historyValid=true;
             }
             // Keep the projection constraint out of history. It belongs to
             // the displayed surface only, like the one-picture transient.

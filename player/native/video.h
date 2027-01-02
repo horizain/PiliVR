@@ -2949,6 +2949,7 @@ void main(){
         // a seek must not feed a previous map to the scalar/occlusion path.
         if(!prepared && !inspection && !sbs && shift>0.f && captured &&
            cameraLayers.usesSurface(captured->w)){
+            ++depthStream.stats.flat;
             draw2d(frame,source,0,W,aspect,0,baseline,0,spaceDepth,0,convBase,0.f,
                    nullptr,coverFit,edgeMode,fadeStrength,capOverride);
             return;
@@ -3287,6 +3288,7 @@ void main(){
             sample.depth=cameraDepth;
             sample.pts=samplePts.value_or(cameraSource.pts);
             if(!cameraLayers.prepare(sample,true)){
+                ++depthStream.stats.flat;
                 draw2d(frame,cameraColor,0,W,aspect,0,baseline,0,spaceDepth,0,
                        convBase,0.f,nullptr,coverFit,edgeMode,fadeStrength);
                 return 0;
@@ -3581,7 +3583,8 @@ void main(){
                 cameraSource.rgb==rgb[captured.index] &&
                 cameraLayers.matches(cameraSource.rgb,cameraSource.depth,cameraSource.version);
             const bool projecting=Zip::isDa2 && cameraSource.rgb && (app.playing.load() || pausedCamera) &&
-                !isLiveNow && !inspect && !videoSbs && canStageCaptions(captionsNow,mode,interpolation) &&
+                (!isLiveNow || cameraLayers.usesSurface(mode)) && !inspect && !videoSbs &&
+                canStageCaptions(captionsNow,mode,interpolation) &&
                 strength>0 && lastStrength>0;
             const bool levelChanged=strength!=lastStrength;
             const bool reset=sourceChanged||lastInspect!=inspect||captionsNow!=lastCaptionMode||mode!=lastMode||(levelChanged&&!projecting)||

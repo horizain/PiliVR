@@ -1002,14 +1002,12 @@ inline void singleRayProjection(){
     frame.rgb=b;frame.depth=second;frame.cut=false;frame.pts+=33333333;++frame.version;
     require(layers.prepare(frame),"moving surface");
     check(draw(layers,b,W,H,.048f,.16f,.008f),178);
-    // An edit, repeated timestamp, gap or non-caption overlay must
-    // not carry a stale depth residual to a new shot.
+    // A cut, repeated timestamp or gap invalidates the depth residual.
     frame.rgb=a;frame.depth=first;frame.cut=true;frame.pts+=33333333;++frame.version;
     require(layers.prepare(frame),"first after cut");
     const auto cold=draw(layers,a,W,H,.036f,.14f);
-    for(int mode=0;mode<4;++mode){
+    for(int mode=0;mode<3;++mode){
         frame.cut=false;frame.depth=second;frame.pts+=33333333;++frame.version;
-        frame.overlay=mode==3?b:0;
         require(layers.prepare(frame),"prior during reset test");
         frame.depth=first;frame.cut=mode==0;frame.overlay=0;
         frame.pts+=mode==1?0:mode==2?120000000:33333333;
@@ -1017,6 +1015,23 @@ inline void singleRayProjection(){
         require(layers.prepare(frame),"fresh surface");
         require(draw(layers,a,W,H,.036f,.14f)==cold,"stale depth residual after discontinuity");
     }
+    // Keep the material and video identical. A local HUD must neither
+    // drop the incoming history nor invalidate it on the following frame.
+    auto sequence=[&](GLuint overlay){
+        std::array<std::vector<uint8_t>,2> result;
+        for(int i=0;i<3;++i){
+            frame.cut=i==0;frame.depth=i==1?second:first;
+            frame.overlay=i==1?overlay:0;frame.pts+=33333333;++frame.version;
+            require(layers.prepare(frame),"HUD history preparation");
+            if(i)result[i-1]=draw(layers,a,W,H,.036f,.14f);
+        }
+        return result;
+    };
+    const auto base=sequence(0),hud=sequence(b);
+    require(base[1]!=cold,"HUD history control had no temporal signal");
+    require(hud[0]==base[0],"HUD discarded incoming surface history");
+    require(hud[1]==base[1],"HUD discarded outgoing surface history");
+    std::puts("PASS 518 HUD preserves temporal history on entry and exit");
     // Simulate a 25 Hz exposure repeated by a 30 Hz encode. The estimator
     // can still return a different depth for the second copy. Only the
     // geometry is frozen, not the video, the timestamp or the strength.
