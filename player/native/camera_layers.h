@@ -1,7 +1,6 @@
 #pragma once
 #include "camera_shaders.h"
 #ifdef PILI_HYBRID_518
-#include "camera_visibility.h"
 #include "camera_warp.h"
 #endif
 #include "stereo_projector.h"
@@ -22,7 +21,6 @@ struct CameraInput {
     GLuint overlay=0;
     std::array<float,4> active{0.f,0.f,1.f,1.f};
     bool interpolating=false;
-    bool highRate=false;
     bool captionOnly=false;
 };
 
@@ -35,7 +33,7 @@ class CameraLayers {
     int levels=0;
     GLuint observations[2]{},pending[2]{},field=0,coarse=0,interior=0,front=0,fit=0;
     // A midpoint can borrow the spare observation slot. Its registration
-    // and any optional edge evidence must never advance the real history.
+    // must never advance the real history.
     static constexpr GLsizeiptr referenceBytes=32+128*32,fitBytes=referenceBytes+13*13*8;
     GLuint scratchFit=0,drawFit=0;
     GLuint pBounds=0,pExtend=0,pStabilize=0,pMatte=0,pSearch=0,pRegister=0,pObserve=0,pPull=0,pPush=0,pEyes=0;
@@ -46,8 +44,9 @@ class CameraLayers {
     // The physical surface is independent of the preset, eye and pose.
     // prepare() advances it once per real picture, draw() only samples it.
     struct Warp {
-        GLuint horizontal=0,support=0,envelope=0,temporal=0,activity=0;
-        GLuint surface=0,scratch=0,history[2]{},state[2]{},samples[2]{};
+        GLuint horizontal=0,support=0,envelope=0,temporal=0;
+        GLuint surface=0,scratch=0,history[2]{},intermediate=0,current=0;
+        bool historyValid=false;
         // Frame-rate conversion can send one exposure at several timestamps.
         // Compare with the last picture that built the surface, not the last
         // sample received, so small changes cannot accumulate unnoticed.
@@ -78,110 +77,55 @@ class CameraLayers {
                 for(int c=0;c<3;++c)reference[3*i+c]=rgba[stride*i+c];
             return false;
         }
-        // Once the shot has faded to a single surface there is no
-        // reason to keep constructing the unobserved wall. Request one
-        // word occasionally, without waiting on a busy video queue.
-        float nextProbe=0.f;
-        GLuint choice=0;
-        GLsync fence=nullptr;
-        bool continuous=false;
-        void forgetChoice(){
-            if(fence)glDeleteSync(fence);
-            fence=nullptr;
-            continuous=false;
-        }
-        bool skipLayers(float dt){
-            if(dt<=0.f){
-                forgetChoice();
-            }else if(fence){
-                const GLenum r=glClientWaitSync(fence,0,0);
-                if(r==GL_TIMEOUT_EXPIRED)return false;
-                forgetChoice();
-                if(r==GL_ALREADY_SIGNALED || r==GL_CONDITION_SATISFIED){
-                    glBindBuffer(GL_SHADER_STORAGE_BUFFER,choice);
-                    const auto flags=static_cast<const GLuint*>(
-                        glMapBufferRange(GL_SHADER_STORAGE_BUFFER,0,sizeof(GLuint),GL_MAP_READ_BIT));
-                    if(flags){
-                        const bool skip=flags[0]==1;
-                        continuous=glUnmapBuffer(GL_SHADER_STORAGE_BUFFER) && skip;
-                    }
-                    glBindBuffer(GL_SHADER_STORAGE_BUFFER,0);
-                }
-            }
-            return continuous;
-        }
         bool compile(){
             auto cs=DisparityGpu::compileCompute;
             horizontal=cs(camera::warpHorizontal,"camera horizontal",nullptr);
             support=cs(camera::warpSupport,"camera surface support",nullptr);
             envelope=cs(camera::warpEnvelope,"camera surface envelope",nullptr);
             temporal=cs(camera::warpTemporal,"camera temporal",nullptr);
-            activity=cs(camera::warpActivity,"camera activity",nullptr);
-            return horizontal && support && envelope && temporal && activity;
+            return horizontal && support && envelope && temporal;
         }
         void release(){
-            for(auto id:{horizontal,support,envelope,temporal,activity})
+            for(auto id:{horizontal,support,envelope,temporal})
                 if(id)glDeleteProgram(id);
-            horizontal=support=envelope=temporal=activity=0;
+            horizontal=support=envelope=temporal=0;
         }
-        bool allocate(int w,int h,bool single){
+        bool allocate(int w,int h){
             for(auto dst:{&surface,&scratch,&history[0],&history[1]})
                 if(!(*dst=make(w/2,h/2,GL_RGBA16F)))return false;
-            if(!single){
-                glGenBuffers(1,&choice);
-                if(!choice)return false;
-                glBindBuffer(GL_SHADER_STORAGE_BUFFER,choice);
-                glBufferData(GL_SHADER_STORAGE_BUFFER,sizeof(GLuint),nullptr,GL_STREAM_READ);
-                glBindBuffer(GL_SHADER_STORAGE_BUFFER,0);
-                for(int k=0;k<2;++k){
-                    state[k]=make(1,1,GL_RGBA16F);
-                    samples[k]=make(64,64,GL_RGBA16F);
-                    if(!state[k] || !samples[k])return false;
-                }
-            }
             return true;
         }
         void clear(){
-            forgetChoice();
-            glDeleteBuffers(1,&choice);
-            choice=0;
-            glDeleteTextures(1,&surface);glDeleteTextures(1,&scratch);
-            glDeleteTextures(2,history);glDeleteTextures(2,state);glDeleteTextures(2,samples);
-            surface=scratch=history[0]=history[1]=state[0]=state[1]=samples[0]=samples[1]=0;
+            glDeleteTextures(1,&surface);
+            glDeleteTextures(1,&scratch);
+            glDeleteTextures(1,&intermediate);
+            glDeleteTextures(2,history);
+            surface=scratch=intermediate=current=history[0]=history[1]=0;
+            historyValid=false;
+            reference.clear();
         }
-        void prepare(const CameraInput& frame,float elapsed,bool single,float shotStep){
+        void prepare(const CameraInput& frame,float elapsed,bool midpoint,
+                     const std::vector<uint8_t>& guide){
+            // A synthetic picture can read the last observation, but must
+            // not replace its timestamp, guide, display map or history.
+            const bool masked=frame.overlay && !frame.captionOnly;
+            if(!historyValid || masked || elapsed>.085f)elapsed=0.f;
+            GLuint& target=midpoint?intermediate:surface;
+            if(!midpoint && repeated(frame,guide,elapsed>0.f)){
+                current=surface;
+                return;
+            }
             const int nx=(frame.depthW/2+7)/8,ny=(frame.depthH/2+7)/8;
             auto output=[](GLuint tex){
                 glBindImageTexture(1,tex,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA16F);
             };
             bind(0,frame.depth);
             bind(1,frame.rgb);
-            if(!single){
-                glUseProgram(activity);
-                bind(2,state[0]);bind(3,samples[0]);
-                glUniform1f(0,shotStep);
-                glUniform4fv(1,1,frame.active.data());
-                output(samples[1]);
-                nextProbe=shotStep<=0.f?.25f:nextProbe-shotStep;
-                const bool probe=nextProbe<=0.f && !fence;
-                glUniform1i(2,int(probe));
-                glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,choice);
-                write(state[1],1,1,GL_RGBA16F);
-                glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,0);
-                if(probe){
-                    nextProbe=.25f;
-                    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT|GL_SHADER_STORAGE_BARRIER_BIT);
-                    fence=glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);
-                }
-                output(0);
-                std::swap(state[0],state[1]);
-                std::swap(samples[0],samples[1]);
-            }
             glUseProgram(horizontal);
             glUniform4fv(0,1,frame.active.data());
-            write(surface,nx,ny,GL_RGBA16F);
+            write(target,nx,ny,GL_RGBA16F);
             glUseProgram(support);
-            bind(0,surface);
+            bind(0,target);
             write(scratch,nx,ny,GL_RGBA16F);
             // Both vertical sweeps use the same cost per link. The first
             // keeps a narrow object from bending the line next to it. The
@@ -189,74 +133,46 @@ class CameraLayers {
             glUseProgram(envelope);
             bind(0,scratch);
             glUniform1i(0,0);
-            write(surface,nx,ny,GL_RGBA16F);
-            bind(0,surface);
+            write(target,nx,ny,GL_RGBA16F);
+            bind(0,target);
             glUniform1i(0,1);
             write(scratch,nx,ny,GL_RGBA16F);
             bind(0,scratch);
             glUniform1i(0,0);
-            write(surface,nx,ny,GL_RGBA16F);
+            write(target,nx,ny,GL_RGBA16F);
             glUseProgram(temporal);
-            bind(0,surface);bind(1,frame.rgb);bind(2,history[0]);
+            bind(0,target);bind(1,frame.rgb);bind(2,history[0]);
             glUniform4fv(0,1,frame.active.data());
             glUniform1f(1,elapsed);
             output(history[1]);
             write(scratch,nx,ny,GL_RGBA16F);
             output(0);
-            std::swap(history[0],history[1]);
+            if(!midpoint){
+                std::swap(history[0],history[1]);
+                historyValid=!masked;
+            }
             // Keep the projection constraint out of history. It belongs to
             // the displayed surface only, like the one-picture transient.
             glUseProgram(envelope);
             bind(0,scratch);
+            glUniform1i(0,3);
+            write(target,nx,ny,GL_RGBA16F);
+            bind(0,target);
             glUniform1i(0,2);
-            write(surface,nx,ny,GL_RGBA16F);
+            write(scratch,nx,ny,GL_RGBA16F);
+            std::swap(target,scratch);
+            current=target;
         }
     } warp;
-    GLuint pStructure=0,pEdgeEyes=0,pSurface=0;
-    GLuint previousStructure=0,ribbons=0,augmented=0;
-    bool assist=false,singleRay=false,forceSingle=false,registered=false;
-    bool edgeFailed=false;
-    bool edgePrograms(){
-        if(edgeFailed)return false;
-        if(pEdgeEyes)return true;
-        pStructure=DisparityGpu::compileCompute(camera::structure,"camera edge evidence",nullptr);
-        pEdgeEyes=eyesProgram(camera::withEdgeAssist(camera::eyes));
-        if(pStructure && pEdgeEyes && warp.compile()){
-            // On Adreno, specializing this branch releases the registers
-            // otherwise needed for the occlusion and fill paths. The full
-            // program can always draw the same rays if compilation fails.
-            pSurface=eyesProgram(camera::withEdgeAssist(camera::eyes,true));
-            return true;
-        }
-        edgeFailed=true;
-        warp.release();
-        if(pStructure)glDeleteProgram(pStructure);
-        if(pEdgeEyes)glDeleteProgram(pEdgeEyes);
-        pStructure=pEdgeEyes=0;
-        LOGE("CameraLayers: edge assist unavailable, using regular passes");
-        return false;
-    }
-    void clearAssist(){
-        warp.clear();
-        glDeleteTextures(1,&previousStructure);
-        glDeleteTextures(1,&ribbons);
-        glDeleteTextures(1,&augmented);
-        previousStructure=ribbons=augmented=0;
-        assist=singleRay=registered=false;
-    }
-    void structure(GLuint original,float dt,const std::array<float,4>& active){
-        glUseProgram(pStructure);
-        bind(0,field);bind(1,original);bind(2,previousStructure);bind(3,interior);
-        glUniform1f(0,dt);
-        glUniform4fv(1,1,active.data());
-        glBindImageTexture(1,ribbons,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA8);
-        glBindImageTexture(2,augmented,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA16F);
-        // The coarse grid is unused after stabilization. Recycle it as
-        // the destination and keep the original offsets for a clean bypass.
-        write(coarse,(w+7)/8,(h+7)/8,GL_RGBA16F);
-        glBindImageTexture(1,0,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA8);
-        glBindImageTexture(2,0,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA16F);
-        std::swap(coarse,previousStructure);
+    GLuint pSurface=0;
+    bool initSurface(){
+        if(pSurface)return true;
+        if(!warp.compile()){warp.release();return false;}
+        std::string src=camera::eyes;
+        src.insert(src.find('\n')+1,"#define PILI_CAMERA_SURFACE 1\n");
+        pSurface=eyesProgram(src);
+        if(!pSurface)warp.release();
+        return pSurface!=0;
     }
 #endif
     int64_t lastPts=-1;
@@ -341,7 +257,7 @@ class CameraLayers {
         glDeleteTextures(1,&field);
         glDeleteTextures(1,&coarse);
 #ifdef PILI_HYBRID_518
-        clearAssist();
+        warp.clear();
 #endif
         glDeleteTextures(1,&interior);
         glDeleteTextures(1,&front);
@@ -358,10 +274,25 @@ class CameraLayers {
         W=H=w=h=slot=levels=0;
     }
     bool allocate(const CameraInput& frame){
-        if(!init())return false;
         if(W==frame.width && H==frame.height && w==frame.depthW && h==frame.depthH)return true;
         clearImages();
         W=frame.width;H=frame.height;w=frame.depthW;h=frame.depthH;
+#ifdef PILI_HYBRID_518
+        if(usesSurface(w)){
+            // Do not allocate the full-resolution matte, background pyramid
+            // or registration buffers for a continuous video.
+            const bool ok=!(h%2) && h<=294 && initSurface() && warp.allocate(w,h);
+            bind(0,0);
+            if(glGetError()!=GL_NO_ERROR || !ok){
+                LOGE("CameraLayers surface allocation failed");
+                clearImages();
+                return false;
+            }
+            LOGI("CameraLayers continuous rgb=%dx%d depth=%dx%d",W,H,w,h);
+            return true;
+        }
+#endif
+        if(!init()){clearImages();return false;}
         field=make(w,h,GL_RGBA16F);
         coarse=make(w,h,GL_RGBA16F);
         interior=make(w,h,GL_RGBA16F);
@@ -383,25 +314,6 @@ class CameraLayers {
         glBindBuffer(GL_SHADER_STORAGE_BUFFER,0);
         const auto error=glGetError();
         failed=error!=GL_NO_ERROR || !fit || !field || !interior || !front || !pending[0] || !pending[1];
-#ifdef PILI_HYBRID_518
-        if(!failed && w==518 && h==294 && edgePrograms()){
-            // With fewer than two source pixels per depth cell there is
-            // insufficient colour support to separate two layers reliably.
-            const bool compact=W<2*w;
-            bool ok=warp.allocate(w,h,compact);
-            if(!compact){
-                previousStructure=make(w,h,GL_RGBA16F);
-                ribbons=make(w,h);
-                augmented=make(w,h,GL_RGBA16F);
-                ok=ok && previousStructure && ribbons && augmented;
-            }
-            bind(0,0);
-            if(glGetError()!=GL_NO_ERROR || !ok){
-                clearAssist();
-                LOGE("CameraLayers: cannot allocate optional edge grids, using regular passes");
-            }
-        }
-#endif
         if(failed){
             LOGE("CameraLayers allocation %dx%d failed 0x%x",W,H,error);
             clearImages();
@@ -435,6 +347,16 @@ class CameraLayers {
         }
     }
 public:
+    // A property of the selected depth model. Width and frame rate of the
+    // decoded movie, captions, and motion cannot change it during playback.
+    static constexpr bool usesSurface(int depthWidth){
+#ifdef PILI_HYBRID_518
+        return depthWidth==518;
+#else
+        (void)depthWidth;
+        return false;
+#endif
+    }
     CameraLayers()=default;
     ~CameraLayers(){release();}
     CameraLayers(const CameraLayers&)=delete;
@@ -442,17 +364,18 @@ public:
     // Compile on the owning GL thread before attaching the decoder. The
     // first frame still chooses the sizes and owns all history allocation.
     void prewarm(int width){
-        if(!init())return;
 #ifdef PILI_HYBRID_518
-        if(width==518)edgePrograms();
+        if(usesSurface(width)){initSurface();return;}
 #else
         (void)width;
 #endif
+        init();
     }
     void reset(){
         lastPts=-1;source=map=0;version=0;
 #ifdef PILI_HYBRID_518
-        assist=singleRay=registered=false;
+        warp.historyValid=false;
+        warp.current=0;
 #endif
     }
     void release(){
@@ -461,12 +384,9 @@ public:
             if(id)glDeleteProgram(id);
         pBounds=pExtend=pStabilize=pMatte=pSearch=pRegister=pObserve=pPull=pPush=pEyes=0;
 #ifdef PILI_HYBRID_518
-        if(pStructure)glDeleteProgram(pStructure);
-        if(pEdgeEyes)glDeleteProgram(pEdgeEyes);
         if(pSurface)glDeleteProgram(pSurface);
-        pStructure=pEdgeEyes=pSurface=0;
+        pSurface=0;
         warp.release();
-        edgeFailed=false;
 #endif
         failed=false;
     }
@@ -479,20 +399,29 @@ public:
         return frame.rgb && frame.depth && frame.width>=4 && frame.height>=4 &&
                frame.depthW>=4 && frame.depthH>=4 && allocate(frame);
     }
-    // Only omit edge reconstruction if a valid warp is certain to
-    // handle the next frame. A pending GPU vote is not yet a decision.
-    bool continuousMaterial(const CameraInput& frame) const {
+    // available() allocates the representation before depth preparation.
+    // Frame rate, HUD, cuts and motion never change the projection model.
+    bool continuousMaterial(const CameraInput& frame)const{
 #ifdef PILI_HYBRID_518
-        if(!warp.surface || frame.interpolating || (frame.overlay && !frame.captionOnly))return false;
-        if(!augmented || frame.highRate)return true;
-        if(frame.cut || lastPts<0 || frame.pts<=lastPts || !assist || forceSingle)return false;
-        return warp.continuous && camera::structureInterval(true,float(frame.pts-lastPts)*1.e-9f)>0.f;
+        return warp.surface && frame.depthW==w && frame.depthH==h &&
+               frame.width==W && frame.height==H;
 #else
         (void)frame;
         return false;
 #endif
     }
     bool reserveMidpoint(){
+#ifdef PILI_HYBRID_518
+        if(warp.surface){
+            if(warp.intermediate)return true;
+            warp.intermediate=make(w/2,h/2,GL_RGBA16F);
+            bind(0,0);
+            if(glGetError()==GL_NO_ERROR && warp.intermediate)return true;
+            glDeleteTextures(1,&warp.intermediate);
+            warp.intermediate=0;
+            return false;
+        }
+#endif
         if(scratchFit)return true;
         DisparityGpu::allocBuf(scratchFit,fitBytes);
         glBindBuffer(GL_SHADER_STORAGE_BUFFER,0);
@@ -502,7 +431,7 @@ public:
         return false;
     }
 private:
-    void geometry(const CameraInput& frame,float interval){
+    void geometry(const CameraInput& frame){
         // Physical camera depth (independent of convergence and eye pose).
         // The band covers the maximum comfort-limited displacement,
         // including tracked head motion, plus the reconstruction footprint.
@@ -527,56 +456,22 @@ private:
         glUniform1i(0,radius);
         write(field,(w+7)/8,(h+7)/8,GL_RGBA16F);
         glBindImageTexture(1,0,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA16F);
-#ifdef PILI_HYBRID_518
-        if(assist)structure(frame.rgb,interval,frame.active);
-#else
-        (void)interval;
-#endif
     }
 public:
     bool prepare(const CameraInput& frame,bool midpoint=false,
                  [[maybe_unused]] const std::vector<uint8_t>& guide={}){
         if(!available(frame) || (midpoint && !reserveMidpoint())){reset();return false;}
-        bool reuse=!frame.cut && lastPts>=0 && frame.pts>lastPts && frame.pts-lastPts<=450000000;
+        const bool reuse=!frame.cut && lastPts>=0 && frame.pts>lastPts && frame.pts-lastPts<=450000000;
         const float elapsed=reuse?float(frame.pts-lastPts)*1.e-9f:0.f;
-        float interval=0.f;
-        bool repeated=false;
 #ifdef PILI_HYBRID_518
-        // Fast sources already exceed the rate of fresh depth. Use the
-        // lighter continuous path even on HD and avoid mixing in a stale
-        // background. The frame rate can arrive after the first picture.
-        const bool single=!augmented || frame.highRate;
-        // A skipped decoder frame can expire registration and temporal
-        // residuals without starting a new shot. Do not bring a retired
-        // colour layer back just because those correspondences expired.
-        const float shotStep=assist && single==forceSingle?elapsed:0.f;
-        interval=camera::structureInterval(true,shotStep);
-        forceSingle=single;
-        // A single-ray frame produced no registration or background.
-        // Do not use its timestamp to validate a stale colour history.
-        if(!registered)reuse=false;
-        // CaptionLayers restores the original lettering at zero disparity
-        // after both eyes are drawn. Do not switch projection for a whole
-        // shot whenever that small patch changes.
-        assist=warp.surface && !midpoint && !frame.interpolating &&
-            (!frame.overlay || frame.captionOnly);
-        const bool wasSingle=singleRay;
-        singleRay=assist && (single || warp.skipLayers(shotStep));
-        if(assist){
-            // Reuse only geometry. The matte, background observations,
-            // and projection must still see the latest source colours.
-            repeated=warp.repeated(frame,guide,wasSingle==singleRay && interval>0.f);
-            if(!repeated)warp.prepare(frame,interval,singleRay,shotStep);
-            if(singleRay){
-                registered=false;
-                drawFit=fit;
-                finish(frame,false);
-                return true;
-            }
+        if(warp.surface){
+            warp.prepare(frame,elapsed,midpoint,guide);
+            finish(frame,midpoint);
+            return true;
         }
 #endif
         const auto& bg=image[0];
-        if(!repeated)geometry(frame,interval);
+        geometry(frame);
         glUseProgram(pMatte);
         bind(0,frame.rgb);
         bind(1,field);
@@ -629,9 +524,7 @@ public:
         store(observations[slot],bg.w,bg.h);
         glBindImageTexture(1,0,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA8);
         fill();
-#ifdef PILI_HYBRID_518
-        if(!midpoint)registered=true;
-#endif
+        if(midpoint)slot^=1;
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,0);
         finish(frame,midpoint);
         return true;
@@ -640,8 +533,7 @@ private:
     void finish(const CameraInput& frame,bool midpoint){
         glBindImageTexture(0,0,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA8);
         for(int unit=5;unit>=0;--unit)bind(unit,0);
-        if(midpoint)slot^=1;
-        else lastPts=frame.pts;
+        if(!midpoint)lastPts=frame.pts;
         source=frame.rgb;map=frame.depth;version=frame.version;
         // Detection samples the depth grid. Only the detected bar edges
         // need a half-cell guard against rounding into the original bars.
@@ -661,29 +553,23 @@ public:
               const std::array<float,4>& crop,float shift,float conv,
               float hpX=0.f,float hpY=0.f,int edgeMode=0,float fadeStrength=.16f,
               const std::array<float,4>& caption={})const{
-        GLuint eyes=pEyes,offsets=interior;
+        bool protectedText=false;
 #ifdef PILI_HYBRID_518
-        if(assist){
-            eyes=singleRay && pSurface?pSurface:pEdgeEyes;
-            if(!singleRay){
-                offsets=augmented;
-                bind(6,observations[slot]);bind(7,previousStructure);bind(8,ribbons);
-                bind(10,warp.state[0]);
-            }
-            bind(9,warp.surface);
-        }
-#endif
-        glUseProgram(eyes);
-#ifdef PILI_HYBRID_518
-        if(assist){
-            if(eyes==pEdgeEyes)glUniform1i(6,singleRay?1:0);
-            glUniform4fv(7,1,caption.data());
-        }
+        if(warp.surface){
+            glUseProgram(pSurface);
+            bind(1,warp.current);
+            glUniform4fv(6,1,caption.data());
+            protectedText=caption[2]>caption[0];
+        }else
 #else
         (void)caption;
 #endif
-        bind(0,rgb);bind(1,field);bind(2,front);bind(3,image[0].up);bind(4,source);bind(5,offsets);
-        glBindBufferBase(GL_UNIFORM_BUFFER,1,drawFit);
+        {
+            glUseProgram(pEyes);
+            bind(1,field);bind(2,front);bind(3,image[0].up);bind(5,interior);
+            glBindBufferBase(GL_UNIFORM_BUFFER,1,drawFit);
+        }
+        bind(0,rgb);bind(4,source);
         glUniform4fv(0,1,crop.data());
         glUniform4fv(5,1,activeRect.data());
         glUniform2f(2,hpX,std::clamp(hpY,-.25f*shift,.25f*shift));
@@ -697,15 +583,8 @@ public:
             glDrawArrays(GL_TRIANGLES,0,3);
         }
         glBindBufferBase(GL_UNIFORM_BUFFER,1,0);
-#ifdef PILI_HYBRID_518
-        if(assist)for(int unit=10;unit>=6;--unit)bind(unit,0);
-#endif
         for(int unit=5;unit>=0;--unit)bind(unit,0);
-#ifdef PILI_HYBRID_518
-        return assist && caption[2]>caption[0];
-#else
-        return false;
-#endif
+        return protectedText;
     }
 };
 

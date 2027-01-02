@@ -2142,7 +2142,8 @@ void main(){
         auto& zip=getZip(mode);
         if(disparityGpu.init()){
             disparityGpu.ensureSize(zip.w,zip.h);
-            if(zip.isDa2 && !app.depthLayout() && !app.isLiveStream)cameraLayers.prewarm(zip.w);
+            if(zip.isDa2 && !app.depthLayout() && (!app.isLiveStream || cameraLayers.usesSurface(zip.w)))
+                cameraLayers.prewarm(zip.w);
         }
         if(app.interpolate&&motionReady)ensureStereoGuide();
         rgbaReadback.ensure(zip.rgba.size());
@@ -2635,27 +2636,27 @@ void main(){
         pilivr::CameraInput camera{target.rgbTex,zip.depth,rgbW,rgbH,zip.w,zip.h,
             renderPts,zip.depthVersion,boundary.cacheCut(cut),overlayMaskPtr?zip.overlayMaskTex:0};
         camera.interpolating=interpolation;
-        camera.highRate=fps>32.f;
-#ifdef PILI_HYBRID_518
-        camera.highRate=camera.highRate || observed.candidate;
-#endif
         camera.captionOnly=captionBox && !hudEnabled;
         const auto& bounds=zip.lastActiveRect;
         if(bounds.valid())camera.active={float(bounds.x0)/zip.w,float(bounds.y0)/zip.h,
                                          float(bounds.x1)/zip.w,float(bounds.y1)/zip.h};
-        const bool direct=zip.isDa2 && !app.depthLayout() &&
-            !app.isLiveStream && !app.videoSbs && app.videoStereoMode==0 &&
-            effectiveShift>0.f && cameraLayers.available(camera) &&
+        const bool mono=zip.isDa2 && !app.depthLayout() && !app.videoSbs &&
+                        app.videoStereoMode==0 && effectiveShift>0.f;
+        const bool surface=mono && cameraLayers.usesSurface(zip.w);
+        const bool direct=mono && (surface || !app.isLiveStream) && cameraLayers.available(camera) &&
             (!interpolation || reserveCameraMotion(camera));
         cameraSource={};
         if(!direct)cameraLayers.reset();
-        const bool gpuOk = disparityGpu.run(zip.smooth.data(),zip.small,zip.depth,zip.w,zip.h,effectiveShift,aspect,
+        // Never reinterpret a continuous material as two layers. On an
+        // allocation or compute failure show the current RGB picture.
+        const bool gpuOk = (!surface || direct) && disparityGpu.run(zip.smooth.data(),zip.small,zip.depth,zip.w,zip.h,effectiveShift,aspect,
                              runGpuTemp ? &zip.lastTempParams : nullptr,
                              curFlowOk ? motionMap[0] : 0, curFlowOk ? motionMap[1] : 0, true,preset,
                              overlayMaskPtr ? zip.overlayMaskTex : 0, anchorFwd, anchorRev, direct?0:zip.pointBorderTex,direct,
                              direct && cameraLayers.continuousMaterial(camera));
-        zip.layered=gpuOk && effectiveShift>0.f;
-        if(!gpuOk || !zip.layered){
+        const bool stereo=gpuOk && effectiveShift>0.f;
+        zip.layered=stereo && !surface;
+        if(!stereo){
             resetBgCache();
         }else if(direct){
             if(bgCache.valid())bgCache.reset();
@@ -2707,7 +2708,7 @@ void main(){
         diag.end(gpuOk);
         gpuSurface=gpuOk && target.sceneScale>0.f;
 #endif
-        if(!gpuOk && previous){
+        if(!gpuOk && (previous || surface)){
             // CPU fallback has no optical-flow warp. An unaligned prior
             // map cannot substitute for a failed aligned depth texture.
             ++depthStream.stats.flat;
@@ -2942,6 +2943,14 @@ void main(){
             drawCamera(frame,cameraSource,W,H,w,h,crop,pose,edgeMode,fadeStrength,
                        capOverride?*capOverride:captionBox);
             ++cameraFrames;
+            return;
+        }
+        // A stale or reset 518 frame has no valid projection. In particular
+        // a seek must not feed a previous map to the scalar/occlusion path.
+        if(!prepared && !inspection && !sbs && shift>0.f && captured &&
+           cameraLayers.usesSurface(captured->w)){
+            draw2d(frame,source,0,W,aspect,0,baseline,0,spaceDepth,0,convBase,0.f,
+                   nullptr,coverFit,edgeMode,fadeStrength,capOverride);
             return;
         }
         GLuint reachTex=preparedReach;
@@ -3277,7 +3286,11 @@ void main(){
             sample.rgb=cameraColor;
             sample.depth=cameraDepth;
             sample.pts=samplePts.value_or(cameraSource.pts);
-            cameraLayers.prepare(sample,true);
+            if(!cameraLayers.prepare(sample,true)){
+                draw2d(frame,cameraColor,0,W,aspect,0,baseline,0,spaceDepth,0,
+                       convBase,0.f,nullptr,coverFit,edgeMode,fadeStrength);
+                return 0;
+            }
             drawCamera(frame,sample,W,H,w,h,crop,pose,edgeMode,fadeStrength,captionBox);
             ++cameraMidFrames;
             return cameraDepth;
@@ -3746,8 +3759,14 @@ void main(){
                     rightDepth,havePriorFlow&&stereoGuide&&leftIntact);
                 const bool predict=step==Step::Predict;
                 const bool recover=step==Step::FadeIn;
-                const bool makeMid=boundDepth ? step==Step::Blend && leftIntact && rightDepth && prevScale>0.f
-                                              : step!=Step::None;
+                // A surface midpoint needs two registered pictures. In
+                // particular, an unbound late depth must not send a fade
+                // or prediction through the generic stereo shader.
+                const bool surfacePair=!inspect && cameraLayers.usesSurface(pzip.w);
+                const bool makeMid=(boundDepth || surfacePair)
+                    ? step==Step::Blend && leftIntact && rightDepth && prevScale>0.f &&
+                      (!surfacePair || cameraSource.rgb)
+                    : step!=Step::None;
                 const bool grid=ecoPeriod&&!redrawn&&app.playing.load();
                 pilivr::EcoCadence::Plan plan;
                 if(grid){
@@ -3811,7 +3830,12 @@ void main(){
                     }
                 }
                 if(interrupted)continue;
-                if(cameraSource.rgb)cameraLayers.prepare(cameraSource,false,pzip.rgba);
+                if(cameraSource.rgb && !cameraLayers.prepare(cameraSource,false,pzip.rgba)){
+                    cameraSource={};
+                    renderTarget.sceneScale=0.f;
+                    pzip.layered=false;
+                    ++depthStream.stats.flat;
+                }
                 if(cut&&lastOutputPts>=0&&interpolation)
                     LOGI("INTERPOLATE cut=1 motion=1 boundary=%d predicted=%d recovery=%d adjacent=%d deltaUs=%lld pts=%lld",
                         boundary,predict,recover,temporal,(long long)((videoPts-lastOutputPts)/1000),(long long)videoPts);

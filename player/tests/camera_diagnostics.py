@@ -37,17 +37,18 @@ def instrument(destination):
     backend = "depth_backend.h"
     queue = "async_depth.h"
     after(video, "struct Movie {", "    CameraTiming timer;")
-    before(video, "        const bool gpuOk = disparityGpu.run(zip.smooth.data(),", """
+    before(video, "        const bool gpuOk = (!surface || direct) && disparityGpu.run(zip.smooth.data(),", """
         if(direct && !interpolation)timer.start(renderPts);""")
-    replace(video, "cameraLayers.prepare(cameraSource);", "cameraLayers.prepare(cameraSource,timer);")
-    replace(video, "cameraLayers.prepare(sample,true);", "cameraLayers.prepare(sample,timer,true);")
-    replace(layers, "bool prepare(const CameraInput& frame,bool midpoint=false){",
-            "bool prepare(const CameraInput& frame,CameraTiming& timer,bool midpoint=false){")
+    replace(video, "cameraLayers.prepare(cameraSource,false,pzip.rgba)",
+            "cameraLayers.prepare(cameraSource,timer,false,pzip.rgba)")
+    replace(video, "cameraLayers.prepare(sample,true)", "cameraLayers.prepare(sample,timer,true)")
+    replace(layers, "bool prepare(const CameraInput& frame,bool midpoint=false,",
+            "bool prepare(const CameraInput& frame,CameraTiming& timer,bool midpoint=false,")
     after(layers, "        if(!available(frame) || (midpoint && !reserveMidpoint())){reset();return false;}", "        timer.point(1);")
     # The continuous projection returns before the matte, registration and
     # fill passes. End the layer interval here. Leave the two skipped scopes
     # unreported rather than counting them as zero-duration GPU work.
-    before(layers, "                finish(frame,false);", "                timer.point(2);")
+    after(layers, "            warp.prepare(frame,elapsed,midpoint,guide);", "            timer.point(2);")
     after(layers, "        store(front,W,H);", "        timer.point(2);")
     after(layers, "        store(observations[slot],bg.w,bg.h);", "        timer.point(3);")
     after(layers, "        fill();", "        timer.point(4);")
@@ -93,7 +94,7 @@ def instrument(destination):
         if(earlyCamera)LOGI("PROBE depth t=%lld gpuStart=%lld gpuReady=%d pts=%lld cap=%lld match=%d staged=%d bound=%d pairGap=%d cut=%d confidence=%.2f history=%d flat=%d",
             CameraTiming::tick(),beforeGPU,int(gpuTemporal),(long long)renderPts,CameraTiming::tick(pending.outputStarted),
             int(depthStream.match),int(staged),int(pending.boundDepth),int(pending.pairGap),int(cut),double(confidence),int(zip.history),int(noDepth));""")
-    before(video, "        const bool direct=zip.isDa2 && !app.depthLayout()", """
+    before(video, "        const bool mono=zip.isDa2 && !app.depthLayout()", """
         const auto allocStart=CameraTiming::tick();""")
     after(video, "        if(!direct)cameraLayers.reset();", """
         if(earlyCamera)LOGI("PROBE renderer t=%lld start=%lld pts=%lld direct=%d",

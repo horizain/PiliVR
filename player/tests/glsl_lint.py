@@ -171,11 +171,8 @@ def collect_variants():
             def define(name, source=src):
                 version, body = source.split("\n", 1)
                 return f"{version}\n#define {name} 1\n{body}"
-            if "// PILI EDGE ASSIST" in src:
-                snippet = shader_literal("camera_visibility.h", "edgeResolve")
-                variants.append(("_hybrid_518", src.replace("// PILI EDGE ASSIST", snippet)))
-                variants.append(("_hybrid_surface", src.replace(
-                    "// PILI EDGE ASSIST", "#define PILI_SURFACE_ONLY 1\n" + snippet)))
+            if "#ifdef PILI_CAMERA_SURFACE" in src:
+                variants.append(("_hybrid_surface", define("PILI_CAMERA_SURFACE")))
             if "#ifdef CAMERA_MATERIAL_ONLY" in src:
                 material = define("CAMERA_MATERIAL_ONLY")
                 variants.append(("_camera_material", material))

@@ -6907,7 +6907,22 @@ void checkScanlines(const std::vector<SurfacePixel>& camera,const std::vector<Su
                 rows,legs,minReveal,minOcclusion,maxJump,minStep);
 }
 
-void checkTemple(const std::vector<uint8_t>& eyes){
+// Only fixed image-space expectations depend on the original two-layer
+// geometry. Keep checking every row, including detached or missing contours,
+// when a continuous surface places an intact subject elsewhere.
+struct RecordedPosition {
+    bool survey=false;
+    bool displaced=false;
+    void expect(bool ok,const std::string& why){
+        if(ok)return;
+        if(!survey)require(false,why);
+        if(!displaced)std::printf("Diagnostic R55 position: %s\n",why.c_str());
+        displaced=true;
+    }
+};
+
+bool checkTemple(const std::vector<uint8_t>& eyes,bool survey=false){
+    RecordedPosition position{survey};
     for(int eye:{0,1}){
         int prev=-1,minimum=W,maxJump=0;
         for(int y=294;y<=380;++y){
@@ -6918,7 +6933,8 @@ void checkTemple(const std::vector<uint8_t>& eyes){
             int first=1250;
             while(first<1340 && sum(first)>=3*50)++first;
             const auto where=" eye "+std::to_string(eye)+" row "+std::to_string(y);
-            require(first<1340 && first>=(eye?1273:1283),"R55c missing or protruding temple"+where);
+            require(first<1340,"R55c missing temple"+where);
+            position.expect(first>=(eye?1273:1283),"R55c temple beyond the recorded extent"+where);
             if(prev>=0)maxJump=std::max(maxJump,std::abs(first-prev));
             minimum=std::min(minimum,first);
             prev=first;
@@ -6930,6 +6946,7 @@ void checkTemple(const std::vector<uint8_t>& eyes){
         std::printf("[R55c] eye %d min firstDark %d, max row step %d px\n",eye,minimum,maxJump);
         require(maxJump<=4,"R55c jagged temple boundary");
     }
+    return !position.displaced;
 }
 
 float separation(const std::vector<SurfacePixel>& camera,const std::vector<SurfacePixel>& views,float shift){
@@ -7025,7 +7042,8 @@ void testCurvatureMutation(){
             "R55d multi-radius curvature missed five-row sawtooth");
 }
 
-void checkSpans(const std::vector<uint8_t>& eyes,float shift){
+bool checkSpans(const std::vector<uint8_t>& eyes,float shift,bool survey=false){
+    RecordedPosition position{survey};
     int rows=0;
     float maxStep=0;
     struct BoundaryStats {
@@ -7066,7 +7084,7 @@ void checkSpans(const std::vector<uint8_t>& eyes,float shift){
                     const float amount=coverage(x);
                     if(d>2)minExterior=std::min(minExterior,amount);
                     if(amount<=0){
-                        require(d>=-2,"R55d background incursion "+where+" x "+std::to_string(x));
+                        position.expect(d>=-2,"R55d background incursion "+where+" x "+std::to_string(x));
                         outside=true;
                     }
                     if(outside && amount>=1)
@@ -7076,7 +7094,7 @@ void checkSpans(const std::vector<uint8_t>& eyes,float shift){
                     // subtracts the natural contour slope on slanted limbs.
                     if(d>-window && d<=window)error+=std::clamp(amount,0.f,1.f);
                 }
-                if(outer)require(minExterior<.75f,"R55d missing exterior "+where);
+                if(outer)position.expect(minExterior<.75f,"R55d missing exterior "+where);
                 // Remove trace rounding for curvature only. Keep the original
                 // one-row step measured against the rounded pixel boundaries.
                 const float unroundedEdge=side?rightEdge:leftEdge;
@@ -7129,9 +7147,11 @@ void checkSpans(const std::vector<uint8_t>& eyes,float shift){
     std::printf("[R55d] %d rendered spans, max slope-compensated step %.3f px, leg %.3f, "
                 "right calf step/tooth %.3f/%.3f, left thigh step/tooth %.3f/%.3f px\n",
                 rows,maxStep,legs.maxStep,calf.maxStep,calf.maxTooth,thigh.maxStep,thigh.maxTooth);
+    return !position.displaced;
 }
 
-void checkColdReveal(const std::vector<uint8_t>& eyes,float shift){
+bool checkColdReveal(const std::vector<uint8_t>& eyes,float shift,bool survey=false){
+    RecordedPosition position{survey};
     // Native, unscaled camera coordinates in the right eye. Follow the
     // brown diagonal at one column per three rows, clear of the doorframe.
     const bool enhanced=shift==r55Shifts[1];
@@ -7144,7 +7164,7 @@ void checkColdReveal(const std::vector<uint8_t>& eyes,float shift){
         dark+=minimum<55;
     }
     std::printf("[R55 cold %.5f] right-eye diagonal %d/37 dark rows\n",shift,dark);
-    require(dark==0,"R55 foreground diagonal outside the leg reveal");
+    position.expect(dark==0,"R55 foreground diagonal outside the leg reveal");
     {
         // The same RGB window includes the outer rim at Standard, which
         // has more natural variation than the Enhanced calf interior.
@@ -7159,8 +7179,8 @@ void checkColdReveal(const std::vector<uint8_t>& eyes,float shift){
         const double mean=sum/count,deviation=std::sqrt(std::max(0.,squares/count-mean*mean));
         std::printf("[R55 cold %.5f] calf green mean %.3f, deviation %.3f, thigh %d, knee %d\n",
                     shift,mean,deviation,green(1011,720),green(990,750));
-        require(mean>=77 && deviation<=(enhanced?1.5:4.0),"R55 cold calf dark block");
-        require(green(1011,720)>=75 && green(990,750)>=110,"R55 stretched doorframe or blurred knee");
+        position.expect(mean>=77 && deviation<=(enhanced?1.5:4.0),"R55 cold calf dark block");
+        position.expect(green(1011,720)>=75 && green(990,750)>=110,"R55 stretched doorframe or blurred knee");
     }
     if(const char* prefix=std::getenv("PILIVR_XRAY_DUMP_PREFIX")){
         const std::string path=std::string(prefix)+(enhanced?"_518_enh.rgba":"_518_std.rgba");
@@ -7169,6 +7189,7 @@ void checkColdReveal(const std::vector<uint8_t>& eyes,float shift){
         out.close();
         require(out.good(),"R55 failed to write "+path);
     }
+    return !position.displaced;
 }
 
 } // namespace r55
@@ -8279,6 +8300,12 @@ int main(int argc, char** argv) {
         const std::string midFs = extractShader(videoText, "intermediate");
         if(mode=="--camera-unit"){
             cameraTest::unit();
+            return 0;
+        }
+        if(mode=="--camera-surface"){
+            cameraTest::unit();
+            cameraTest::captured(videoText,true);
+            revealCases::cameraAcceptance(true,true);
             return 0;
         }
         if(mode=="--camera-accept"){

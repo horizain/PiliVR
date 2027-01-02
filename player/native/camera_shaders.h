@@ -758,12 +758,17 @@ precision highp int;
 in highp vec2 uv;
 layout(location=0) out vec4 color;
 layout(binding=0) uniform highp sampler2D movie;
+layout(binding=4) uniform highp sampler2D original;
+#ifdef PILI_CAMERA_SURFACE
+layout(binding=1) uniform highp sampler2D surfaceMap;
+layout(location=6) uniform vec4 captionRect;
+#else
 layout(binding=1) uniform highp sampler2D field;
 layout(binding=2) uniform highp sampler2D front;
 layout(binding=3) uniform highp sampler2D clean;
-layout(binding=4) uniform highp sampler2D original;
 layout(binding=5) uniform highp sampler2D interiorMap;
 layout(std140,binding=1) uniform Fit {vec4 phase;};
+#endif
 layout(location=0) uniform vec4 rect;
 layout(location=1) uniform vec4 uProjection;
 layout(location=2) uniform vec2 parallax;
@@ -772,6 +777,16 @@ layout(location=4) uniform vec2 origin;
 layout(location=5) uniform vec4 activeRect;
 // PILI PROJECTION MATH
 vec2 bound(vec2 p){return clamp(p,max(rect.xy,activeRect.xy),min(rect.xy+rect.zw,activeRect.zw));}
+#ifdef PILI_CAMERA_SURFACE
+// The surface lives in source space. Refine the inverse on that same
+// surface for both eyes, then sample colour at exactly one coordinate.
+vec3 projectPicture(vec2 p,vec2 ray,out float z){
+    z=projectComfort(textureLod(surfaceMap,p,0.).r);
+    z=projectComfort(textureLod(surfaceMap,bound(p+ray*z),0.).r);
+    z=projectComfort(textureLod(surfaceMap,bound(p+ray*z),0.).r);
+    return textureLod(movie,bound(p+ray*z),0.).rgb;
+}
+#else
 float colourDistance(vec3 a,vec3 b){
     vec3 d=abs(a-b);
     return max(d.r,max(d.g,d.b));
@@ -789,7 +804,6 @@ float flank(vec2 p,vec2 stepUV,vec3 c){
     if(nearPair>=1.)return nearPair;
     return max(nearPair,max(sameMaterial(p+3.*stepUV,c),sameMaterial(p+4.*stepUV,c)));
 }
-// PILI EDGE ASSIST
 vec3 resolvedBackground(vec2 p,vec2 f,vec2 b,vec3 visible,vec4 wall){
     vec3 saved=wall.rgb/wall.a;
     // Do not replace a fresh observation.
@@ -813,23 +827,6 @@ vec3 resolvedBackground(vec2 p,vec2 f,vec2 b,vec3 visible,vec4 wall){
     return mix(saved,here,conflict*continuous*supported);
 }
 vec3 projectPicture(vec2 p,vec2 ray,out float z){
-#ifdef PILI_EDGE_ASSIST
-    // The map describes the source, not the monitor pixel. Refine both
-    // eyes on this same bounded surface. Sampling only at p makes a
-    // slanted feature drift in the same direction in both eyes.
-    float base=projectComfort(textureLod(surfaceMap,p,0.).r);
-    base=projectComfort(textureLod(surfaceMap,bound(p+ray*base),0.).r);
-    base=projectComfort(textureLod(surfaceMap,bound(p+ray*base),0.).r);
-#ifdef PILI_SURFACE_ONLY
-    const float layers=0.;
-#else
-    float layers=singleRay!=0?0.:texelFetch(motionState,ivec2(0),0).r;
-#endif
-    if(layers<.001){
-        z=base;
-        return textureLod(movie,bound(p+ray*z),0.).rgb;
-    }
-#endif
     vec4 g=textureLod(field,p,0.);
     z=projectComfort(g.b);
     // The map checks the source. Check the other end of the inverse
@@ -840,13 +837,6 @@ vec3 projectPicture(vec2 p,vec2 ray,out float z){
         vec2 q=bound(p+ray*z);
         z=projectComfort(textureLod(field,q,0.).b+inside*textureLod(interiorMap,q,0.).g);
         rgb=textureLod(movie,bound(p+ray*z),0.).rgb;
-#ifdef PILI_EDGE_ASSIST
-        projectEdges(p,ray,g.r,rgb,z);
-        if(layers<.999){
-            z=mix(base,z,layers);
-            rgb=mix(textureLod(movie,bound(p+ray*z),0.).rgb,rgb,smoothstep(.76,1.,layers));
-        }
-#endif
     }else{
         // Each layer refines its own inverse at its own source position.
         // Both eyes use the same camera-space surface evidence.
@@ -861,12 +851,6 @@ vec3 projectPicture(vec2 p,vec2 ray,out float z){
         vec2 trust=1.-smoothstep(vec2(.14*span),vec2(.42*span),error);
         vec2 pair=mix(g.rg,vec2(nb.r,nf.g),trust);
         float nearD=projectComfort(pair.g),farD=projectComfort(pair.r);
-#ifdef PILI_EDGE_ASSIST
-        // Bring sampling positions together before withdrawing the far
-        // layer. Fading two fully separated pictures leaves a double edge.
-        nearD=mix(base,nearD,layers);
-        farD=mix(base,farD,layers);
-#endif
         f=bound(p+ray*nearD);
         b=bound(p+ray*farD);
         vec4 fore=textureLod(front,f,0.);
@@ -879,9 +863,6 @@ vec3 projectPicture(vec2 p,vec2 ray,out float z){
         if(fore.a>.999){
             float dz=inside*textureLod(interiorMap,f,0.).r;
             float detail=projectComfort(pair.g+trust.y*dz);
-#ifdef PILI_EDGE_ASSIST
-            detail=mix(base,detail,layers);
-#endif
             rgb=textureLod(movie,bound(p+ray*detail),0.).rgb;
         }else{
             vec3 back=textureLod(movie,b,0.).rgb;
@@ -892,31 +873,13 @@ vec3 projectPicture(vec2 p,vec2 ray,out float z){
             // the guarded background there even when coverage misses it.
             if(wall.a>.001 && (covered || (db.a>.1 && wall.a<.99)))
                 back=resolvedBackground(p,f,b,back,wall);
-#ifdef PILI_EDGE_ASSIST
-            if(phase.z>.5 && wall.a>.001)
-                back=assistedFill(p,f,b,df,db,pair,span,wall,back,fore);
-#endif
             rgb=fore.rgb+(1.-fore.a)*back;
         }
         z=mix(farD,nearD,fore.a);
-#ifdef PILI_EDGE_ASSIST
-        if(layers<.999){
-            // Do not alpha blend two complete exposures while changing
-            // projection. Keep a single ray through a transitional matte.
-            rgb=mix(textureLod(movie,bound(p+ray*z),0.).rgb,rgb,smoothstep(.70,1.,layers));
-        }
-        if(layers>.8){
-            vec3 edge=rgb;
-            float edgeZ=z;
-            projectEdges(p,ray,g.r,edge,edgeZ);
-            float amount=smoothstep(.8,1.,layers);
-            rgb=mix(rgb,edge,amount);
-            z=mix(z,edgeZ,amount);
-        }
-#endif
     }
     return rgb;
 }
+#endif
 void main(){
     vec2 p=rect.xy+uv*rect.zw;
     vec2 fade=smoothstep(vec2(0.),edgeFade,min(uv,1.-uv));
@@ -929,7 +892,7 @@ void main(){
     }
     float offset=uProjection.x;
     vec2 ray=vec2(offset+parallax.x,-parallax.y)*rect.zw;
-#ifdef PILI_EDGE_ASSIST
+#ifdef PILI_CAMERA_SURFACE
     // Burned-in lettering is part of the source. Bring the two sampling
     // positions together around it. Blending shifted and unshifted RGB
     // here can make a second image of every edge behind the text.

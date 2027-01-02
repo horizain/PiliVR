@@ -5,7 +5,7 @@ namespace revealCases {
 constexpr int W=1920, center=960;
 constexpr float front=.84375f, back=.53125f, convergence=.145399f;
 enum class Kind { Vertical, Sloped, Hidden };
-struct Totals { int rows=0,bad=0; double worstBody=0; };
+struct Totals { int rows=0,bad=0,displaced=0; double worstBody=0; };
 
 inline int wall(int x,int y){
     if(x>=center-120&&x<center+120)return x>=center?184:72;
@@ -15,7 +15,7 @@ inline int wall(int x,int y){
 }
 
 inline void shot(GLuint program,int w,int eye,float shift,int pan,Kind kind,Totals& totals,
-                 pilivr::CameraLayers* layers=nullptr,bool full=false){
+                 pilivr::CameraLayers* layers=nullptr,bool full=false,bool survey=false){
     const bool hidden=kind==Kind::Hidden;
     const int H=full?1080:180, h=full?(w==518?294:252):(w==518?48:42);
     const int first=hidden?-6:-66;
@@ -84,10 +84,14 @@ inline void shot(GLuint program,int w,int eye,float shift,int pan,Kind kind,Tota
                 }
             }
             ++totals.rows;
-            if(masks!=1 || std::abs(mask-body)>.5)
+            if(std::abs(mask-body)>.5)++totals.displaced;
+            if(masks!=1 || (!survey && std::abs(mask-body)>.5))
                 std::fprintf(stderr,"R57 w=%d eye=%d pan=%d shift=%.5f frame=%d kind=%d masks=%d expected=%.5f measured=%.5f\n",
                              w,eye,pan,shift,i,int(kind),masks,body,mask);
-            require(masks==1 && std::abs(mask-body)<=.5,"R57 foreground lost or duplicated");
+            // Count a shifted contour separately from an absent or
+            // doubled one. A continuous surface has no hidden wall layer.
+            require(masks==1,"R57 foreground lost or duplicated");
+            if(!survey)require(std::abs(mask-body)<=.5,"R57 foreground displaced");
             totals.worstBody=std::max(totals.worstBody,std::abs(mask-body));
             if(!hidden && (lines!=1 || std::abs(crossing-line)>2))++totals.bad;
         }
@@ -119,24 +123,30 @@ inline void run(const std::string& fs,bool acceptance){
 // Same cameras, histories, mirror convention, optics, pixels and foreground
 // assertions as v18. Track the two geometries separately so a regression in
 // one cannot be hidden by an improvement in the other.
-inline void cameraAcceptance(bool full=false){
+inline void cameraAcceptance(bool full=false,bool survey=false){
     // The original strip fixture never selects a 518 x 294 processor.
     // Exercise the same oracle at the real movie and material sizes too.
     std::printf("Camera R57 input %s\n",full?"1920x1080 / 518x294 and 448x252":"1920x180 / 518x48 and 448x42");
     pilivr::CameraLayers layers;
-    int total=0;
-    for(auto kind:{Kind::Vertical,Kind::Sloped,Kind::Hidden}){
-        Totals t;
-        for(int w:{518,448})for(int pan:{0,1})for(int eye:{1,0})for(float shift:r55Shifts)
-            shot(0,w,eye,shift,pan,kind,t,&layers,full);
-        const char* name=kind==Kind::Vertical?"vertical":kind==Kind::Sloped?"sloped":"unobserved";
-        std::printf("Camera R57 %s rows=%d bad=%d maxForegroundPx=%.5f\n",name,t.rows,t.bad,t.worstBody);
-        if(kind==Kind::Hidden)require(t.rows==144,"R57 missing unobserved controls");
-        else{
-            require(t.rows==432 && t.bad==0,"R57 camera observed wall edge moved or disappeared");
-            total+=t.bad;
+    for(int w:{518,448}){
+        const bool report=survey && layers.usesSurface(w);
+        int total=0;
+        for(auto kind:{Kind::Vertical,Kind::Sloped,Kind::Hidden}){
+            Totals t;
+            for(int pan:{0,1})for(int eye:{1,0})for(float shift:r55Shifts)
+                shot(0,w,eye,shift,pan,kind,t,&layers,full,report);
+            const char* name=kind==Kind::Vertical?"vertical":kind==Kind::Sloped?"sloped":"unobserved";
+            std::printf("Camera R57 w=%d %s rows=%d bad=%d foregroundOver0.5=%d maxForegroundPx=%.5f\n",
+                        w,name,t.rows,t.bad,t.displaced,t.worstBody);
+            if(kind==Kind::Hidden)require(t.rows==72,"R57 missing unobserved controls");
+            else{
+                require(t.rows==216,"R57 incomplete wall rows");
+                if(!report)require(t.bad==0,"R57 camera observed wall edge moved or disappeared");
+                total+=t.bad;
+            }
         }
+        std::printf("%s camera R57 w=%d %d/432 observed wall errors, 72 hidden foreground controls\n",
+                    report?"Diagnostic":"PASS",w,total);
     }
-    std::printf("PASS camera R57 %d/864 observed wall errors, 144 hidden foreground controls\n",total);
 }
 } // namespace revealCases

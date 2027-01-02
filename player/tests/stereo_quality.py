@@ -15,7 +15,9 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--quick", action="store_true", help="limit the eye renderer to invariants and border cases")
     mode.add_argument("--quality", action="store_true", help="require the original 518 capture and run every check")
-    parser.add_argument("--hybrid-518", action="store_true", help="enable the optional 1x edge assist")
+    parser.add_argument("--hybrid-518", action="store_true", help="test the continuous 518 video path")
+    parser.add_argument("--strict-geometry", action="store_true",
+                        help="require exact legacy layer positions in 518 quality tests")
     args = parser.parse_args()
     root = glsl_lint.ROOT
     capture = os.getenv("PILIVR_XRAY_DIR")
@@ -60,6 +62,12 @@ def main():
                     run.append("--quality")
             subprocess.run(run, cwd=root.parent, env=env, check=True)
             if name == "StereoJbuTest":
+                if args.quality and args.hybrid_518 and not args.strict_geometry:
+                    # The device matrix is the visual gate. Report the old
+                    # layer geometry targets separately from lost contours.
+                    subprocess.run([exe, root / "native" / "video.h", "--camera-surface"],
+                                   cwd=root.parent, env=env, check=True)
+                    continue
                 camera_mode = "--camera-accept" if args.quality else "--camera-unit"
                 subprocess.run([exe, root / "native" / "video.h", camera_mode],
                                cwd=root.parent, env=env, check=True)

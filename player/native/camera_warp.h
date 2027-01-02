@@ -1,10 +1,9 @@
 #pragma once
 
-// Keep one source coordinate per output pixel for compact video, high-rate
-// frames and moving shots. Build the map once at 259 x 147 from the same
-// recurrent 518 x 294 material for both eyes and all three strengths.
-// History stabilizes depth only. Both eyes receive current video colour,
-// including when a single depth observation spans two frames.
+// One shared projection for every 518 frame. The full 518 x 294 recurrent
+// material drives a 259 x 147 displacement grid, independent of pose and
+// strength. History stabilizes depth only. Eye colours are always sampled
+// from the current picture, even if two pictures share a depth estimate.
 namespace pilivr::camera {
 
 // Preserve the depth of a narrow subject. A tilted average is less
@@ -101,41 +100,42 @@ void main(){
 // link crossed. The first vertical pass also averages the horizontal
 // costs. After horizontal propagation, restore vertical continuity along
 // visible edges. Each eye samples the same final field.
-// Mode 2 projects the displayed field back onto the horizontal slope
-// bound after temporal filtering. Depth is in [.5,1], so no sample
-// beyond floor(.5 / .037) = 13 links can affect either bound.
+// After transporting history, limit vertical shear (3) then horizontal
+// compression (2) on the display map. Depth spans at most .5 and the
+// smaller slope is .037, so locations beyond 13 links cannot contribute.
 inline constexpr char warpEnvelope[]=R"glsl(#version 310 es
 precision highp float;
 precision highp int;
 layout(local_size_x=8,local_size_y=8) in;
 layout(binding=0) uniform highp sampler2D field;
-layout(location=0) uniform int horizontal;
+layout(location=0) uniform int pass;
 layout(rgba16f,binding=0) writeonly uniform highp image2D result;
 void main(){
     ivec2 i=ivec2(gl_GlobalInvocationID.xy),size=imageSize(result);
     if(any(greaterThanEqual(i,size)))return;
     vec4 pixel=texelFetch(field,i,0);
     vec3 here=pixel.rgb;
-    if(horizontal==2){
-        // A matched region can move as a unit while its neighbour is new.
-        // Re-establish ordering after temporal transport. Both envelopes
-        // have the original maximum X slope. Their midpoint does not
-        // favour either the near or the far side of an unsupported edge.
-        const float slope=.004+.033;
+    if(pass>=2){
+        ivec2 axis=pass==2?ivec2(1,0):ivec2(0,1);
+        // A moving object can travel farther than the wall behind it.
+        // Limit vertical jumps by trimming the nearer side only. Raising
+        // the wall to meet the hand would bend a stationary upright line.
+        // The final symmetric X projection preserves the Y bound.
+        float slope=pass==2?.037:.05;
         float upper=here.x,lower=here.x;
         for(int k=1;k<=13;++k){
             float cost=slope*float(k);
-            float a=texelFetch(field,ivec2(max(0,i.x-k),i.y),0).r;
-            float b=texelFetch(field,ivec2(min(size.x-1,i.x+k),i.y),0).r;
+            float a=texelFetch(field,max(ivec2(0),i-k*axis),0).r;
+            float b=texelFetch(field,min(size-1,i+k*axis),0).r;
             upper=max(upper,max(a,b)-cost);
             lower=min(lower,min(a,b)+cost);
         }
-        imageStore(result,i,vec4(.5*(upper+lower),here.gb,1.));
+        imageStore(result,i,vec4(pass==2?.5*(upper+lower):lower,here.gb,1.));
         return;
     }
     float z=here.x;
     vec2 crossSlope=vec2(1.,here.y);
-    ivec2 delta=horizontal!=0?ivec2(1,0):ivec2(0,1);
+    ivec2 delta=pass==1?ivec2(1,0):ivec2(0,1);
     // At 259 x 147 this covers the full height and exceeds the
     // distance to the horizontal cost limit (.5 / .004).
     for(int s=-1;s<=1;s+=2){
@@ -145,7 +145,7 @@ void main(){
             ivec2 j=i+s*k*delta;
             if(any(lessThan(j,ivec2(0)))||any(greaterThanEqual(j,size)))break;
             vec3 v=texelFetch(field,j,0).rgb;
-            if(horizontal!=0)cost+=.5*(prev.g+v.g);
+            if(pass==1)cost+=.5*(prev.g+v.g);
             else{
                 cost+=s>0?prev.b:v.b;
                 if(k<=9)crossSlope+=exp2(-.08*float(k*k))*vec2(1.,v.g);
@@ -206,71 +206,6 @@ void main(){
     // the final horizontal slope limit and keep it out of history.
     imageStore(result,i,vec4(clamp(d+transient,max(.5,here.a),1.),here.gba));
     imageStore(nextFrame,i,vec4(sampleRGB(i,stepUV),d));
-}
-)glsl";
-
-// One shared confidence for both eyes. Stratify the samples so a thin
-// moving line cannot switch a complete frame by crossing a grid column.
-// Use colour and depth together. A moving subtitle over a stable depth
-// field, or noisy depth on a still picture, should not trigger a change.
-inline constexpr char warpActivity[]=R"glsl(#version 310 es
-precision highp float;
-precision highp int;
-layout(local_size_x=16,local_size_y=8) in;
-layout(binding=0) uniform highp sampler2D material;
-layout(binding=1) uniform highp sampler2D movie;
-layout(binding=2) uniform highp sampler2D lastState;
-layout(binding=3) uniform highp sampler2D lastSamples;
-layout(location=0) uniform float elapsed;
-layout(location=1) uniform vec4 rect;
-layout(rgba16f,binding=0) writeonly uniform highp image2D state;
-layout(rgba16f,binding=1) writeonly uniform highp image2D samples;
-layout(std430,binding=1) writeonly buffer Choice { highp uint sleeping; };
-layout(location=2) uniform int probe;
-shared highp vec3 block[128];
-void main(){
-    int idx=int(gl_LocalInvocationIndex);
-    vec3 count=vec3(0.);
-    for(int k=idx;k<4096;k+=128){
-        ivec2 ij=ivec2(k%64,k/64);
-        vec2 jitter=fract(.5+vec2(ij.yx)*vec2(.61803399,.41421356));
-        vec2 p=mix(rect.xy,rect.zw,(vec2(ij)+jitter)/64.);
-        vec4 cur=vec4(textureLod(movie,p,0.).rgb,textureLod(material,p,0.).b);
-        if(elapsed>0.){
-            vec4 diff=abs(texelFetch(lastSamples,ij,0)-cur);
-            float c=smoothstep(.036,.10,max(diff.r,max(diff.g,diff.b)));
-            float z=smoothstep(.023,.089,diff.a);
-            count+=vec3(c,z,c*z);
-        }
-        imageStore(samples,ij,cur);
-    }
-    block[idx]=count;
-    barrier();
-    for(int k=64;k>0;k/=2){
-        if(idx<k)block[idx]+=block[idx+k];
-        barrier();
-    }
-    if(idx==0){
-        vec3 dev=block[0]/4096.;
-        float weight=1.,activity=0.;
-        if(elapsed>0.){
-            vec4 last=texelFetch(lastState,ivec2(0),0);
-            // A local change in brightness is not enough to invalidate the
-            // whole background. Compare colour changes that also move in
-            // depth with the remaining colour changes. Keep broad camera
-            // motion responsive even when the overlap is sparse.
-            float joint=dev.z;
-            float colourOnly=max(0.,dev.x-joint);
-            float coupled=min(1.,joint/max(colourOnly,1./4096.));
-            float motion=joint*max(dev.x,coupled)*clamp(.0333/elapsed,.35,2.);
-            activity=mix(min(.048,motion),last.z,exp2(-elapsed/.10));
-            // After a release the colour history will stop advancing.
-            // Only a fresh shot can safely start observing the wall again.
-            if(activity>.005 || last.x<1.)weight=max(0.,last.x-elapsed/.135);
-        }
-        imageStore(state,ivec2(0),vec4(weight,dev.x,activity,dev.z));
-        if(probe!=0)sleeping=weight<=0.?1u:0u;
-    }
 }
 )glsl";
 
