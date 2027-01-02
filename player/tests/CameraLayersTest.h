@@ -906,13 +906,14 @@ inline void interruptedBars(){
     for(bool side:{false,true}){
         int n=side?w:h,bar=n/8;
         std::vector<uint8_t> rgb(w*h*4,255);
-        auto paint=[&](int before,int after,bool text){
+        auto paint=[&](int before,int after,bool text,bool dense=false){
             for(int y=0;y<h;++y)for(int x=0;x<w;++x){
                 int i=side?x:y,j=side?y:x;
                 int value=x<w/2?55:190;
                 if(i<before || i>=n-after){
                     const int d=std::min(i,n-1-i);
-                    bool ink=text && d>=9 && d<bar-7 && j>=32 && j<136 && j%7<5;
+                    bool mark=dense ? (i>=n-after && j%7<5) : (j>=32 && j<136 && j%7<5);
+                    bool ink=text && d>=9 && d<bar-7 && mark;
                     value=ink?224:8;
                 }
                 std::fill_n(rgb.data()+4*(y*w+x),3,uint8_t(value));
@@ -923,8 +924,10 @@ inline void interruptedBars(){
         require(!one.hasPillarbox && !one.hasLetterbox,"one dark edge treated as two bars");
         const auto offset=paint(bar,bar+8,false);
         require((side?offset.x1:offset.y1)==n-bar-8,"real asymmetric bars resized");
-        const auto box=paint(bar,bar,true);
-        require((side?box.x0:box.y0)==bar && (side?box.x1:box.y1)==n-bar,"lettering split a bar");
+        const auto sparse=paint(bar,bar,true);
+        require((side?sparse.x0:sparse.y0)==bar && (side?sparse.x1:sparse.y1)==n-bar,"sparse lettering split a bar");
+        const auto box=paint(bar,bar,true,true);
+        require((side?box.x0:box.y0)==bar && (side?box.x1:box.y1)==n-bar,"dense lettering split a bar");
         const GLuint movie=createTexture2D(w,h,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,rgb.data());
         pilivr::CameraInput f{movie,depth,w,h,w,h,0,1,true};
         f.active={float(box.x0)/w,float(box.y0)/h,float(box.x1)/w,float(box.y1)/h};

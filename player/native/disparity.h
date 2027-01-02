@@ -182,10 +182,13 @@ inline ActiveFrameRect detectActiveFrameRGBA(const uint8_t* rgba,int w,int h){
 #ifdef PILI_HYBRID_518
         // A logo or an outlined subtitle can interrupt the dark run. Cutting
         // through the lettering leaves half of it at zero disparity. Only
-        // extend a pair across sparse marks if black resumes on both sides
-        // and the two broad picture edges agree to within one grid cell.
+        // extend across marks if black resumes on both sides and the
+        // picture edges agree to within one cell. Start the paired search
+        // at the longer dark run (minus that tolerance). An entire line of
+        // text can cover more samples than the picture edge itself.
         if(w==518 && h==294){
-            int lo=first,hi=end;
+            const int inset=std::max(first,extent-end)-1;
+            int lo=std::max(first,inset),hi=std::min(end,extent-inset);
             while(lo<limit && signal(lo)*2<samples) ++lo;
             while(hi>extent-limit && signal(hi-1)*2<samples) --hi;
             if((lo==first && hi==end) || lo==limit || hi==extent-limit ||
