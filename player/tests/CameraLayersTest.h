@@ -946,6 +946,55 @@ inline void thinProjection(){
     std::puts("PASS camera thin foreground, both eyes, mirrored RGB and two strengths");
 }
 
+// Sparse lettering in the black border must not become the start of
+// the moving picture. Check detection and both projected eyes together.
+inline void interruptedBars(){
+    constexpr int w=518,h=294;
+    CameraLayers renderer;
+    auto depth=layeredDepth(w,h,[](int,int){return .89f;});
+    for(bool side:{false,true}){
+        int n=side?w:h,bar=n/8;
+        std::vector<uint8_t> rgb(w*h*4,255);
+        auto paint=[&](int before,int after,bool text){
+            for(int y=0;y<h;++y)for(int x=0;x<w;++x){
+                int i=side?x:y,j=side?y:x;
+                int value=x<w/2?55:190;
+                if(i<before || i>=n-after){
+                    const int d=std::min(i,n-1-i);
+                    bool ink=text && d>=9 && d<bar-7 && j>=32 && j<136 && j%7<5;
+                    value=ink?224:8;
+                }
+                std::fill_n(rgb.data()+4*(y*w+x),3,uint8_t(value));
+            }
+            return detectActiveFrameRGBA(rgb.data(),w,h);
+        };
+        const auto one=paint(bar,0,true);
+        require(!one.hasPillarbox && !one.hasLetterbox,"one dark edge treated as two bars");
+        const auto offset=paint(bar,bar+8,false);
+        require((side?offset.x1:offset.y1)==n-bar-8,"real asymmetric bars resized");
+        const auto box=paint(bar,bar,true);
+        require((side?box.x0:box.y0)==bar && (side?box.x1:box.y1)==n-bar,"lettering split a bar");
+        const GLuint movie=createTexture2D(w,h,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,rgb.data());
+        pilivr::CameraInput f{movie,depth,w,h,w,h,0,1,true};
+        f.active={float(box.x0)/w,float(box.y0)/h,float(box.x1)/w,float(box.y1)/h};
+        require(renderer.prepare(f),"prepare text in bars");
+        for(float strength:{.014f,.023f,.036f}){
+            auto eyes=draw(renderer,movie,w,h,strength,.14f);
+            for(int y=0;y<h;++y)for(int x=0;x<w;++x){
+                int i=side?x:y;
+                if(i>=bar && i<n-bar)continue;
+                for(int e:{0,1})
+                    require(std::abs(wavePixel(eyes,w,e,x,y)[0]-rgb[4*(y*w+x)])<=1,"bar lettering moved");
+            }
+            auto a=wavePixel(eyes,w,0,w/2,h/2),b=wavePixel(eyes,w,1,w/2,h/2);
+            require(std::abs(a[0]-b[0])>100,"bar protection flattened the picture");
+        }
+        glDeleteTextures(1,&movie);
+    }
+    glDeleteTextures(1,&depth);
+    std::puts("PASS 518 letterbox and pillarbox text at all strengths");
+}
+
 // A linear red ramp is a ruler. A fold in the inverse produces a
 // backwards step in the rendered eye. Green is a frame tag: sampling
 // colour from history would leave the old tag in the new picture.
@@ -1397,6 +1446,7 @@ inline void unit(){
     structureEvidence();
     thinProjection();
     edgeDispatch();
+    interruptedBars();
     singleRayProjection();
     rigidEdge();
     interruptedLine();

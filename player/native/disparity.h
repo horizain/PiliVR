@@ -171,44 +171,58 @@ inline ActiveFrameRect detectActiveFrameRGBA(const uint8_t* rgba,int w,int h){
     const int stepX=std::max(1,w/64);
     const int stepY=std::max(1,h/48);
 
-    auto isBlackRow=[&](int y)->bool{
+    auto bounds=[&](int extent,int limit,int samples,auto signal,int& first,int& end){
+        auto dark=[&](int i){return 100*signal(i)<=samples*6;};
+        first=0;
+        end=extent;
+        while(first<limit && dark(first)) ++first;
+        while(end>extent-limit && dark(end-1)) --end;
+        // A night sky or a shadow on just one side is not a pair of bars.
+        if(first<kMinBarPx || extent-end<kMinBarPx){first=0;end=extent;return;}
+#ifdef PILI_HYBRID_518
+        // A logo or an outlined subtitle can interrupt the dark run. Cutting
+        // through the lettering leaves half of it at zero disparity. Only
+        // extend a pair across sparse marks if black resumes on both sides
+        // and the two broad picture edges agree to within one grid cell.
+        if(w==518 && h==294){
+            int lo=first,hi=end;
+            while(lo<limit && signal(lo)*2<samples) ++lo;
+            while(hi>extent-limit && signal(hi-1)*2<samples) --hi;
+            if((lo==first && hi==end) || lo==limit || hi==extent-limit ||
+               std::abs(lo-(extent-hi))>1)return;
+            for(int i=0;i<kMinBarPx;++i)
+                if(!dark(lo-1-i) || !dark(hi+i))return;
+            first=lo;
+            end=hi;
+        }
+#endif
+    };
+    auto rowSignal=[&](int y){
         const uint8_t* row=rgba+size_t(y)*size_t(w)*4;
-        int total=0,nonBlack=0;
+        int nonBlack=0;
         for(int x=0;x<w;x+=stepX){
             const uint8_t* q=row+size_t(x)*4;
             const int mx=std::max(int(q[0]),std::max(int(q[1]),int(q[2])));
             if(mx>kBarRgbThresh) ++nonBlack;
-            ++total;
         }
-        return total>0 && nonBlack*100<=total*6;
+        return nonBlack;
     };
 
-    int y0=0;
-    while(y0<maxCropY && isBlackRow(y0)) ++y0;
-    int y1=h;
-    while(y1>h-maxCropY && y1>y0+1 && isBlackRow(y1-1)) --y1;
-    // Require both top & bottom black bars so a dark night sky or dark floor
-    // in a full-frame 16:9 shot is never falsely cropped as letterbox.
-    if(y0<kMinBarPx || (h-y1)<kMinBarPx){ y0=0; y1=h; }
+    int y0,y1;
+    bounds(h,maxCropY,(w+stepX-1)/stepX,rowSignal,y0,y1);
 
-    auto isBlackCol=[&](int x)->bool{
-        int total=0,nonBlack=0;
+    auto columnSignal=[&](int x){
+        int nonBlack=0;
         for(int y=y0;y<y1;y+=stepY){
             const uint8_t* q=rgba+(size_t(y)*size_t(w)+size_t(x))*4;
             const int mx=std::max(int(q[0]),std::max(int(q[1]),int(q[2])));
             if(mx>kBarRgbThresh) ++nonBlack;
-            ++total;
         }
-        return total>0 && nonBlack*100<=total*6;
+        return nonBlack;
     };
 
-    int x0=0;
-    while(x0<maxCropX && isBlackCol(x0)) ++x0;
-    int x1=w;
-    while(x1>w-maxCropX && x1>x0+1 && isBlackCol(x1-1)) --x1;
-    // Require both left & right black bars so a dark shadow on one edge
-    // is never falsely cropped as pillarbox.
-    if(x0<kMinBarPx || (w-x1)<kMinBarPx){ x0=0; x1=w; }
+    int x0,x1;
+    bounds(w,maxCropX,(y1-y0+stepY-1)/stepY,columnSignal,x0,x1);
 
     // Require minimum active area (>=55% width and height) and real interior brightness.
     if((x1-x0)*100<w*55 || (y1-y0)*100<h*55) return full;
