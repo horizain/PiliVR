@@ -90,6 +90,9 @@ void main(){
 // link crossed. The first vertical pass also averages the horizontal
 // costs. After horizontal propagation, restore vertical continuity along
 // visible edges. Each eye samples the same final field.
+// Mode 2 projects the displayed field back onto the horizontal slope
+// bound after temporal filtering. Depth is in [.5,1], so no sample
+// beyond floor(.5 / .037) = 13 links can affect either bound.
 inline constexpr char warpEnvelope[]=R"glsl(#version 310 es
 precision highp float;
 precision highp int;
@@ -101,6 +104,23 @@ void main(){
     ivec2 i=ivec2(gl_GlobalInvocationID.xy),size=imageSize(result);
     if(any(greaterThanEqual(i,size)))return;
     vec3 here=texelFetch(field,i,0).rgb;
+    if(horizontal==2){
+        // A matched region can move as a unit while its neighbour is new.
+        // Re-establish ordering after temporal transport. Both envelopes
+        // have the original maximum X slope. Their midpoint does not
+        // favour either the near or the far side of an unsupported edge.
+        const float slope=.004+.033;
+        float upper=here.x,lower=here.x;
+        for(int k=1;k<=13;++k){
+            float cost=slope*float(k);
+            float a=texelFetch(field,ivec2(max(0,i.x-k),i.y),0).r;
+            float b=texelFetch(field,ivec2(min(size.x-1,i.x+k),i.y),0).r;
+            upper=max(upper,max(a,b)-cost);
+            lower=min(lower,min(a,b)+cost);
+        }
+        imageStore(result,i,vec4(.5*(upper+lower),here.gb,1.));
+        return;
+    }
     float z=here.x;
     vec2 crossSlope=vec2(1.,here.y);
     ivec2 delta=horizontal!=0?ivec2(1,0):ivec2(0,1);
@@ -157,8 +177,10 @@ void main(){
             vec4 past=texelFetch(previous,j,0);
             vec3 diff=abs(sampleRGB(j,stepUV)-past.rgb);
             float agree=1.-smoothstep(.016,.075,max(diff.x,max(diff.y,diff.z)));
-            float error=clamp(past.a-texelFetch(spatial,j,0).r,-.115,.115);
-            sum+=exp2(-.42*float(x*x+y*y))*vec4(1.,agree,agree*error,error);
+            float error=past.a-texelFetch(spatial,j,0).r;
+            // Only an unregistered sample needs the motion bound. Clipping
+            // a matched residual lets a changing foreground pull a still wall.
+            sum+=exp2(-.42*float(x*x+y*y))*vec4(1.,agree,agree*error,clamp(error,-.115,.115));
         }
         // Only matching colour can carry a depth correction into history.
         // During motion, soften a step over one nominal 30 Hz depth interval.
@@ -168,7 +190,7 @@ void main(){
         d+=exp2(-elapsed/.42)*sum.z/max(.05,sum.y)*keep;
         transient=exp2(-elapsed*30.)*sum.w/sum.x*(1.-keep);
     }
-    imageStore(result,i,vec4(d+transient,here.gba));
+    imageStore(result,i,vec4(clamp(d+transient,.5,1.),here.gba));
     imageStore(nextFrame,i,vec4(sampleRGB(i,stepUV),d));
 }
 )glsl";

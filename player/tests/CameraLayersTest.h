@@ -1091,6 +1091,58 @@ inline void singleRayProjection(){
     std::puts("PASS camera single ray order, strength, history, cut, duplicate, gap and overlay");
 }
 
+// The depth support for an entire strip changes when an occluder moves
+// out of the way. The left hand part stays visible. Retaining its depth
+// must not reverse the horizontal ramp where the new colour starts.
+inline void stationaryReveal(){
+    constexpr int W=864,H=480,w=518,h=294;
+    auto movie=[](bool moved){
+        std::vector<uint8_t> pixels(4*W*H,255);
+        for(int y=0;y<H;++y)for(int x=0;x<W;++x){
+            auto* p=pixels.data()+4*(y*W+x);
+            p[0]=uint8_t(std::clamp(128+2*(x-W/2),0,255));
+            p[1]=(moved && x>=W/2)?205:45;
+            p[2]=std::abs(x-W/4)<3?0:255;
+        }
+        return createTexture2D(W,H,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,pixels.data());
+    };
+    auto a=movie(false),b=movie(true);
+    auto near=layeredDepth(w,h,[](int,int){return .96f;});
+    auto far=layeredDepth(w,h,[](int,int){return .52f;});
+    CameraLayers layers;
+    pilivr::CameraInput frame{a,near,W,H,w,h,0,1,true};
+    require(layers.prepare(frame),"stationary wall");
+    constexpr float shift=.048f;
+    auto before=draw(layers,a,W,H,shift,.15f);
+    frame={b,far,W,H,w,h,16666667,2,false};
+    require(layers.prepare(frame),"revealed wall");
+    auto after=draw(layers,b,W,H,shift,.15f);
+    double worst=0.;
+    int drop=0;
+    for(int eye=0;eye<2;++eye){
+        for(int y=60;y<H-60;y+=37){
+            auto at=[&](int x){return ((2*y+eye)*W+x)*4;};
+            auto center=[&](const std::vector<uint8_t>& view){
+                double mass=0.,sum=0.;
+                for(int x=W/4-32;x<=W/4+32;++x){
+                    double m=255-view[at(x)+2];
+                    mass+=m;sum+=x*m;
+                }
+                require(mass>900.,"lost wall marker");
+                return sum/mass;
+            };
+            worst=std::max(worst,std::abs(center(after)-center(before)));
+            for(int x=W/2-64;x<W/2+64;++x)
+                drop=std::max(drop,int(after[at(x)])-int(after[at(x+1)]));
+        }
+    }
+    for(auto tex:{a,b,near,far})glDeleteTextures(1,&tex);
+    checkGl("stationary reveal");
+    std::printf("stationary wall step %.3f, horizontal ramp reversal %d\n",worst,drop);
+    require(worst<2.,"a change elsewhere moved the stationary wall");
+    require(drop<=1,"the newly visible boundary folded");
+}
+
 inline void rigidEdge(){
     // A foreground band crosses a door frame. The dark mullion remains
     // visible above and below the occluder. A second foreground stripe
@@ -1593,6 +1645,7 @@ inline void unit(){
     edgeDispatch();
     interruptedBars();
     singleRayProjection();
+    stationaryReveal();
     rigidEdge();
     interruptedLine();
     wallAboveSubject();

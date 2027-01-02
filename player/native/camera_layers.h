@@ -204,7 +204,12 @@ class CameraLayers {
             write(scratch,nx,ny,GL_RGBA16F);
             output(0);
             std::swap(history[0],history[1]);
-            std::swap(surface,scratch);
+            // Keep the projection constraint out of history. It belongs to
+            // the displayed surface only, like the one-picture transient.
+            glUseProgram(envelope);
+            bind(0,scratch);
+            glUniform1i(0,2);
+            write(surface,nx,ny,GL_RGBA16F);
         }
     } warp;
     GLuint pStructure=0,pEdgeEyes=0,pSurface=0;
