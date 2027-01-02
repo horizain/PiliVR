@@ -45,7 +45,7 @@ class CameraLayers {
     // The physical surface is independent of the preset, eye and pose.
     // prepare() advances it once per real picture, draw() only samples it.
     struct Warp {
-        GLuint horizontal=0,posts=0,vertical=0,temporal=0,limitX=0,limitY=0,activity=0;
+        GLuint horizontal=0,support=0,envelope=0,temporal=0,activity=0;
         GLuint surface=0,scratch=0,history[2]{},state[2]{},samples[2]{};
         // Once the shot has faded to a single surface there is no
         // reason to keep constructing the unobserved wall. Request one
@@ -82,24 +82,19 @@ class CameraLayers {
         bool compile(){
             auto cs=DisparityGpu::compileCompute;
             horizontal=cs(camera::warpHorizontal,"camera horizontal",nullptr);
-            posts=cs(camera::warpPosts,"camera uprights",nullptr);
-            vertical=cs(camera::warpVertical,"camera vertical",nullptr);
+            support=cs(camera::warpSupport,"camera surface support",nullptr);
+            envelope=cs(camera::warpEnvelope,"camera surface envelope",nullptr);
             temporal=cs(camera::warpTemporal,"camera temporal",nullptr);
-            limitX=cs(camera::warpLimitX,"camera slope X",nullptr);
-            limitY=cs(camera::warpLimitY,"camera slope Y",nullptr);
             activity=cs(camera::warpActivity,"camera activity",nullptr);
-            return horizontal && posts && vertical && temporal && limitX && limitY && activity;
+            return horizontal && support && envelope && temporal && activity;
         }
         void release(){
-            for(auto id:{horizontal,posts,vertical,temporal,limitX,limitY,activity})
+            for(auto id:{horizontal,support,envelope,temporal,activity})
                 if(id)glDeleteProgram(id);
-            horizontal=posts=vertical=temporal=limitX=limitY=activity=0;
+            horizontal=support=envelope=temporal=activity=0;
         }
         bool allocate(int w,int h,bool single){
-            // Two tail rows per history hold post support and the two
-            // endpoint depths. The colour pass writes just the picture.
-            for(auto& dst:history)if(!(dst=make(w/2,h/2+2,GL_RGBA16F)))return false;
-            for(auto dst:{&surface,&scratch})
+            for(auto dst:{&surface,&scratch,&history[0],&history[1]})
                 if(!(*dst=make(w/2,h/2,GL_RGBA16F)))return false;
             if(!single){
                 glGenBuffers(1,&choice);
@@ -154,29 +149,31 @@ class CameraLayers {
             glUseProgram(horizontal);
             glUniform4fv(0,1,frame.active.data());
             write(surface,nx,ny,GL_RGBA16F);
-            // Measure the post before accumulating the new RGB history.
-            glUseProgram(posts);
-            bind(0,surface);bind(1,history[0]);
-            glUniform1f(1,elapsed);
-            glUniform4fv(0,1,frame.active.data());
-            write(history[1],nx,1,GL_RGBA16F);
-            glUseProgram(vertical);
-            bind(1,history[1]);
-            glUniform4fv(0,1,frame.active.data());
+            glUseProgram(support);
+            bind(0,surface);
             write(scratch,nx,ny,GL_RGBA16F);
-            bind(1,frame.rgb);
+            // Both vertical sweeps use the same cost per link. The first
+            // keeps a narrow object from bending the line next to it. The
+            // second keeps horizontal propagation from undoing that work.
+            glUseProgram(envelope);
+            bind(0,scratch);
+            glUniform1i(0,0);
+            write(surface,nx,ny,GL_RGBA16F);
+            bind(0,surface);
+            glUniform1i(0,1);
+            write(scratch,nx,ny,GL_RGBA16F);
+            bind(0,scratch);
+            glUniform1i(0,0);
+            write(surface,nx,ny,GL_RGBA16F);
             glUseProgram(temporal);
-            bind(0,scratch);bind(2,history[0]);
+            bind(0,surface);bind(1,frame.rgb);bind(2,history[0]);
             glUniform4fv(0,1,frame.active.data());
             glUniform1f(1,elapsed);
             output(history[1]);
-            write(surface,nx,ny,GL_RGBA16F);
+            write(scratch,nx,ny,GL_RGBA16F);
             output(0);
             std::swap(history[0],history[1]);
-            glUseProgram(limitX);bind(0,surface);
-            write(scratch,nx,ny,GL_RGBA16F);
-            glUseProgram(limitY);bind(0,scratch);
-            write(surface,nx,ny,GL_RGBA16F);
+            std::swap(surface,scratch);
         }
     } warp;
     GLuint pStructure=0,pEdgeEyes=0,pSurface=0;

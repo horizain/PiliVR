@@ -1207,6 +1207,74 @@ inline void interruptedLine(){
     }
 }
 
+// A round subject moves in front of a two-tone wall. The top of the
+// seam is never covered. A straight but sliding seam still fails this test.
+// Measure both eyes separately, since their errors can cancel in the mean.
+inline void wallAboveSubject(){
+    constexpr int W=896,H=504,w=518,h=294,X=W/2,Y=H/2;
+    constexpr float gains[]={.014f,.023f,.036f};
+    double maxBend=0.,maxTravel=0.,worstSpan=1.e4,leastStep=1.e4;
+    CameraLayers layers;
+    double baseline[3][2]{};
+    for(int i=0;i<=10;++i){
+        int cx=X+(i-5)*31;
+        auto front=[&](int x,int y){
+            return (x-cx)*(x-cx)+(y-Y)*(y-Y)<85*85;
+        };
+        std::vector<uint8_t> src(4*W*H,255);
+        for(int y=0;y<H;++y)for(int x=0;x<W;++x){
+            uint8_t value=front(x,y)?(std::abs(x-cx)<4?220:27):(x<X?192:98);
+            auto* q=src.data()+4*(y*W+x);
+            q[0]=q[1]=q[2]=value;
+        }
+        auto rgb=createTexture2D(W,H,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,src.data());
+        auto depth=layeredDepth(w,h,[&](int x,int y){
+            return front((2*x+1)*W/(2*w),(2*y+1)*H/(2*h))?.89f:.53f;
+        });
+        pilivr::CameraInput f{rgb,depth,W,H,w,h,i*33333333LL,uint64_t(i+1),i==0};
+        require(layers.prepare(f),"wall with round object");
+        double previous=0.;
+        for(int l=0;l<3;++l){
+            auto eyes=draw(layers,rgb,W,H,gains[l],.15f);
+            double span=0.;
+            for(int e:{0,1}){
+                auto sample=[&](int x,int y){return int(wavePixel(eyes,W,e,x,y)[1]);};
+                double lo=1.e4,hi=-1.e4,mean=0.;
+                int count=0;
+                for(int y=35;y<Y-98;y+=2){
+                    double x=0.;
+                    for(int k=X-30;k<X+30;k++)
+                        x+=std::clamp((sample(k,y)-98)/94.,0.,1.);
+                    x-=30.;
+                    lo=std::min(lo,x);hi=std::max(hi,x);
+                    mean+=x;++count;
+                }
+                mean/=count;
+                if(!i)baseline[l][e]=mean;
+                maxTravel=std::max(maxTravel,std::abs(mean-baseline[l][e]));
+                maxBend=std::max(maxBend,hi-lo);
+                double mass=0.,pos=0.;
+                for(int dx=-27;dx<=27;++dx){
+                    double ink=std::max(0,sample(cx+dx,Y)-31);
+                    mass+=ink;pos+=ink*dx;
+                }
+                require(mass>690.,"missing foreground marker");
+                span+=(e?-1.:1.)*(pos/mass-mean);
+            }
+            worstSpan=std::min(worstSpan,span/(gains[l]*W));
+            leastStep=std::min(leastStep,span-previous);
+            previous=span;
+        }
+        glDeleteTextures(1,&rgb);
+        glDeleteTextures(1,&depth);
+    }
+    checkGl("wall above subject");
+    std::printf("Wall above subject bend=%.3f travel=%.3f depth=%.3f step=%.3f\n",
+                maxBend,maxTravel,worstSpan,leastStep);
+    require(maxBend<2. && maxTravel<3.,"wall moved with the subject");
+    require(worstSpan>.36 && leastStep>2.,"weak separation from wall");
+}
+
 inline void rateChange(){
     constexpr int W=1152,H=648,w=518,h=294;
     std::vector<uint8_t> pixels(W*H*4,255);
@@ -1487,6 +1555,7 @@ inline void unit(){
     singleRayProjection();
     rigidEdge();
     interruptedLine();
+    wallAboveSubject();
     rateChange();
     captionProjection();
     movingShot();
