@@ -79,6 +79,27 @@ void test(){
     checkBackground(detector,slide);
 
 #ifdef PILI_HYBRID_518
+    // The same two words stay on screen as a glint crosses either side.
+    // No history is available when the clip starts or after a seek.
+    Guide words(w*h*4,36);
+    for(int x:{w/2-24,w/2+24})title(words,x,228,2,239);
+    auto baseline=words;
+    const auto clean=detector.apply(baseline.data(),w,h);
+    assert(clean && clean.left<=w/2-40 && clean.right>=w/2+40);
+    for(int side:{-1,1})for(int length:{1,2}){
+        auto frame=words;
+        const int x=w/2+side*180;
+        block(frame,x,236,length,1,238);
+        const auto found=detector.apply(frame.data(),w,h);
+        assert(found.left==clean.left && found.right==clean.right);
+        assert(found.top==clean.top && found.bottom==clean.bottom);
+        block(frame,x,236,length,1,36);
+        assert(frame==baseline);
+        Guide empty(w*h*4,36);
+        block(empty,x,236,length,1,238);
+        checkBackground(detector,empty);
+    }
+
     // Broad, outlined two-line writing can briefly turn into three
     // lines while the middle line scrolls through. Gaps between
     // characters should not turn protection off for just that frame.

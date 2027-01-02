@@ -245,6 +245,17 @@ public:
                 columns[x]+=ink[(j-first)*w+x];
             int l=w,r=0,active=0,runs=0,dots=0;
             for(int x=0;x<w;x++)if(columns[x]){
+#ifdef PILI_HYBRID_518
+                // Independent highlights can be as bright as a letter.
+                // Only let a column set the width of a 518 line if the
+                // surrounding glyph-sized region supports a stroke.
+                if(w==518 && h==294 && columns[x]<=radius){
+                    int support=0;
+                    for(int k=std::max(0,x-height);k<=std::min(w-1,x+height) && support<=radius;++k)
+                        support+=columns[k];
+                    if(support<=radius)continue;
+                }
+#endif
                 if(!x||!columns[x-1])runs++;
                 l=std::min(l,x);r=x+1;
                 active++; dots+=columns[x];
