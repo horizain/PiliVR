@@ -9,6 +9,7 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace pilivr {
 
@@ -47,6 +48,36 @@ class CameraLayers {
     struct Warp {
         GLuint horizontal=0,support=0,envelope=0,temporal=0,activity=0;
         GLuint surface=0,scratch=0,history[2]{},state[2]{},samples[2]{};
+        // Frame-rate conversion can send one exposure at several timestamps.
+        // Compare with the last picture that built the surface, not the last
+        // sample received, so small changes cannot accumulate unnoticed.
+        std::vector<uint8_t> reference;
+        std::array<float,4> referenceRect{};
+        bool repeated(const CameraInput& frame,const std::vector<uint8_t>& rgba,bool valid){
+            if(rgba.size()!=4u*frame.depthW*frame.depthH){
+                reference.clear();
+                return false;
+            }
+            // Sample the emitted guide (already on the CPU). One code value
+            // RMS per colour channel allows for rounding after compression.
+            constexpr size_t stride=16*4;
+            const size_t count=(rgba.size()+stride-1)/stride;
+            if(valid && referenceRect==frame.active && reference.size()==3*count){
+                size_t energy=0;
+                for(size_t i=0;i<count && energy<=3*count;++i){
+                    for(int c=0;c<3;++c){
+                        const int d=int(rgba[stride*i+c])-reference[3*i+c];
+                        energy+=d*d;
+                    }
+                }
+                if(energy<=3*count)return true;
+            }
+            referenceRect=frame.active;
+            reference.resize(3*count);
+            for(size_t i=0;i<count;++i)
+                for(int c=0;c<3;++c)reference[3*i+c]=rgba[stride*i+c];
+            return false;
+        }
         // Once the shot has faded to a single surface there is no
         // reason to keep constructing the unobserved wall. Request one
         // word occasionally, without waiting on a busy video queue.
@@ -465,37 +496,8 @@ public:
         scratchFit=0;
         return false;
     }
-    bool prepare(const CameraInput& frame,bool midpoint=false){
-        if(!available(frame) || (midpoint && !reserveMidpoint())){reset();return false;}
-        bool reuse=!frame.cut && lastPts>=0 && frame.pts>lastPts && frame.pts-lastPts<=450000000;
-        const float elapsed=reuse?float(frame.pts-lastPts)*1.e-9f:0.f;
-#ifdef PILI_HYBRID_518
-        // Fast sources already exceed the rate of fresh depth. Use the
-        // lighter continuous path even on HD and avoid mixing in a stale
-        // background. The frame rate can arrive after the first picture.
-        const bool single=!augmented || frame.highRate;
-        const float interval=camera::structureInterval(assist && single==forceSingle,elapsed);
-        forceSingle=single;
-        // A single-ray frame produced no registration or background.
-        // Do not use its timestamp to validate a stale colour history.
-        if(!registered)reuse=false;
-        // CaptionLayers restores the original lettering at zero disparity
-        // after both eyes are drawn. Do not switch projection for a whole
-        // shot whenever that small patch changes.
-        assist=warp.surface && !midpoint && !frame.interpolating &&
-            (!frame.overlay || frame.captionOnly);
-        singleRay=assist && (single || warp.skipLayers(interval));
-        if(assist){
-            warp.prepare(frame,interval,singleRay);
-            if(singleRay){
-                registered=false;
-                drawFit=fit;
-                finish(frame,false);
-                return true;
-            }
-        }
-#endif
-        const auto& bg=image[0];
+private:
+    void geometry(const CameraInput& frame,float interval){
         // Physical camera depth (independent of convergence and eye pose).
         // The band covers the maximum comfort-limited displacement,
         // including tracked head motion, plus the reconstruction footprint.
@@ -522,7 +524,50 @@ public:
         glBindImageTexture(1,0,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA16F);
 #ifdef PILI_HYBRID_518
         if(assist)structure(frame.rgb,interval,frame.active);
+#else
+        (void)interval;
 #endif
+    }
+public:
+    bool prepare(const CameraInput& frame,bool midpoint=false,
+                 [[maybe_unused]] const std::vector<uint8_t>& guide={}){
+        if(!available(frame) || (midpoint && !reserveMidpoint())){reset();return false;}
+        bool reuse=!frame.cut && lastPts>=0 && frame.pts>lastPts && frame.pts-lastPts<=450000000;
+        const float elapsed=reuse?float(frame.pts-lastPts)*1.e-9f:0.f;
+        float interval=0.f;
+        bool repeated=false;
+#ifdef PILI_HYBRID_518
+        // Fast sources already exceed the rate of fresh depth. Use the
+        // lighter continuous path even on HD and avoid mixing in a stale
+        // background. The frame rate can arrive after the first picture.
+        const bool single=!augmented || frame.highRate;
+        interval=camera::structureInterval(assist && single==forceSingle,elapsed);
+        forceSingle=single;
+        // A single-ray frame produced no registration or background.
+        // Do not use its timestamp to validate a stale colour history.
+        if(!registered)reuse=false;
+        // CaptionLayers restores the original lettering at zero disparity
+        // after both eyes are drawn. Do not switch projection for a whole
+        // shot whenever that small patch changes.
+        assist=warp.surface && !midpoint && !frame.interpolating &&
+            (!frame.overlay || frame.captionOnly);
+        const bool wasSingle=singleRay;
+        singleRay=assist && (single || warp.skipLayers(interval));
+        if(assist){
+            // Reuse only geometry. The matte, background observations,
+            // and projection must still see the latest source colours.
+            repeated=warp.repeated(frame,guide,wasSingle==singleRay && interval>0.f);
+            if(!repeated)warp.prepare(frame,interval,singleRay);
+            if(singleRay){
+                registered=false;
+                drawFit=fit;
+                finish(frame,false);
+                return true;
+            }
+        }
+#endif
+        const auto& bg=image[0];
+        if(!repeated)geometry(frame,interval);
         glUseProgram(pMatte);
         bind(0,frame.rgb);
         bind(1,field);

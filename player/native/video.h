@@ -3811,7 +3811,7 @@ void main(){
                     }
                 }
                 if(interrupted)continue;
-                if(cameraSource.rgb)cameraLayers.prepare(cameraSource);
+                if(cameraSource.rgb)cameraLayers.prepare(cameraSource,false,pzip.rgba);
                 if(cut&&lastOutputPts>=0&&interpolation)
                     LOGI("INTERPOLATE cut=1 motion=1 boundary=%d predicted=%d recovery=%d adjacent=%d deltaUs=%lld pts=%lld",
                         boundary,predict,recover,temporal,(long long)((videoPts-lastOutputPts)/1000),(long long)videoPts);

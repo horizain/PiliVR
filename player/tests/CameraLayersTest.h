@@ -1063,6 +1063,29 @@ inline void singleRayProjection(){
         require(layers.prepare(frame),"fresh surface");
         require(draw(layers,a,W,H,.036f,.14f)==cold,"stale depth residual after discontinuity");
     }
+    // Simulate a 25 Hz exposure repeated by a 30 Hz encode. The estimator
+    // can still return a different depth for the second copy. Only the
+    // geometry is frozen, not the video, the timestamp or the strength.
+    std::vector<uint8_t> guide(4*w*h,70);
+    auto exposure=[&](GLuint rgb,GLuint depth,int code,bool cut=false,int64_t dt=33333333){
+        std::fill(guide.begin(),guide.end(),uint8_t(code));
+        frame.rgb=rgb;frame.depth=depth;frame.cut=cut;frame.pts+=dt;++frame.version;
+        require(layers.prepare(frame,false,guide),"prepare repeated picture");
+        require(layers.matches(rgb,depth,frame.version),"wrong source for repeated picture");
+        return draw(layers,rgb,W,H,.036f,.14f);
+    };
+    require(exposure(a,first,70,true)==cold,"initial exposure");
+    require(exposure(a,second,71)==cold,"decoder rounding changed the surface");
+    const auto updated=exposure(b,second,71);
+    check(updated,178);
+    for(size_t i=0;i<cold.size();i+=4)
+        require(updated[i]==cold[i],"repeated surface changed either eye");
+    require(draw(layers,a,W,H,.014f,.14f)!=cold,"strength locked on repeated picture");
+    require(exposure(a,second,72)!=cold,"small changes accumulated without a new surface");
+    require(exposure(a,first,72,true)==cold,"repeated picture crossed a cut");
+    require(exposure(a,second,72,false,120000000)!=cold,"repeated picture crossed a gap");
+    layers.reset();
+    require(exposure(a,first,72)==cold,"repeated picture survived reset");
     for(auto tex:{a,b,first,second})glDeleteTextures(1,&tex);
     checkGl("single ray projection");
     std::puts("PASS camera single ray order, strength, history, cut, duplicate, gap and overlay");
@@ -1316,6 +1339,23 @@ inline void rateChange(){
     require(render(false,true)==caption,"rate change leaked registration or stale depth");
     require(render(true,false)==fast,"caption protection changed true surface");
     require(render(false,false)==first,"return from high rate reused stale registration");
+    // Registration and source colours still advance on a repeated HD
+    // exposure, but a fresh depth estimate alone must not move the edges.
+    std::vector<uint8_t> guide(4*w*h,91);
+    auto flat=layeredDepth(w,h,[](int,int){return .62f;});
+    frame.cut=true;
+    auto project=[&](GLuint d){
+        frame.depth=d;frame.pts+=33333333;++frame.version;
+        require(layers.prepare(frame,false,guide),"HD exposure");
+        require(layers.matches(rgb,d,frame.version),"HD repeated frame lost its current source");
+        frame.cut=false;
+        return draw(layers,rgb,W,H,.041f,.15f);
+    };
+    const auto before=project(depth);
+    require(project(flat)==before,"HD repeated exposure changed geometry");
+    frame.cut=true;
+    require(project(flat)!=before,"HD repeated exposure crossed an edit");
+    glDeleteTextures(1,&flat);
     for(auto tex:{rgb,depth,captionMask})glDeleteTextures(1,&tex);
     checkGl("HD rate change");
     std::puts("PASS HD source rate changes, caption-only masks and cold re-entry");
